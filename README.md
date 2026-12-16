@@ -1,8 +1,4 @@
-> [Release notes](CHANGELOG.md) · Local Agent 0.30.242
-
-<p align="center">
-  <img src="docs/assets/hero.svg" alt="AgentFleets — AI agents across your computers" width="100%">
-</p>
+<h1 align="center"><img src="apps/web/public/favicon.svg" width="38" alt=""> AgentFleets</h1>
 
 <p align="center">
   <a href="https://github.com/JosephJagger/AgentFleet/actions/workflows/ci.yml"><img src="https://github.com/JosephJagger/AgentFleet/actions/workflows/ci.yml/badge.svg" alt="Build and test status"></a>
@@ -12,16 +8,57 @@
 
 <p align="center">
   English · <a href="README.zh-CN.md">简体中文</a><br><br>
-  <a href="https://agentfleets.cn/workbench">Open AgentFleets</a> · <a href="#get-started">Installation</a> · <a href="#features">Features</a> · <a href="#self-host">Self-host</a> · <a href="#faq">FAQ</a>
+  <a href="https://agentfleets.cn/workbench">Open AgentFleets</a> · <a href="#product-tour">Product tour</a> · <a href="#get-started">Installation</a> · <a href="#features">Features</a> · <a href="#self-host">Self-host</a> · <a href="#faq">FAQ</a>
 </p>
 
-<p align="center"><strong>One browser workspace for AI work across your computers.</strong><br>
-Continue conversations with Codex, Claude Code and other AI agents, delegate work by voice,<br>
-and follow projects running on Linux, macOS and Windows.</p>
+<p align="center"><strong>Pick up a task from your laptop or phone</strong></p>
 
-![AgentFleets workspace with fictional hosts, conversations and usage data](docs/assets/workspace-en.png)
+Manage Codex, Claude Code, Antigravity and other agents across Linux, macOS and Windows. Tasks run on the host you choose. Use the browser to follow progress, answer questions or assign work by voice.
 
-<p align="center"><sub>Product screenshots use fictional demo data. Some screenshots show an earlier interface.</sub></p>
+![Claude Code reviews mobile checkout on Studio alongside the project list and a starred session](docs/assets/workspace-en.png)
+
+<p align="center"><sub>Captured in the running web panel with fictional hosts, projects, conversations and usage data.</sub></p>
+
+## Product tour
+
+### Hand a reply to another agent
+
+Codex has adjusted the mobile checkout page. You want Claude Code to check what happens when a guest changes the shipping address. Click the **paper plane** beside the timestamp on the Codex reply. The reply text appears in an editable task.
+
+<p align="center">
+  <img src="docs/assets/features/reply-en.png" alt="Paper plane next to the timestamp in the upper right of a Codex reply" width="790">
+</p>
+
+1. Choose **Claude Code** and select the main directory or a worktree in the same project on the same host.
+2. Pick an existing conversation or create one. Use **Favorites** to narrow the list.
+3. Edit the task to say what to check. Choose **Hand off** to stay in the original conversation or **Hand off and open** to follow the review.
+
+<p align="center">
+  <img src="docs/assets/features/handoff-en.png" alt="Hand off task dialog with Claude Code, the Checkout review conversation and an editable request" width="560">
+</p>
+
+The recipient gets the edited task text. Add any other context you want to share before sending. The panel first tries to take control if needed. If the destination is busy and supports queueing, the task joins its queue.
+
+**Missing an agent?** Open **Configure project → Sync active agents** to make the project available to other active agents on that host. You can then start a conversation in the same directory.
+
+### Review results in the conclusion timeline
+
+Open **… → Conclusion timeline** in the conversation header. The timeline shows the final synced reply from each turn, grouped by date with the newest results first. Here you can compare the original keyboard issue with the check across three screen sizes. Choose **Copy reply** to reuse a result or **Back to session** to continue the conversation.
+
+<p align="center">
+  <img src="docs/assets/features/timeline-en.png" alt="Conclusion timeline showing the checkout issue and a table of results for three screen widths" width="590">
+</p>
+
+### Star frequent conversations and search across hosts
+
+Click the **star** next to a conversation and reopen it from **Favorites** in the workspace. You can save **10 main-directory sessions and 10 worktree sessions**. Click the star again to remove one.
+
+Forgot the title or host? Use the search button at the top or press **Ctrl + K** / **⌘ + K**. A search for “checkout” finds conversations across hosts, even when the word only appears in a question or reply. Message search covers synced text within its retention period. [Search guide](docs/global-session-search.md)
+
+<p align="center">
+  <a href="docs/assets/features/favorites-en.png"><img src="docs/assets/features/favorites-en.png" alt="Starred conversations across hosts and agents, with separate counts for main directories and worktrees" width="396"></a>
+  <a href="docs/assets/features/search-en.png"><img src="docs/assets/features/search-en.png" alt="Mobile search showing title and message matches with their hosts and projects" width="286"></a>
+</p>
 
 ## Get started
 
@@ -82,7 +119,7 @@ Run `agentfleets status` to inspect the local installation and service status. H
 
 ### 3. Open a project and start working
 
-1. Select the connected host and choose **Codex** or **Claude Code**, where installed.
+1. Select a connected host and choose an agent you have installed and signed in to.
 2. Open an existing project/session, or create a new one.
 3. Take control of the session and send a message. Follow the reply, respond to questions and approvals, and collect the result.
 
@@ -136,10 +173,6 @@ Create a one-off or recurring prompt for a project: daily checks, weekday summar
 
 Chinese and English terminology suggestions help you find a word as you type. **Improve wording** offers a draft you can review before sending. Local suggestions work without an external AI account; optional AI rewriting uses the provider configured in Settings.
 
-| Find a term | Refine a request |
-| --- | --- |
-| ![English terminology suggestions](docs/assets/features/completion-en.jpg) | ![English wording assistance on mobile](docs/assets/features/rewrite-en.jpg) |
-
 ### See usage and maintain your hosts
 
 See reported account quota, reset times, project/session token usage and available cache statistics. Missing or stale data is labeled. Host tools also provide updates, connection repair, attachment cleanup and version management.
@@ -155,10 +188,6 @@ The **Buzhoushan desktop theme** adds a livestream-oriented workspace: focus mod
 For your own Douyin broadcast, its **Interaction messages** window can connect to a separately installed local collector on the computer opening the webpage. Supported chat and independent viewer-entry events can be displayed; automatic welcomes additionally require an active voice coordinator. This is an experimental, unofficial integration whose available events depend on the collector. The panel does not install the collector, and connecting it alone does not guarantee that chat or entry events are available. [Integration requirements](docs/live-interactions.md)
 
 [Theme screenshot gallery](docs/themes.md)
-
-| Peter Rabbit Garden | The Matrix |
-| --- | --- |
-| ![Peter Rabbit Garden theme](docs/assets/themes/eyecare-desktop-en.jpg) | ![The Matrix theme](docs/assets/themes/matrix-desktop-en.jpg) |
 
 ## Self-host
 
@@ -271,3 +300,5 @@ See [packaging](packaging/README.md) for release tooling.
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 Independent project, not an official OpenAI or Anthropic product. Bring your own tool accounts and available quota.
+
+> [Release notes](CHANGELOG.md) · Local Agent 0.30.242

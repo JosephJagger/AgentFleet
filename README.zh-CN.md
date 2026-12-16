@@ -1,8 +1,4 @@
-> [更新说明](CHANGELOG.md) · 连接服务 0.30.242
-
-<p align="center">
-  <img src="docs/assets/hero.svg" alt="AgentFleets — 在多台电脑上管理 AI 智能体" width="100%">
-</p>
+<h1 align="center"><img src="apps/web/public/favicon.svg" width="38" alt=""> AgentFleets</h1>
 
 <p align="center">
   <a href="https://github.com/JosephJagger/AgentFleet/actions/workflows/ci.yml"><img src="https://github.com/JosephJagger/AgentFleet/actions/workflows/ci.yml/badge.svg" alt="构建与测试状态"></a>
@@ -12,16 +8,57 @@
 
 <p align="center">
   <a href="README.md">English</a> · 简体中文<br><br>
-  <a href="https://agentfleets.cn/workbench">打开 AgentFleets</a> · <a href="#快速安装">安装教程</a> · <a href="#特色功能">特色功能</a> · <a href="#自行部署">自行部署</a> · <a href="#常见问题">常见问题</a>
+  <a href="https://agentfleets.cn/workbench">打开 AgentFleets</a> · <a href="#协作演示">协作演示</a> · <a href="#快速安装">安装教程</a> · <a href="#特色功能">特色功能</a> · <a href="#自行部署">自行部署</a> · <a href="#常见问题">常见问题</a>
 </p>
 
-<p align="center"><strong>一个网页工作台，管理多台电脑上的 AI 工作。</strong><br>
-继续 Codex、Claude Code 等 AI 智能体的会话，用语音派发任务，<br>
-随时查看 Linux、macOS 和 Windows 上各个项目的进度。</p>
+<p align="center"><strong>在电脑或手机上接着做之前的任务</strong></p>
 
-![AgentFleets 工作台，主机、会话和用量均为虚构演示数据](docs/assets/workspace-zh.png)
+在一个工作台管理 Linux、macOS 和 Windows 主机上的 Codex、Claude Code 和 Antigravity 等智能体。任务在所选主机上运行，你可以在浏览器里查看进度、回答问题，或用语音派发下一项任务。
 
-<p align="center"><sub>截图使用虚构演示数据；部分截图来自较早的界面版本。</sub></p>
+![Claude Code 在 Studio 主机上复核移动结账页，旁边是项目目录和收藏的会话](docs/assets/workspace-zh.png)
+
+<p align="center"><sub>截图来自实际运行的网页面板，主机、项目、对话和用量均为模拟数据。</sub></p>
+
+## 协作演示
+
+### 点纸飞机，把一条回复交给另一个智能体
+
+Codex 调整了移动结账页，还需要有人复核访客修改收货地址后的付款流程。点击这条回复右上角的**纸飞机**，面板会把回复正文带入「转交任务」。
+
+<p align="center">
+  <img src="docs/assets/features/reply-zh.png" alt="Codex 回复右上角，时间旁的纸飞机是转交入口" width="790">
+</p>
+
+1. 选择 **Claude Code**，再选同一主机、同一项目下的主目录或工作树。
+2. 选已有会话，或点「新建会话」。也可以先点「已收藏」缩小范围。
+3. 把任务内容改成具体的复核要求。点「转交」留在当前会话，或点**「转交并打开」**跟进结果。
+
+<p align="center">
+  <img src="docs/assets/features/handoff-zh.png" alt="转交给 Claude Code 的结账流程复核会话，任务内容可在发送前编辑" width="560">
+</p>
+
+转交的是编辑后的任务文本。需要其他背景时，请在发送前补充。目标会话尚未接管时，面板会先尝试接管。目标正在执行且支持排队时，新任务会加入队列。
+
+**找不到目标智能体？** 在项目下打开「配置项目」，选择「同步已激活 Agent」。这样就可以在其他已激活的智能体下打开同一个项目并创建会话。
+
+### 从结论时间轴回看每轮结果
+
+打开会话右上角的 **… → 结论时间轴**。时间轴按日期汇总每轮已同步的最终回复，最新的排在前面。比如下图可以直接对照最初发现的键盘遮挡问题和后来验证过的三种屏幕宽度。点「复制回复」取用某一轮结果，或点「返回会话」继续追问。
+
+<p align="center">
+  <img src="docs/assets/features/timeline-zh.png" alt="按日期倒序排列的结论时间轴，包含问题分析和三个屏幕宽度的验证表格" width="590">
+</p>
+
+### 收藏常用会话，跨主机搜索旧任务
+
+点会话旁的 **★** 加入收藏，再从工作台的**「已收藏」**打开。主目录会话和工作树会话各可收藏 **10** 个。再点一次星标即可取消收藏。
+
+忘了标题或主机名时，点顶部搜索按钮，或按 **Ctrl + K** / **⌘ + K**。输入「结账」就能找到不同主机上的相关会话，包括只在提问或回复里出现过这个词的记录。正文搜索范围限于已同步且未过期的内容。[搜索说明](docs/global-session-search.md)
+
+<p align="center">
+  <a href="docs/assets/features/favorites-zh.png"><img src="docs/assets/features/favorites-zh.png" alt="收藏列表汇总不同主机和智能体的会话，底部显示两类收藏的数量" width="396"></a>
+  <a href="docs/assets/features/search-zh.png"><img src="docs/assets/features/search-zh.png" alt="手机搜索同时显示标题命中和正文命中，并列出所属主机和项目" width="286"></a>
+</p>
 
 ## 快速安装
 
@@ -82,7 +119,7 @@ agentfleets connect --url https://panel.example.com
 
 ### 第三步：打开项目，开始工作
 
-1. 选择在线主机，按安装情况切换 **Codex** 或 **Claude Code**。
+1. 选择在线主机，切换到已安装并登录的智能体。
 2. 打开已有项目和会话，也可以新建。
 3. 接管会话并发送消息，查看回复、回答问题或确认审批，最后收取结果。
 
@@ -136,10 +173,6 @@ Codex、Claude Code 和不同运行版本的可用选项有所区别。[Claude C
 
 中英文术语补全帮助你边写边找到合适的词。**“优化表达”**会给出可供检查的改写，再由你决定是否发送。本地建议无需额外 AI 账号；可选的 AI 改写使用设置中配置的服务。
 
-| 找到合适的术语 | 把请求表达清楚 |
-| --- | --- |
-| ![中文术语补全](docs/assets/features/completion-zh.jpg) | ![手机上的中文表达优化](docs/assets/features/rewrite-zh.jpg) |
-
 ### 查看额度消耗，维护连接主机
 
 查看主机报告的账号额度、重置时间、项目与会话 token 消耗，以及可用的缓存统计。缺失或过期的数据会明确标注。主机工具还提供更新、连接修复、附件清理和版本管理。
@@ -155,10 +188,6 @@ Codex、Claude Code 和不同运行版本的可用选项有所区别。[Claude C
 自己在抖音开播时，可从 **“互动消息”** 窗口连接安装在**打开网页这台电脑**上的独立采集器，展示其支持的聊天和独立入场消息。自动欢迎还需要连接语音总控。这是实验性的非官方接入，实际可用消息取决于采集器；面板不会代装采集器，显示已连接也不代表一定能收到聊天或入场事件。[接入条件与限制](docs/live-interactions.md)
 
 [主题截图画廊](docs/themes.zh-CN.md)
-
-| 彼得兔园 | 黑客帝国 |
-| --- | --- |
-| ![彼得兔园主题](docs/assets/themes/eyecare-desktop.jpg) | ![黑客帝国主题](docs/assets/themes/matrix-desktop.jpg) |
 
 ## 自行部署
 
@@ -271,3 +300,5 @@ npm run build
 [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
 本项目独立开发，非 OpenAI 或 Anthropic 官方产品。请自行准备工具账号及可用额度。
+
+> [更新说明](CHANGELOG.md) · 连接服务 0.30.242
