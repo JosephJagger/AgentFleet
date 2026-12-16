@@ -1,4 +1,5 @@
-import {useEffect,useRef,useState} from 'react';
+import { useVisiblePoll } from "./useVisiblePoll";
+import {useCallback,useRef,useState} from 'react';
 import {ArrowRight,ArrowUpRight,Asterisk,Check,ChevronRight,Clock3,Monitor,RefreshCw,RotateCcw,ShieldCheck} from 'lucide-react';
 import {api,type RuntimeReleaseStatus} from '../lib/api';
 import type {Machine} from '../lib/types';
@@ -21,13 +22,20 @@ export function ManagedUpgradeCenter(){
   const [loading,setLoading]=useState(true),[error,setError]=useState(''),[notice,setNotice]=useState(''),[reload,setReload]=useState(0),[busy,setBusy]=useState('');
   const [confirm,setConfirm]=useState<{provider:ManagedProvider;action:'publish'|'rollback';revision:number;releaseId:string;version:string}|{provider:'codex';action:'rollback'}>();
   const lock=useRef(false);
-  useEffect(()=>{
-    const controller=new AbortController();let reading=false;
-    const refresh=async()=>{if(reading)return;reading=true;
-      const results=await Promise.allSettled([api.managedReleases(controller.signal),api.runtimeRelease(controller.signal),api.managedHosts(controller.signal),api.agentReleaseStatus(controller.signal)]);
-      if(!controller.signal.aborted){const [a,b,c,d]=results;if(a.status==='fulfilled')setChannels(a.value.channels);if(b.status==='fulfilled')setCodex(b.value);if(c.status==='fulfilled')setHosts(c.value);if(d.status==='fulfilled')setAgent(d.value);if(results.some(r=>r.status==='rejected'))setError(t('部分版本信息暂时无法读取，稍后会自动重试'));else setError('');setLoading(false);}reading=false;
-    };void refresh();const timer=setInterval(()=>void refresh(),5000);return()=>{controller.abort();clearInterval(timer);};
-  },[reload]);
+  const refresh = useCallback(async (signal: AbortSignal) => {
+    const results = await Promise.allSettled([
+      api.managedReleases(signal), api.runtimeRelease(signal), api.managedHosts(signal), api.agentReleaseStatus(signal),
+    ]);
+    if (signal.aborted) return;
+    const [a,b,c,d] = results;
+    if (a.status === 'fulfilled') setChannels(a.value.channels);
+    if (b.status === 'fulfilled') setCodex(b.value);
+    if (c.status === 'fulfilled') setHosts(c.value);
+    if (d.status === 'fulfilled') setAgent(d.value);
+    setError(results.some(r => r.status === 'rejected') ? t('部分版本信息暂时无法读取，稍后会自动重试') : '');
+    setLoading(false);
+  }, [reload]);
+  useVisiblePoll(true, 5_000, refresh);
   const channel=channels.find(c=>c.provider===selected);
   const target=selected==='codex'?codex?.target?.version:selected==='connection'?agent?.publicVersion:channel?.target?.version;
   const latest=selected==='codex'?codex?.latestVersion:selected==='connection'?agent?.expectedVersion:channel?.candidate?.version;
@@ -48,7 +56,7 @@ export function ManagedUpgradeCenter(){
         {(['codex','claude','grok'] as const).map(id=>{const version=id==='codex'?codex?.target?.version:channels.find(c=>c.provider===id)?.target?.version;return <button key={id} aria-current={selected===id?'page':undefined} onClick={()=>switchTo(id)}><span className={`managed-mark is-${id}`} aria-hidden="true">{id==='codex'?'C':id==='claude'?<Asterisk size={24}/>: 'G'}</span><span><strong>{names[id]}</strong><small>{version||t('尚未设置')}</small></span><ChevronRight size={14}/></button>;})}
         <span className="managed-sidebar__label is-separated">{t('主机服务')}</span>
         <button aria-current={selected==='connection'?'page':undefined} onClick={()=>switchTo('connection')}><span className="managed-mark"><Monitor size={18}/></span><span><strong>{t('连接服务')}</strong><small>{agent?.publicVersion||t('等待核验')}</small></span><ChevronRight size={14}/></button>
-        <div className="managed-sidebar__later"><span>{t('后续接入')}</span><p>Qwen · Kimi<br/>Cursor · CodeBuddy</p></div>
+        <div className="managed-sidebar__later"><span>{t('后续接入')}</span><p>Qwen · Kimi · CodeBuddy</p></div>
       </nav>
       <div className="managed-content" aria-busy={loading}>
         <header className="managed-content__heading"><div><h3>{t(names[selected])}</h3><p>{selected==='connection'?t('主机连接与会话运行服务'):t('独立托管 · 保留主机账号与历史')}</p></div><button className="button button--quiet" disabled={Boolean(busy)||checking||selected==='codex'&&(!codex?.workerOnline||codex?.paused)} onClick={check}><RefreshCw size={14}/>{checking?t('检查中…'):t('检查新版')}</button></header>

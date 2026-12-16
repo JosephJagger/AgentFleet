@@ -9,7 +9,7 @@ import { setLocale } from "./i18n";
 vi.mock("./lib/api",()=>({api:{writingPreferences:vi.fn(),saveWritingPreferences:vi.fn(),writingHistory:vi.fn(),writingHistoryFeedback:vi.fn(),writingAI:vi.fn(),saveWritingAI:vi.fn(),writingLearning:vi.fn(),saveWritingEntry:vi.fn(),deleteWritingEntry:vi.fn()}}));
 afterEach(()=>{cleanup();vi.resetAllMocks();setLocale("zh-CN");});
 it("English AI settings remain optional and do not request suggestions on save",async()=>{
-  setLocale("en");
+  await setLocale("en");
   vi.mocked(api.writingAI).mockResolvedValue({endpoint:"",model:"",enabled:false,hasKey:false,configured:false});
   vi.mocked(api.saveWritingAI).mockResolvedValue({endpoint:"https://provider.test/v1",model:"test",enabled:true,hasKey:true,configured:true});
   render(<WritingAISettings/>);
@@ -62,7 +62,7 @@ it("AI failures show localized actionable messages without provider details",asy
   const {ApiError}=await import('./lib/types');
   expect(writingAIErrorMessage(new ApiError('secret provider detail',502,'WRITING_AI_TRUNCATED'))).toContain('截断');
   expect(writingAIErrorMessage(new ApiError('secret provider detail',502,'WRITING_AI_AUTH'))).toContain('密钥');
-  setLocale('en');
+  await setLocale('en');
   expect(writingAIErrorMessage(new ApiError('secret provider detail',504,'WRITING_AI_TIMEOUT'))).toContain('timed out');
   expect(writingAIErrorMessage(new Error('secret provider detail'))).not.toContain('secret');
 });
@@ -114,7 +114,7 @@ it("keeps applied settings on failed saves, retries, and discards drafts",async(
 });
 
 it("shows reference, applied settings and save controls in English",async()=>{
- setLocale('en');
+ await setLocale('en');
  const defaults={terms:true,suggestions:true,nlp:false,learning:false};
  vi.mocked(api.writingPreferences).mockResolvedValue({defaults,overrides:null,effective:defaults});
  function SessionOptions(){return <SessionWritingPreferencesPanel settings={useCompletionPreferences('owner','session')}/>;}

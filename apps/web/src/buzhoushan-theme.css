@@ -1,5 +1,4 @@
 /* 不周山 is an opt-in desktop workbench. No existing theme selectors are changed. */
-.theme-option--buzhoushan { --sample-canvas:#1e1e1e; --sample-paper:#252526; --sample-line:#454545; --sample-accent:#007acc; }
 @media (min-width:901px) {
   :root[data-theme="buzhoushan"] {
     color-scheme:dark; zoom:1;
@@ -10,7 +9,7 @@
     --teal:#89d185; --teal-soft:#213b29; --amber:#d7ba7d; --amber-soft:#3d3526;
     --red:#f48771; --red-soft:#432a29; --magenta:#c586c0; --magenta-soft:#3d2b3e;
     --radius-sm:3px; --radius-md:4px; --radius-lg:5px; --surface-shadow:none; --control-shadow:none; --shadow:0 6px 24px #0006;
-    font-family:"Inter Variable",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans SC Variable","PingFang SC","Microsoft YaHei",sans-serif;
+    font-family:var(--font);
   }
   :root[data-theme="buzhoushan"] body { background:#1e1e1e; background-image:none; }
   :root[data-theme="buzhoushan"] .app-shell { min-height:100dvh; padding-left:48px; }
@@ -102,7 +101,7 @@
   :root[data-theme="buzhoushan"] .buzhou-dock__list button { display:flex; width:100%; gap:8px; text-align:left; padding:8px 12px; align-items:flex-start; }
   :root[data-theme="buzhoushan"] .buzhou-dock__list svg { flex:none; color:#75beff; }
   :root[data-theme="buzhoushan"] .buzhou-dock__list span { min-width:0; }
-  :root[data-theme="buzhoushan"] .buzhou-dock__list strong { display:block; font-size:11px; font-weight:400; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  :root[data-theme="buzhoushan"] .buzhou-dock__list strong { display:block; font-size:11px; font-weight:var(--fw-regular); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   :root[data-theme="buzhoushan"] .buzhou-dock__list small { display:block; color:#9a9a9a; font-size:11px; margin-top:3px; }
   :root[data-theme="buzhoushan"] .buzhou-dock__output { display:flex; flex-direction:column; min-height:0; min-width:0; }
   :root[data-theme="buzhoushan"] .buzhou-dock__caption { display:flex; align-items:center; justify-content:space-between; padding:3px 12px; font-size:11px; color:#aaa; flex:none; }
@@ -237,8 +236,6 @@
   :root[data-theme="buzhoushan"] .buzhou-focus .rail-track { margin:0; scrollbar-width:none; }
   :root[data-theme="buzhoushan"] .buzhou-focus .session-call-actions .native-voice__trigger { width:26px; min-width:26px; height:26px; min-height:26px; padding:3px; }
 }
-
-.buzhou-focus-label { display:none; }
 @media (min-width:901px) {
   :root[data-theme="buzhoushan"] .buzhou-focus .buzhou-full-label { display:none; }
   :root[data-theme="buzhoushan"] .buzhou-focus .buzhou-focus-label { display:inline; }
@@ -258,15 +255,15 @@
 
 @media (min-width:901px) {
   :root[data-theme="buzhoushan"] .topbar-actions { gap:8px; }
-  :root[data-theme="buzhoushan"] .topbar-actions > .panel-voice-control > .button:not(.panel-voice-control__floating) { min-height:30px; height:30px; padding:4px 8px; gap:6px; font-size:12px; font-weight:500; }
-  :root[data-theme="buzhoushan"] .topbar-actions > .panel-voice-control > .button:not(.panel-voice-control__floating) svg { width:15px; height:15px; }
+  :root[data-theme="buzhoushan"] .topbar-actions > .panel-voice-launcher > .button { min-height:30px; height:30px; padding:4px 8px; gap:6px; font-size:12px; font-weight:var(--fw-medium); }
+  :root[data-theme="buzhoushan"] .topbar-actions > .panel-voice-launcher > .button svg { width:15px; height:15px; }
   :root[data-theme="buzhoushan"] .topbar-actions > .language-switcher { gap:4px; margin:0; font-size:12px; }
   :root[data-theme="buzhoushan"] .topbar-actions > .language-switcher select { min-height:30px; height:30px; font-size:12px; padding:3px 6px; border-radius:3px; }
   :root[data-theme="buzhoushan"] .topbar-actions > .language-switcher svg { width:14px; height:14px; }
   :root[data-theme="buzhoushan"] .topbar-actions > .icon-button { min-width:30px; width:30px; min-height:30px; height:30px; padding:6px; }
   :root[data-theme="buzhoushan"] .topbar-actions > .icon-button svg { width:15px; height:15px; }
   /* One control height across the whole top bar, broadcast buttons included. */
-  :root[data-theme="buzhoushan"] .topbar-actions .buzhou-focus-toggle { box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:30px; height:30px; padding:4px 10px; border-radius:3px; font-size:12px; font-weight:500; line-height:1; white-space:nowrap; }
+  :root[data-theme="buzhoushan"] .topbar-actions .buzhou-focus-toggle { box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:30px; height:30px; padding:4px 10px; border-radius:3px; font-size:12px; font-weight:var(--fw-medium); line-height:1; white-space:nowrap; }
   :root[data-theme="buzhoushan"] .topbar-actions .buzhou-broadcast-toggle--icon { min-width:30px; width:30px; padding:0; }
   :root[data-theme="buzhoushan"] .topbar-actions .buzhou-focus-toggle svg { width:15px; height:15px; flex:none; }
   :root[data-theme="buzhoushan"] .topbar-actions > .icon-button { border-radius:3px; }
@@ -292,7 +289,7 @@
 }
 
 @media (min-width:901px) {
-  :root[data-theme="buzhoushan"] .buzhou-heartbeat__pulse > strong { font-weight:400; }
+  :root[data-theme="buzhoushan"] .buzhou-heartbeat__pulse > strong { font-weight:var(--fw-regular); }
 }
 
 /* Idle broadcast screensaver: purely visual and click-through. */
@@ -300,9 +297,9 @@
 :root[data-theme="buzhoushan"] .buzhou-saver[data-active="true"] { opacity:1; visibility:visible; transition:opacity 900ms ease-in,visibility 0s; }
 :root:not([data-theme="buzhoushan"]) .buzhou-saver { display:none; }
 .buzhou-saver__canvas { position:absolute; inset:0; width:100%; height:100%; display:block; animation:buzhou-saver-in 1.4s ease-out; }
-.buzhou-saver__caption { grid-area:1/1; position:relative; z-index:1; align-self:end; margin-bottom:9vh; display:flex; flex-direction:column; align-items:center; gap:6px; text-align:center; font-variant-numeric:tabular-nums; text-shadow:0 0 14px rgba(0,0,0,.85),0 0 3px rgba(0,0,0,.9); }
+.buzhou-saver__caption { grid-area:1/1; position:relative; z-index:1; align-self:end; margin-bottom:9vh; display:flex; flex-direction:column; align-items:center; gap:6px; text-align:center; font-variant-numeric:tabular-nums; text-shadow:0 0 14px rgba(10, 12, 18,.85),0 0 3px rgba(10, 12, 18,.9); }
 .buzhou-saver__brand { letter-spacing:.42em; font-size:12px; opacity:.55; }
-.buzhou-saver__caption strong { font-size:clamp(20px,2.4vw,34px); font-weight:500; letter-spacing:.12em; }
+.buzhou-saver__caption strong { font-size:clamp(20px,2.4vw,34px); font-weight:var(--fw-medium); letter-spacing:.12em; }
 .buzhou-saver__caption strong[data-live="false"] { color:#9aa4b0; }
 .buzhou-saver__caption small { opacity:.7; font-size:14px; }
 .buzhou-saver[data-mode="matrix"] { color:#7dffb0; }

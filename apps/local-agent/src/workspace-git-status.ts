@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat } from "node:fs/promises";
+import { lstat, open, realpath, readlink } from "node:fs/promises";
+import { constants } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
-export interface WorkspaceGitStatus { cwd: string; root: string; dirty: boolean; checkedAt: string; fingerprint?: string }
+export interface WorkspaceGitStatus { cwd: string; root: string; dirty: boolean; checkedAt: string; fingerprint?: string; fingerprintVersion?: number }
 
-/** Read metadata only. Git failure/non-repositories are unknown, never treated as clean. */
+/** Upload status and bounded local content hashes only. Git failure is unknown, never clean. */
 export async function readWorkspaceGitStatus(cwd: string): Promise<WorkspaceGitStatus | null> {
   const options = { timeout: 3000, maxBuffer: 1024 * 1024, encoding: "utf8" as const, windowsHide: true,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } };
@@ -18,12 +19,13 @@ export async function readWorkspaceGitStatus(cwd: string): Promise<WorkspaceGitS
     let fingerprint: string | undefined;
     if (status) {
       try {
-        // Metadata only: detect same-path edits without reading/uploading file contents.
+        // Hash bounded local content; only the digest is uploaded. Timestamps never identify a revision.
         // Index blob IDs detect staged-only edits, including an unchanged working file.
         const entries = status.split("\0").filter(Boolean);
         if (entries.length > 2048) throw new Error("Too many changes to fingerprint");
         const deadline = Date.now() + 2000;
-        const hash = createHash("sha256").update(status);
+        const hash = createHash("sha256").update("content-v2\0").update(status);
+        let total=0;
         for (let i = 0; i < entries.length; i++) {
           if (Date.now() > deadline) throw new Error("Fingerprint time budget exceeded");
           const entry = entries[i]!;
@@ -33,7 +35,20 @@ export async function readWorkspaceGitStatus(cwd: string): Promise<WorkspaceGitS
             const stat = await lstat(join(rootPath, path), { bigint: true });
             // A dirty submodule cannot be identified by its directory timestamp.
             if (stat.isDirectory()) throw new Error("Directory fingerprint unavailable");
-            hash.update(JSON.stringify([path, stat.size.toString(), stat.mtimeNs.toString(), stat.ctimeNs.toString(), stat.mode.toString()]));
+            hash.update(JSON.stringify([path, stat.mode.toString()]));
+            const full=join(rootPath,path);
+            if(stat.isSymbolicLink()){hash.update(await readlink(full));continue;}
+            if(!stat.isFile()||stat.size>8n*1024n*1024n||total+Number(stat.size)>32*1024*1024||await realpath(full)!==full)throw new Error("Fingerprint file budget exceeded");
+            total+=Number(stat.size);
+            const handle=await open(full,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+            try {
+              const initial=await handle.stat({bigint:true});
+              if(initial.ino!==stat.ino||initial.dev!==stat.dev||!initial.isFile())throw new Error("Changed file");
+              const content=createHash("sha256"),buffer=Buffer.alloc(65536);let read=0;
+              for(;;){if(Date.now()>deadline)throw new Error("Fingerprint deadline");const {bytesRead}=await handle.read(buffer,0,buffer.length,null);if(!bytesRead)break;read+=bytesRead;if(read>Number(initial.size))throw new Error("Changed file");content.update(buffer.subarray(0,bytesRead));}
+              const after=await handle.stat({bigint:true});if(read!==Number(initial.size)||initial.mtimeNs!==after.mtimeNs||initial.ctimeNs!==after.ctimeNs)throw new Error("Changed file");
+              hash.update(content.digest());
+            }finally{await handle.close();}
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
             hash.update(JSON.stringify([path, "missing"]));
@@ -44,7 +59,7 @@ export async function readWorkspaceGitStatus(cwd: string): Promise<WorkspaceGitS
         fingerprint = hash.update(index).update(head).digest("hex");
       } catch { /* Keep the reminder, but do not allow an unverifiable dismissal. */ }
     }
-    return { cwd, root: rootPath, dirty: status.length > 0, checkedAt: new Date().toISOString(), ...(fingerprint ? { fingerprint } : {}) };
+    return { cwd, root: rootPath, dirty: status.length > 0, checkedAt: new Date().toISOString(), ...(fingerprint ? { fingerprint, fingerprintVersion:2 } : {}) };
   } catch { return null; }
 }
 

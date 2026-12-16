@@ -18,7 +18,10 @@ it("显示云端配额，并提供独立于原生历史的云端清理入口", a
   expect(screen.getByText(/3 个主机暂存文件/)).toBeTruthy();
   expect(screen.getByText("PDF")).toBeTruthy();
   expect(screen.getByText("XLSX")).toBeTruthy();
-  expect(screen.getByRole("region",{name:"按会话清理附件"})).toBeTruthy();
+  expect(mocks.imageSessions).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("附件存储与清理"));
+  expect(await screen.findByRole("region",{name:"按会话清理附件"})).toBeTruthy();
+  expect(mocks.imageSessions).toHaveBeenCalledTimes(1);
 });
 it("80% 预警和未完成图片命令保护可见", async () => {
   mocks.machineImages.mockResolvedValue({ ...usage, usedBytes: 40e6, level: "warning", pendingImageCommands: 1, canClear: false });
@@ -31,9 +34,9 @@ it("80% 预警和未完成图片命令保护可见", async () => {
 it("先展示整台主机的范围，勾选确认后只清理云端，不调用原生清理", async () => {
   mocks.machineImages.mockResolvedValue(usage);
   mocks.clearMachineImages.mockResolvedValue({...usage,usedBytes:0,imageCount:0,revision:9,canClear:false,level:"normal"});
-  render(<HostImageStorage machineId="a" name="MacPro-Home" />);
+  render(<HostImageStorage machineId="a" name="Demo-Desktop" />);
   fireEvent.click(await screen.findByRole("button",{name:"预览云端清理"}));
-  expect(screen.getByText(/将清理 MacPro-Home 的 5 张云端图片/)).toBeTruthy();
+  expect(screen.getByText(/将清理 Demo-Desktop 的 5 张云端图片/)).toBeTruthy();
   const submit=screen.getByRole("button",{name:"确认仅清理云端图片"});
   expect((submit as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(submit);

@@ -113,3 +113,26 @@ test("saving takeover policy never changes project retention or releases a sessi
   assert.equal(db.get<{retention_days:number}>("SELECT retention_days FROM projects")?.retention_days,30);
   assert.equal(db.get<{count:number}>("SELECT count(*) AS count FROM commands")?.count,0);
 });
+
+test("favorites skip idle release and enforce two independent ten-session limits", async t => {
+  const {setSessionFavorite} = await import("../src/session-favorites.js");
+  const {db, config, owner, addSession, now, at} = fixture(t);
+  db.run(`INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,repo_root,identity_hash,created_at,last_reported_at)
+    VALUES('tree',?,'machine-auto','tree','Tree','/tree','/project','tree-hash',?,?)`, owner.workspaceId, at(0), at(0));
+  const favorite = (id: string, enabled = true) => setSessionFavorite(db, owner.workspaceId, id, enabled);
+  for (const kind of ["main", "tree"]) {
+    for (let index = 0; index <= 10; index++) {
+      const id = kind + index;
+      addSession(id);
+      if (kind === "tree") db.run("UPDATE logical_sessions SET project_id='tree' WHERE logical_session_id=?", id);
+      if (index < 10) favorite(id);
+      else assert.throws(() => favorite(id), {code: "FAVORITE_LIMIT"});
+    }
+    favorite(kind + "0");
+    favorite(kind + "0", false);
+    favorite(kind + "10");
+  }
+  const service = new CoordinationService(db, config);
+  assert.equal(service.releaseInactiveTakeovers(now).scheduled, 2);
+  assert.deepEqual(db.all<{logical_session_id:string}>("SELECT logical_session_id FROM commands ORDER BY logical_session_id").map(row => row.logical_session_id), ["main0", "tree0"]);
+});

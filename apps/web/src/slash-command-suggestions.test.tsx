@@ -64,7 +64,7 @@ it('pending save prevents duplicates and does not clear a newer draft or an unmo
 it('disabled capability explains why and help opens the list without modal or send',()=>{
  const save=vi.fn(),send=vi.fn();render(<Composer commands={[{...config(save),unavailable:'能力未提供'},{name:'help',description:'帮助'}]} onSend={send}/>);
  fireEvent.change(input(),{target:{value:'/model b'}});fireEvent.submit(input().form!);expect(screen.getByRole('alert').textContent).toBe('能力未提供');expect(save).not.toHaveBeenCalled();
- fireEvent.change(input(),{target:{value:'/help'}});fireEvent.submit(input().form!);expect(input().value).toBe('/');expect(screen.getByRole('option',{name:/model/})).toBeTruthy();expect(send).not.toHaveBeenCalled();
+ fireEvent.change(input(),{target:{value:'/help'}});fireEvent.submit(input().form!);expect(input().value).toBe('/');expect(screen.queryByRole('option',{name:/model/})).toBeNull();expect(send).not.toHaveBeenCalled();
 });
 
 it('entering a bare setting command opens choices without silently selecting inheritance',()=>{

@@ -72,7 +72,7 @@ test("shared account quota selects one newest snapshot without summing percentag
 });
 test("usage routes require authentication and migration creates version 60",async t=>{
  const {app,db}=await buildControlPlane(config());t.after(()=>app.close());
- assert.equal(db.get<{user_version:number}>("PRAGMA user_version")?.user_version,db.backend === "postgresql" ? baseline.sqliteVersion : 73);
+ assert.equal(db.get<{user_version:number}>("PRAGMA user_version")?.user_version,db.backend === "postgresql" ? baseline.sqliteVersion : 76);
  for(const path of ["sessions","projects","machines"])assert.equal((await app.inject({method:"GET",url:`/api/${path}/missing/usage`})).statusCode,401);
 });
 
@@ -363,4 +363,145 @@ test("Claude cached quota survives discovery with an explicit failed-refresh mar
  assert.deepEqual(service.read(workspaceId,"machine","b","claude").accounts,[]);
  report(false);
  assert.equal((service.read(workspaceId,"machine","a","claude").accounts[0] as {refreshFailed?:boolean}).refreshFailed,undefined);
+});
+
+test('Antigravity quota is scoped to its provider with stale snapshots retained explicitly',t=>{
+ const {db,workspaceId,service}=fixture();t.after(()=>db.close());
+ const at=new Date(Date.now()-400000).toISOString(),reset=Math.floor(Date.now()/1000)+86400;
+ const quota={observedAt:at,windows:[{bucket:'antigravity-gemini',window:'weekly',windowMinutes:10080,remainingPercent:98,resetsAt:reset},{bucket:'antigravity-3p',window:'5h',windowMinutes:300,remainingPercent:0,resetsAt:null}]};
+ const set=()=>db.run("UPDATE machines SET discovery_json=? WHERE machine_id='a'",JSON.stringify({agentRuntimes:{antigravity:{antigravityQuota:quota}}}));set();
+ const result=service.read(workspaceId,'machine','a','antigravity');assert.equal(result.accounts.length,1);assert.equal(result.accounts[0]!.windows.length,2);assert.equal(result.accounts[0]!.windows[1]!.resetsAt,null);assert.equal(result.accounts[0]!.stale,false);assert.equal(result.quotaCycle,null);
+ assert.equal(service.read(workspaceId,'machine','a','cursor').accounts.length,0);
+ Object.assign(quota,{refreshFailed:true});set();assert.equal(service.read(workspaceId,'machine','a','antigravity').accounts[0]!.stale,true);
+});
+
+test('Antigravity discovery retains recent quota and model catalog across host reconnects while clearing on logout',t=>{
+ const {db,workspaceId,service}=fixture();t.after(()=>db.close());
+ const registry=new RegistryService(db,config());
+ const observedAt=new Date(Date.now()-60000).toISOString(),reset=Math.floor(Date.now()/1000)+86400;
+ const quota={observedAt,windows:[{bucket:'antigravity-gemini',window:'weekly',windowMinutes:10080,remainingPercent:95,resetsAt:reset}]};
+ const models=[{value:'gemini-4',name:'Gemini 4'}];
+ registry.updateDiscovery('a',{state:'ready',agentRuntimes:{antigravity:{installed:true,version:'1.5.12',state:'ready',checkedAt:observedAt,modelCatalogReadAt:observedAt,antigravityModels:models,antigravityQuota:quota,capabilities:{models:true,usage:true}}}});
+ // Host reconnects before async /usage and agy models re-run.
+ registry.updateDiscovery('a',{state:'scanning',agentRuntimes:{antigravity:{installed:true,version:'1.5.12',state:'checking',checkedAt:new Date().toISOString(),capabilities:{}}}});
+ const retained=service.read(workspaceId,'machine','a','antigravity');
+ assert.equal(retained.accounts.length,1);assert.equal(retained.accounts[0]!.windows[0]!.remainingPercent,95);
+ const storedAgy=JSON.parse(db.get<{discovery_json:string}>("SELECT discovery_json FROM machines WHERE machine_id='a'")!.discovery_json).agentRuntimes.antigravity;
+ assert.deepEqual(storedAgy.antigravityModels,models);assert.equal(storedAgy.modelCatalogReadAt,observedAt);
+ // Explicit login_required or antigravityQuotaCleared clears cached quota immediately.
+ registry.updateDiscovery('a',{state:'ready',agentRuntimes:{antigravity:{installed:true,version:'1.5.12',state:'login_required',checkedAt:new Date().toISOString(),antigravityQuotaCleared:true,capabilities:{}}}});
+ assert.equal(service.read(workspaceId,'machine','a','antigravity').accounts.length,0);
+});
+
+test("card summaries retain scoped totals and quotas without returning session breakdowns", t => {
+  const {db,workspaceId,service,at}=fixture();t.after(()=>db.close());
+  db.run(`INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,repo_root,identity_hash,created_at,last_reported_at)
+    VALUES('worktree',?,'a','worktree','Worktree','/work/a-tree','/work/a','worktree',?,?)`,workspaceId,at,at);
+  db.run("UPDATE logical_sessions SET project_id='worktree' WHERE logical_session_id='a2'");
+  db.transaction(()=>{
+    service.record(event("a1",100,3));
+    service.record(event("a2",100,4));
+    service.record(event("b1",100,50));
+  });
+  const now = Math.floor(Date.now()/1000);
+  service.quota("a",{observedAt:at,windows:[
+    {bucket:"codex",window:"primary",windowMinutes:300,usedPercent:23,resetsAt:now+60},
+    {bucket:"codex",window:"secondary",windowMinutes:10080,usedPercent:42,resetsAt:now+86400},
+  ]});
+  for (const [scope,id,includeWorktrees] of [["project","p-a",true],["project","p-a",false],["machine","a",false],["session","a1",false]] as const) {
+    const summary=service.read(workspaceId,scope,id,"codex",includeWorktrees,true);
+    const full=service.read(workspaceId,scope,id,"codex",includeWorktrees);
+    for (const key of ["recorded","quotaCycle","observedSessions","totalSessions","firstObservedAt","lastObservedAt","discontinuities"] as const) {
+      assert.deepEqual(summary[key],full[key],key);
+    }
+    assert.deepEqual(summary.accounts,scope==="machine" ? full.accounts : []);
+    assert.deepEqual(summary.sessions,[]);
+    assert.deepEqual(summary.topSessions,[]);
+    assert.equal(summary.topWeeklySessions,null);
+  }
+  const targets = [
+    {id:"p-b",includeWorktrees:false}, {id:"p-a",includeWorktrees:false},
+    {id:"p-a",includeWorktrees:true}, {id:"worktree",includeWorktrees:false},
+  ];
+  function compareCards() {
+    assert.deepEqual(service.projectSummaries(workspaceId,[{id:"missing",includeWorktrees:false},...targets]),
+      targets.map(target => ({...target, usage:service.read(workspaceId,"project",target.id,"codex",target.includeWorktrees,true)})));
+  }
+  compareCards();
+  assert.deepEqual(service.projectSummaries("other-workspace",targets),[]);
+  const family=service.read(workspaceId,"project","p-a","codex",true,true);
+  assert.equal(family.recorded?.totalTokens,70);
+  assert.equal(family.quotaCycle?.recordedTokens,70);
+  assert.throws(()=>service.read("other-workspace","project","p-a","codex",true,true));
+  // Independent root and family scopes share sessions but not totals. Exercise
+  // a boundary-crossing interval, missing token detail and a zero-observation project.
+  db.run("UPDATE usage_intervals SET starts_at='2000-01-01T00:00:00.000Z' WHERE logical_session_id='a1'");
+  db.run("UPDATE usage_intervals SET input_tokens=NULL WHERE logical_session_id='a2'");
+  db.run("UPDATE logical_sessions SET deleted_at=? WHERE project_id='p-b'",at);
+  compareCards();
+  // Imported sessions can still use an account on their original host.
+  db.run("UPDATE logical_sessions SET machine_id='b' WHERE logical_session_id='a1'");
+  service.quota("b",{observedAt:at,windows:[{bucket:"codex",window:"secondary",windowMinutes:10080,usedPercent:20,resetsAt:now+3600}]});
+  compareCards();
+});
+
+test("handoff project pages include related worktrees across providers and stay on the source host", t => {
+  const { db, workspaceId, at } = fixture();
+  t.after(() => db.close());
+  const principal = { workspaceId, userId: "test-user", clientSessionId: "test-client", email: "test@example.test", csrfHash: "test", expiresAt: at };
+  const insert = (id: string, machine: string, provider: string, path: string, repoRoot: string | null, removed = 0) =>
+    db.run(`INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,repo_root,identity_hash,provider,branch,worktree_removed,created_at,last_reported_at)
+      VALUES(?,?,?,?,?,?,?,?,?,'feat/fixture',?,?,?)`, id, workspaceId, machine, id, id, path, repoRoot, id, provider, removed, at, at);
+  insert("agy-main", "a", "antigravity", "/work/a", null);
+  insert("agy-worktree", "a", "antigravity", "/lanes/test", "/work/a");
+  insert("removed", "a", "antigravity", "/lanes/old", "/work/a", 1);
+  insert("other-host", "b", "antigravity", "/work/a", "/work/a");
+  insert("other-repo", "a", "claude", "/work/unrelated", null);
+  const registry = new RegistryService(db, config());
+  const page = registry.listProjectsPage(principal, { provider: "antigravity", limit: 1 }, "p-a");
+  assert.deepEqual(page.providers, ["antigravity", "codex"]);
+  assert.equal(page.total, 2);
+  assert.equal(page.items[0]?.projectId, "agy-main");
+  assert.ok(page.nextCursor);
+  const next = registry.listProjectsPage(principal, { provider: "antigravity", limit: 1, cursor: page.nextCursor }, "p-a");
+  assert.equal(next.items[0]?.projectId, "agy-worktree");
+  assert.equal(next.items[0]?.branch, "feat/fixture");
+  assert.deepEqual(registry.listProjectsPage(principal, { provider: "codex", limit: 1 }, "agy-worktree").items.map(project => project.projectId), ["p-a"]);
+  assert.throws(() => registry.listProjectsPage(principal, { provider: "antigravity", limit: 1, cursor: page.nextCursor! }, "p-b"), { code: "INVALID_CURSOR" });
+  assert.throws(() => registry.listProjectsPage({ ...principal, workspaceId: "other" }, { limit: 1 }, "p-a"), { code: "RESOURCE_NOT_FOUND" });
+});
+
+test("UsageService falls back to last turn counts when a baseline transition yields cached > input delta", t => {
+  const { db, workspaceId, service, at } = fixture();
+  t.after(() => db.close());
+  service.record({
+    logicalSessionId: "a1", nativeThreadId: "t-a1", appServerEpoch: "ep-1", occurredAt: at,
+    payload: { usage: {
+      total: { inputTokens: 150000, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 150000 },
+      last: { inputTokens: 150000, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 150000 },
+    } },
+  });
+  service.record({
+    logicalSessionId: "a1", nativeThreadId: "t-a1", appServerEpoch: "ep-2", occurredAt: at,
+    payload: { usage: {
+      total: { inputTokens: 1090000, outputTokens: 7571, cachedInputTokens: 1080000, reasoningOutputTokens: 1000, totalTokens: 1097571 },
+      last: { inputTokens: 120000, outputTokens: 1200, cachedInputTokens: 114000, reasoningOutputTokens: 300, totalTokens: 121200 },
+    } },
+  });
+  const summary = service.read(workspaceId, "session", "a1");
+  assert.equal(summary.discontinuities, 1);
+  assert.deepEqual(summary.recorded, {
+    inputTokens: 270000,
+    outputTokens: 1200,
+    cachedInputTokens: 114000,
+    reasoningOutputTokens: 300,
+    totalTokens: 271200,
+  });
+  const intervals = db.all<{ total_tokens: number; input_tokens: number; cached_input_tokens: number }>(
+    "SELECT total_tokens, input_tokens, cached_input_tokens FROM usage_intervals WHERE logical_session_id='a1' ORDER BY id ASC",
+  );
+  assert.deepEqual(intervals.map(row => ({ ...row })), [
+    { total_tokens: 150000, input_tokens: 150000, cached_input_tokens: 0 },
+    { total_tokens: 121200, input_tokens: 120000, cached_input_tokens: 114000 },
+  ]);
 });

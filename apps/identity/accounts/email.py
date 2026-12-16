@@ -22,15 +22,20 @@ MESSAGES = {
 }
 
 
-def send_code(email, code, challenge_id, locale):
+def send_code(email, code, challenge_id, locale, *, purpose="login"):
     if not settings.RESEND_API_KEY or not settings.RESEND_FROM_EMAIL:
         raise DeliveryError()
     intro, footer = MESSAGES.get("zh" if locale == "zh-CN" else locale, MESSAGES["en"])
+    if purpose == "register":
+        if locale in ("zh", "zh-CN", "zh-TW"):
+            intro, footer = "AgentFleets 注册验证码", "验证码 10 分钟内有效。如非本人操作，请忽略此邮件。"
+        else:
+            intro, footer = "Your AgentFleets registration code", "This code expires in 10 minutes. If you didn’t request it, you can ignore this email."
     try:
         response = httpx.post(
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}",
-                     "Idempotency-Key": f"agentfleets-login/{challenge_id}"},
+                     "Idempotency-Key": f"agentfleets-{purpose}/{challenge_id}"},
             json={"from": f"{settings.RESEND_FROM_NAME} <{settings.RESEND_FROM_EMAIL}>",
                   "to": [email], "subject": intro,
                   "text": f"{intro}\n\n{code}\n\n{footer}",

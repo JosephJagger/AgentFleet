@@ -1,4 +1,5 @@
 import {isRecord} from './util.js';
+import {extractAcpCommand,extractAcpPaths} from './acp-tool-details.js';
 
 export interface GrokSettings {
   model?: string;
@@ -114,7 +115,10 @@ export function acpPlanText(update:Record<string,unknown>):string {
 /** Tool title and result text only. Raw arguments stay off the item. */
 export function acpToolItem(update:Record<string,unknown>,previous?:Record<string,unknown>):Record<string,unknown> {
   const rawInput=isRecord(update.rawInput)?update.rawInput:isRecord(update.input)?update.input:undefined;
-  const command=(rawInput&&typeof rawInput.command==='string'&&rawInput.command.trim()?rawInput.command:typeof update.title==='string'&&update.title.trim()?update.title:typeof previous?.command==='string'?previous.command:'Tool').slice(0,2000);
+  const extractedCmd=extractAcpCommand(rawInput);
+  const extractedPaths=extractAcpPaths(update,rawInput);
+  const paths=extractedPaths.length?extractedPaths:Array.isArray(previous?.paths)?previous.paths.filter((p):p is string=>typeof p==='string'):[];
+  const command=(extractedCmd??(typeof update.title==='string'&&update.title.trim()?update.title:extractedPaths[0]??(typeof previous?.command==='string'?previous.command:paths[0]??'Tool'))).slice(0,2000);
   const statusRaw=typeof update.status==='string'?update.status:typeof previous?.status==='string'?previous.status:'inProgress';
   const status=statusRaw==='completed'||statusRaw==='failed'||statusRaw==='declined'?statusRaw:'inProgress';
   const changes=(Array.isArray(update.content)?update.content:[]).flatMap(block=>{
@@ -127,7 +131,7 @@ export function acpToolItem(update:Record<string,unknown>,previous?:Record<strin
   if(changes.length||previous?.type==='fileChange')return {type:'fileChange',status,changes:changes.length?changes:previous?.changes};
   const fullOutput=acpText(update.rawOutput)||acpText(update.content)||acpText(update.output)||acpText(previous?.aggregatedOutput);
   const output=fullOutput.slice(0,64000);
-  return {type:'commandExecution',command,status,tool:(typeof update.title==='string'?update.title:typeof previous?.tool==='string'?previous.tool:'Tool').slice(0,200),...(output?{aggregatedOutput:output,outputTruncated:fullOutput.length>64000}:{})};
+  return {type:'commandExecution',command,status,tool:(typeof update.title==='string'?update.title:typeof previous?.tool==='string'?previous.tool:'Tool').slice(0,200),...(paths.length?{paths}:{}),...(output?{aggregatedOutput:output,outputTruncated:fullOutput.length>64000}:{})};
 }
 function finite(value:unknown):number|undefined {return Number.isSafeInteger(value)&&Number(value)>=0?Number(value):undefined;}
 function tokenCounts(value:Record<string,unknown>):TokenCounts|undefined {
@@ -141,10 +145,19 @@ export function flatUsage(source:Record<string,unknown>):TokenCounts|undefined {
   const output=finite(source.outputTokens??source.output_tokens);
   if(input===undefined||output===undefined)return;
   const cached=finite(source.cachedInputTokens??source.cachedReadTokens??source.cacheReadInputTokens??source.cache_read_input_tokens)??0;
-  const reasoning=finite(source.reasoningOutputTokens??source.reasoningTokens??source.reasoning_tokens)??0;
+  const cacheWrite=finite(source.cachedWriteTokens??source.cacheCreationInputTokens??source.cache_creation_input_tokens)??0;
+  const reasoning=finite(source.reasoningOutputTokens??source.reasoningTokens??source.reasoning_tokens??source.thoughtTokens??source.thought_tokens)??0;
+  const explicitTotal=finite(source.totalTokens??source.total_tokens);
   const camelInput=finite(source.inputTokens);
-  const inputTokens=camelInput===undefined&&cached>input?input+cached:input;
-  const total=finite(source.totalTokens??source.total_tokens)??inputTokens+output;
+  // Some ACP peers report non-cached inputTokens separately from cachedReadTokens/cachedWriteTokens.
+  // Fold cached counts into total input when snake_case input_tokens is used or totalTokens/field shape confirms separation.
+  const separateCached=cached>0&&(
+    (camelInput===undefined&&cached>input)
+    ||(explicitTotal!==undefined&&input+cacheWrite+cached+output===explicitTotal)
+    ||(explicitTotal===undefined&&source.cachedReadTokens!==undefined&&cached>input)
+  );
+  const inputTokens=separateCached?input+cacheWrite+cached:input;
+  const total=explicitTotal??inputTokens+output;
   return tokenCounts({inputTokens,outputTokens:output,cachedInputTokens:cached,reasoningOutputTokens:reasoning,totalTokens:total});
 }
 /** Emit only counts the prompt result actually carried. Missing usage stays absent. */

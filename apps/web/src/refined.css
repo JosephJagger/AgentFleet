@@ -1,0 +1,146 @@
+/* Refined UI details, applied to every theme. Loaded last.
+   1. Layers instead of borders  2. Lighter dark-mode weights  3. Ink-bleed text
+   4. Locked numerals and layout protection  5. Motion with a personality per action. */
+
+/* ---- Tokens ---------------------------------------------------------- */
+:root {
+  /* Weights: light mode keeps the standard ladder; dark mode drops one notch below. */
+  --fw-regular: 400; --fw-medium: 500; --fw-semibold: 600; --fw-bold: 660;
+  /* Soft black for shadows and insets; pure #000 is never used. */
+  --ink-black: 10 12 18;
+  --inset-rest: inset 0 1px 2px rgb(var(--ink-black) / .06);
+  --inset-focus: inset 0 2px 6px rgb(var(--ink-black) / .24), inset 0 0 0 1px rgb(var(--ink-black) / .08);
+  /* Decisive actions (drag, snap, hover): immediate, no overshoot. */
+  --ease-snap: cubic-bezier(.2, 0, 0, 1);
+  --dur-snap: 120ms;
+  /* Celebratory feedback (copied, liked): springy with a little overshoot. */
+  --ease-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --dur-spring: 420ms;
+  --ease-ink: cubic-bezier(.22, .61, .36, 1);
+  font-weight: var(--fw-regular);
+  font-variant-numeric: tabular-nums;
+}
+:root:is([data-theme="buzhoushan"], [data-theme="cyber"], [data-theme="midnight"], [data-theme="forest"], [data-theme="matrix"],
+         [data-theme="wizard"], [data-theme="starwars"], [data-theme="wukong"], [data-theme="jiangshan"]) {
+  /* Light text on dark glass blooms outward; thin it so strokes keep their shape. */
+  --fw-regular: 340; --fw-medium: 430; --fw-semibold: 520; --fw-bold: 590;
+  --inset-rest: inset 0 1px 2px rgb(4 6 10 / .38);
+  --inset-focus: inset 0 2px 7px rgb(4 6 10 / .62), inset 0 0 0 1px rgb(4 6 10 / .34);
+}
+
+/* ---- 1. Layers, not borders ------------------------------------------ */
+/* Each layer differs from its neighbour by about 2% lightness. */
+:root:root[data-theme] {
+  --layer-1: color-mix(in oklab, var(--canvas), var(--ink) 3%);
+  --layer-2: color-mix(in oklab, var(--canvas), var(--ink) 6%);
+  --layer-3: color-mix(in oklab, var(--canvas), var(--ink) 9%);
+  --paper: var(--layer-1);
+  --paper-solid: var(--layer-2);
+  --terminal: var(--layer-2);
+  --line: color-mix(in srgb, var(--ink) 6%, transparent);
+  --component-line: color-mix(in srgb, var(--ink) 7%, transparent);
+  --line-strong: color-mix(in srgb, var(--ink) 13%, transparent);
+  --surface-shadow: none;
+  --control-shadow: none;
+}
+:root:root[data-theme] :is(
+  .settings-block, .host-card, .runtime-release-panel, .modal, .activity-panel, .session-config-dialog, .usage-dialog,
+  .login-panel, .toast, .agent-picker-menu, .composer-add-popover, .markdown-code, .message-markdown code,
+  .markdown-file__actions a, .button, .fleet-shortcut, .rail-status > .fleet-shortcut, .catalog-search label,
+  .host-readiness, .primary-nav, .language-switcher select, .theme-switcher select,
+  input, select, textarea
+) { border-color: transparent; }
+:root:root[data-theme] :is(.modal, .activity-panel, .session-config-dialog, .usage-dialog, .agent-picker-menu, .composer-add-popover, .toast) {
+  box-shadow: 0 18px 50px rgb(var(--ink-black) / .16), 0 2px 8px rgb(var(--ink-black) / .06);
+}
+
+/* Secondary buttons lose their outline, so they take the next layer up to stay recognisable as controls. */
+:root:root[data-theme] .button:not(.button--primary, .button--share, .button--danger, .button--stop, .button--quiet, .button--danger-quiet):not(.composer-input .button) {
+  background: var(--layer-2);
+}
+:root:root[data-theme] .button:not(.button--primary, .button--share, .button--danger, .button--stop, .button--quiet, .button--danger-quiet):not(.composer-input .button):hover:not(:disabled) {
+  background: var(--layer-3);
+}
+
+/* Inputs sit in the surface like a recessed slot; focus presses the shadow deeper instead of adding a line. */
+:root:root[data-theme] :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), textarea, select, .catalog-search label):not(.composer-input *, .global-search-query *) {
+  background: var(--layer-2);
+  box-shadow: var(--inset-rest);
+  transition: box-shadow var(--dur-snap) var(--ease-snap), background-color var(--dur-snap) var(--ease-snap);
+}
+:root:root[data-theme] :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), textarea, select, .catalog-search label):not(.composer-input *, .global-search-query *):is(:focus, :focus-within, :focus-visible) {
+  outline: none;
+  border-color: transparent;
+  background: var(--layer-3);
+  box-shadow: var(--inset-focus);
+}
+/* The inner field of a composed input must not draw its own ring either. */
+/* The composer keeps the surface its theme gives it (--message-composer); only the focus ring changes. */
+:root:root[data-theme] .composer-input:focus-within { outline: none; box-shadow: var(--inset-focus); }
+:root:root[data-theme] :is(.composer-input, .catalog-search label) :is(input, textarea):focus-visible { outline: none; box-shadow: none; }
+
+/* ---- 3. Ink bleed ----------------------------------------------------- */
+.ink-char {
+  animation: ink-bleed 260ms var(--ease-ink) backwards;
+  animation-delay: var(--ink-delay, 0ms);
+}
+@keyframes ink-bleed {
+  from { opacity: 0; }
+  60% { opacity: .85; }
+  to { opacity: 1; }
+}
+/* Inline icons sit about 1/8 em below the baseline to align with the x-height. */
+.message-markdown :is(p, li, td, th, a, strong, em) > :is(svg, img.inline-icon, .inline-icon) {
+  vertical-align: -.125em;
+  position: relative;
+  top: .125em;
+}
+
+/* ---- 4. Layout protection --------------------------------------------- */
+.message-markdown :is(p, li, blockquote, dd, figcaption), .settings-view :is(p, li) { text-wrap: pretty; }
+:is(h1, h2, h3, h4, h5, h6) { text-wrap: balance; }
+/* Panels that expand open smoothly instead of jumping the grid. */
+@supports (interpolate-size: allow-keywords) {
+  :root { interpolate-size: allow-keywords; }
+  details::details-content {
+    block-size: 0;
+    overflow: clip;
+    transition: block-size 260ms var(--ease-snap), content-visibility 260ms allow-discrete;
+  }
+  details[open]::details-content { block-size: auto; }
+}
+.grid-disclosure { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 260ms var(--ease-snap); }
+.grid-disclosure[data-open="true"], .grid-disclosure[open] { grid-template-rows: 1fr; }
+.grid-disclosure > * { min-height: 0; overflow: hidden; }
+
+/* ---- 5. Motion personalities ------------------------------------------ */
+/* Decisive: controls respond at once and never bounce. */
+:where(button, a, summary, input, select, textarea, .button) {
+  transition-delay: 0s;
+  transition-timing-function: var(--ease-snap);
+}
+/* Dragging and snapping are immediate. Panels positioned through the `translate` property must never
+   animate it: the drag hook measures the live rectangle and writes it back. */
+[data-dragging], [style*="translate:"] { transition-property: none !important; }
+/* Celebratory: success feedback pops with a springy overshoot. */
+.copy-pop { animation: copy-pop var(--dur-spring) var(--ease-spring) both; transform-origin: center; }
+@keyframes copy-pop {
+  from { opacity: 0; transform: scale(.4) rotate(-18deg); }
+  to { opacity: 1; transform: scale(1) rotate(0); }
+}
+:root:root[data-theme] .toast { animation: toast-spring var(--dur-spring) var(--ease-spring) both; }
+@keyframes toast-spring {
+  from { opacity: 0; transform: translateY(14px) scale(.94); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-char, .copy-pop, :root:root[data-theme] .toast { animation: none; }
+  details::details-content, .grid-disclosure { transition: none; }
+}
+/* High contrast users keep visible outlines and focus rings. */
+@media (prefers-contrast: more) {
+  :root:root[data-theme] { --line: color-mix(in srgb, var(--ink) 55%, transparent); --component-line: color-mix(in srgb, var(--ink) 55%, transparent); --line-strong: var(--ink); }
+  :root:root[data-theme] :is(.settings-block, .host-card, .modal, .button, input, select, textarea, .composer-input) { border-color: var(--component-line); }
+  :root:root[data-theme] :is(input, textarea, select, .composer-input):is(:focus, :focus-within, :focus-visible) { outline: 2px solid var(--cobalt); outline-offset: 2px; }
+}

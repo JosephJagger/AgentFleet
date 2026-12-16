@@ -1,5 +1,6 @@
 import { voiceSignal } from "../lib/voice-signal";
-import { MAX_AUTO_REDIALS, voiceStatus } from "../lib/voice-status";
+import { isIOSWorkbench } from "../lib/ios-voice";
+import { MAX_AUTO_REDIALS, useVoiceStatus, voiceStatus } from "../lib/voice-status";
 import {saveReloadConnection,clearReloadConnection} from '../lib/reload-connections';
 import {displayName} from '../lib/display-name';
 import {DEFAULT_LIVE_WELCOME,normalizeWelcomeText,LIVE_WELCOME_INTERVAL_MS,welcomeEligible,type WelcomeBridge} from '../lib/live-interactions';
@@ -63,6 +64,12 @@ export function NativeVoicePanel({ sessionId, canStart, activeTurnId, onActiveCh
   useEffect(()=>{if(transcriptArea.current) transcriptArea.current.scrollTop=transcriptArea.current.scrollHeight;},[transcript]);
   const [playBlocked, setPlayBlocked] = useState(false);
   const audio = useRef<HTMLAudioElement>(null);
+  const currentCall = useVoiceStatus();
+  // WKWebView can require a second user gesture after the WebRTC handshake.
+  // Keep the playback button reachable even when the coordinator auto-collapses.
+  useEffect(() => {
+    if (globalMachineId && isIOSWorkbench() && playBlocked && phase === "connected") setExpanded(true);
+  }, [globalMachineId, playBlocked, phase]);
   const outputSupported=typeof HTMLMediaElement!=='undefined'&&'setSinkId' in HTMLMediaElement.prototype;
   useEffect(()=>{let current=true;const element=audio.current as (HTMLAudioElement&{setSinkId?:(id:string)=>Promise<void>})|null;if(element?.setSinkId)void element.setSinkId(devices.speaker).then(()=>{if(current)setDeviceError('');}).catch(()=>{if(current)setDeviceError(t('扬声器切换失败，请检查权限或选择系统默认'));});return()=>{current=false;};},[devices.speaker]);
   const generation = useRef(0);
@@ -159,6 +166,13 @@ export function NativeVoicePanel({ sessionId, canStart, activeTurnId, onActiveCh
       const stream = await navigator.mediaDevices.getUserMedia(voiceMicrophoneConstraints(devices.microphone));
       if (!current()) { stream.getTracks().forEach(track => track.stop()); return; }
       resources.current.stream = stream;setMeterStream(stream);
+      if (globalMachineId && isIOSWorkbench()) {
+        // The host App can end WebKit capture on backgrounding. A live peer
+        // alone would otherwise keep showing "connected" with no microphone.
+        for (const track of stream.getAudioTracks()) {
+          track.addEventListener("ended", () => fail(t("语音音频连接中断，麦克风已关闭，请重新开始"), "MIC_ENDED", true), { once: true });
+        }
+      }
       voiceSignal.attach("mic", stream, popoverId);
       const peer = new RTCPeerConnection();
       resources.current.peer = peer;
@@ -334,6 +348,10 @@ export function NativeVoicePanel({ sessionId, canStart, activeTurnId, onActiveCh
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [active]);
+  // Swift consumes the session menu click before React. Remove that native
+  // entry during a Web call so it cannot start a competing microphone.
+  if (menuEntry && isIOSWorkbench() && currentCall.kind === "global" &&
+      currentCall.phase !== "idle" && currentCall.phase !== "error") return null;
   const callPanel = expanded && <div ref={panel} style={dragging.style} id={popoverId} className={`native-voice__popover${globalMachineId ? " native-voice__popover--global" : ""}`} role="region" aria-label={t("原生实时语音")}>
     <div className="native-voice__head voice-drag-handle" {...dragging.handle}><strong>{t(globalMachineId ? "面板语音总控" : "语音通话")}</strong><button type="button" className="native-voice__close" aria-label={t("收起语音控制")} onClick={() => { setExpanded(false); trigger.current?.focus(); }}><X size={16} /></button></div>
     <div className={`native-voice__orb${active && !muted ? " native-voice__orb--live" : ""}`} aria-hidden="true">{(phase === "connecting" || phase === "recovering") && <LoaderCircle className="spin" size={24} />}</div>
@@ -359,6 +377,6 @@ export function NativeVoicePanel({ sessionId, canStart, activeTurnId, onActiveCh
       {active && <i className="native-voice__indicator" aria-hidden="true" />}
     </button>
     {portalHost ? createPortal(callPanel, portalHost) : callPanel}
-    <audio ref={audio} autoPlay />
+    <audio ref={audio} autoPlay playsInline />
   </div>;
 }

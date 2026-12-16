@@ -8,6 +8,7 @@ import { t, systemText } from "../i18n";
 import type { CommandReceipt, FleetSession, Machine, HostOperation } from "../lib/types";
 
 const operations = {
+  "providers.read": "查看模型提供方配置", "providers.default": "设置默认模型提供方", "providers.save": "保存自定义模型网关",
   "windows.setup": "安装或修复 Windows 原生沙箱",
   "gateway.read": "查看网关账号状态", "remote.status": "查看原生远程控制状态", "voice.catalog": "实验：查看原生音色目录", "plugin.search": "实验：搜索原生插件",
   "subagents.read": "查看当前会话子代理",
@@ -23,9 +24,9 @@ const operations = {
   "memory.status": "实验：查看记忆状态", "history.search": "实验：搜索原生会话内容", "timeline.read": "实验：查看原生时间轴", "nativeQueue.read": "实验：查看原生队列", "turn.settings": "实验：调整当前任务设置",
 } as const;
 type Operation = keyof typeof operations;
-const statusLabel = (status: string) => ({ available: "已读取", partialFailure: "部分未完成，请检查原生状态后再操作", notConfigured: "未配置原生管理限制", notApplicable: "此平台不适用", savedRequiresReconnect: "已保存；重新连接 Codex 后生效", unavailable: "未上报", completed: "主机已完成", reset: "重置卡已使用，额度已重新读取", alreadyRedeemed: "此操作已使用过重置卡，没有重复消耗", noCredit: "当前没有可用重置卡", nothingToReset: "当前额度无需重置，没有消耗卡片", loggedIn: "已登录", notLoggedIn: "未登录", awaitingAuthorization: "等待完成官方授权", applied: "设置已发布，本轮后续步骤按原生规则生效", targetUnavailable: "目标任务已不可更新，未修改设置" }[status] ?? status);
+const statusLabel = (status: string) => ({ savedUnverified: "原生已返回写入回执，但未确认生效；请重新读取，勿重复提交", available: "已读取", partialFailure: "部分未完成，请检查原生状态后再操作", notConfigured: "未配置原生管理限制", notApplicable: "此平台不适用", savedRequiresReconnect: "已保存；重新连接 Codex 后生效", unavailable: "未上报", completed: "主机已完成", reset: "重置卡已使用，额度已重新读取", alreadyRedeemed: "此操作已使用过重置卡，没有重复消耗", noCredit: "当前没有可用重置卡", nothingToReset: "当前额度无需重置，没有消耗卡片", loggedIn: "已登录", notLoggedIn: "未登录", awaitingAuthorization: "等待完成官方授权", applied: "设置已发布，本轮后续步骤按原生规则生效", targetUnavailable: "目标任务已不可更新，未修改设置" }[status] ?? status);
 const experimentalOperation = (op: Operation) => ["voice.catalog", "plugin.search", "memory.status", "history.search", "timeline.read", "nativeQueue.read", "turn.settings", "experiment.configure", "memory.mode", "memory.reset", "nativeQueue.update", "nativeQueue.delete", "nativeQueue.reorder", "diagnostics.read"].includes(op);
-const needsConfirmation = (op: Operation) => !["gateway.read", "remote.status", "voice.catalog", "plugin.search", "subagents.read", "account.read", "usage.read", "resetCards.read", "goal.set", "mcp.login", "provider.read", "attachments.read", "memory.status", "history.search", "timeline.read", "nativeQueue.read", "config.requirements", "plugin.catalog", "goal.read", "apps.installed", "apps.read", "sections.read", "diagnostics.read", "workspaceMessages.read", "windows.readiness", "mcp.catalog", "mcp.resource", "files.search", "files.list"].includes(op);
+const needsConfirmation = (op: Operation) => !["providers.read", "gateway.read", "remote.status", "voice.catalog", "plugin.search", "subagents.read", "account.read", "usage.read", "resetCards.read", "goal.set", "mcp.login", "provider.read", "attachments.read", "memory.status", "history.search", "timeline.read", "nativeQueue.read", "config.requirements", "plugin.catalog", "goal.read", "apps.installed", "apps.read", "sections.read", "diagnostics.read", "workspaceMessages.read", "windows.readiness", "mcp.catalog", "mcp.resource", "files.search", "files.list"].includes(op);
 
 const operationGroups = { account: "账号与额度", session: "会话与目标", integrations: "插件、应用与 MCP", workspace: "项目文件与命令", environment: "原生环境检查", experimental: "已验证的实验能力" } as const;
 function operationGroup(op: Operation): keyof typeof operationGroups {
@@ -37,10 +38,10 @@ function operationGroup(op: Operation): keyof typeof operationGroups {
   return "environment";
 }
 
-export function CodexOperationsPanel({ session, commands = [], machine, hostOperations = [], onChanged, groups, title, initialOperation }: { groups?: (keyof typeof operationGroups)[]; title?: string; initialOperation?: Operation; session?: FleetSession; commands?: CommandReceipt[]; machine?: Machine; hostOperations?: HostOperation[]; onChanged: () => void }) {
+export function CodexOperationsPanel({ session, commands = [], machine, hostOperations = [], onChanged, groups, title, initialOperation, queueOnly = false }: { queueOnly?: boolean; groups?: (keyof typeof operationGroups)[]; title?: string; initialOperation?: Operation; session?: FleetSession; commands?: CommandReceipt[]; machine?: Machine; hostOperations?: HostOperation[]; onChanged: () => void }) {
   const [operation, setOperation] = useState<Operation>(initialOperation ?? "usage.read");
   const [fields, setFields] = useState<Record<string, string>>({});
-  const [experimental, setExperimental] = useState(false);
+  const [experimental, setExperimental] = useState(queueOnly);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -58,12 +59,20 @@ export function CodexOperationsPanel({ session, commands = [], machine, hostOper
   const result = (hostReceipt?.result?.codexResult as CommandReceipt["codexResult"]) ?? receipt?.codexResult;
   const allowed = machine ? machine.reachability === "live" && machine.maintenanceCapabilities?.includes("codex.host") === true : session?.actions?.manage?.allowed === true;
   const editable = (!experimentalOperation(operation) || experimental) && (operation !== "turn.settings" || !!session?.activeTurnId) && allowed && !busy && !pending;
-  const input = (key: string, label: string, optional = false) => <label key={key}>{t(label)}<input value={fields[key] ?? ""} required={!optional} maxLength={key === "objective" ? 2000 : key === "uri" ? 2048 : 256} onChange={event => setFields({ ...fields, [key]: event.target.value })} /></label>;
+  const input = (key: string, label: string, optional = false) => <label key={key}>{t(label)}<input value={fields[key] ?? ""} required={!optional} maxLength={key === "objective" ? 2000 : (key === "uri" || key === "baseUrl") ? 2048 : 256} onChange={event => setFields({ ...fields, [key]: event.target.value })} /></label>;
   async function run(cursor?: string) {
     if (!editable || needsConfirmation(operation) && !confirmed) return;
     const args: Record<string, unknown> = {};
     if (experimentalOperation(operation)) args.experimental = true;
     if (cursor) args.cursor = cursor;
+    if (["providers.default", "providers.save"].includes(operation)) {
+      args.version = fields.version?.trim();
+      if (fields.providerId?.trim()) args.providerId = fields.providerId.trim();
+      if (operation === "providers.save") {
+        args.name = fields.name?.trim(); args.baseUrl = fields.baseUrl?.trim();
+        if (fields.envKey?.trim()) args.envKey = fields.envKey.trim();
+      }
+    }
     if (operation === "windows.setup") args.mode = fields.mode ?? "unelevated";
     if (operation === "files.search") args.query = fields.query?.trim();
     if (operation === "files.list" && fields.path?.trim()) args.path = fields.path.trim();
@@ -121,8 +130,13 @@ export function CodexOperationsPanel({ session, commands = [], machine, hostOper
   }
   return <details className="codex-settings-panel codex-operations-panel config-disclosure"><ConfigDisclosureSummary icon={Settings2}>{t(title ?? "Codex 工具与账号")}</ConfigDisclosureSummary><div className="config-disclosure__body">
     <form className="stack-form" onSubmit={event => { event.preventDefault(); void run(); }}>
-      <label className="checkbox-row"><input type="checkbox" checked={experimental} disabled={busy || pending} onChange={e => { setExperimental(e.target.checked); if (!e.target.checked && experimentalOperation(operation)) { setOperation(initialOperation ?? "usage.read"); setFields({}); setSubmitted(undefined); } setConfirmed(false); }} />{t("显示已验证的 Codex 实验接口")}</label>
-      <label>{t("操作")}<select value={operation} disabled={busy || pending} onChange={event => { setOperation(event.target.value as Operation); setFields({}); setConfirmed(false); setMessage(""); setSubmitted(undefined); }}>{Object.entries(operationGroups).map(([group, title]) => { const entries = Object.entries(operations).filter(([key]) => operationGroup(key as Operation) === group && (!groups || groups.includes(group as keyof typeof operationGroups)) && (!groups || !session || !HOST_CODEX_OPERATIONS.includes(key)) && (!groups || !["nativeQueue.update", "nativeQueue.delete", "nativeQueue.reorder"].includes(key)) && (!machine || HOST_CODEX_OPERATIONS.includes(key)) && (experimental || !experimentalOperation(key as Operation))); return entries.length ? <optgroup key={group} label={t(title)}>{entries.map(([key, label]) => <option key={key} value={key}>{t(label)}</option>)}</optgroup> : null; })}</select></label>
+      {!queueOnly && <label className="checkbox-row"><input type="checkbox" checked={experimental} disabled={busy || pending} onChange={e => { setExperimental(e.target.checked); if (!e.target.checked && experimentalOperation(operation)) { setOperation(initialOperation ?? "usage.read"); setFields({}); setSubmitted(undefined); } setConfirmed(false); }} />{t("显示已验证的 Codex 实验接口")}</label>}
+      <label>{t("操作")}<select value={operation} disabled={busy || pending} onChange={event => { setOperation(event.target.value as Operation); setFields({}); setConfirmed(false); setMessage(""); setSubmitted(undefined); }}>{Object.entries(operationGroups).map(([group, title]) => { const entries = Object.entries(operations).filter(([key]) => operationGroup(key as Operation) === group && (!queueOnly || key.startsWith("nativeQueue.")) && (!groups || groups.includes(group as keyof typeof operationGroups)) && (!groups || !session || !HOST_CODEX_OPERATIONS.includes(key)) && (!groups || !["nativeQueue.update", "nativeQueue.delete", "nativeQueue.reorder"].includes(key)) && (!machine || HOST_CODEX_OPERATIONS.includes(key)) && (experimental || !experimentalOperation(key as Operation))); return entries.length ? <optgroup key={group} label={t(title)}>{entries.map(([key, label]) => <option key={key} value={key}>{t(label)}</option>)}</optgroup> : null; })}</select></label>
+      {["providers.default", "providers.save"].includes(operation) && <>
+        {input("version", "刚读取的提供方配置版本")}{input("providerId", "提供方 ID（新建网关时留空）", operation === "providers.save")}
+        {operation === "providers.save" && <>{input("name", "网关显示名称")}{input("baseUrl", "HTTPS 网关地址")}{input("envKey", "主机上的环境变量名（不填写密钥）", true)}</>}
+        <p>{t("先查看提供方配置并核对版本。修改影响主机上的原生环境；默认提供方用于新会话，已有会话不会迁移。环境变量留空表示保留原有认证配置。")}</p>
+      </>}
       {operation === "windows.setup" && <label>{t("安装方式")}<select value={fields.mode ?? "unelevated"} onChange={e=>{setFields({...fields,mode:e.target.value});setConfirmed(false);}}><option value="unelevated">{t("当前用户")}</option><option value="elevated">{t("管理员安装（需主机本地确认）")}</option></select></label>}
       {["account.login", "account.logout"].includes(operation) && <p>{t("这会修改宿主机默认 Codex 环境的登录状态，并影响使用该环境的其他原生会话。登录只在 OpenAI 官方页面完成，面板不接收密码或认证文件。")}</p>}
       {operation === "files.search" && input("query", "文件搜索词")}
@@ -168,6 +182,13 @@ export function CodexOperationsPanel({ session, commands = [], machine, hostOper
     {!errorText && message && <p role="status">{message}</p>}
     {!errorText && !message && !result && waitingForReceipt && <p role="status">{t("请求已提交，正在等待宿主机回执。")}</p>}
     {!errorText && !message && !result && (hostReceipt?.state === "unknown" || receipt?.state === "unknown") && <p role="status">{t("结果待核验")}</p>}
+    {machine && result?.operation === "providers.read" && result.rows[0]?.name === "version" && <div className="workspace-actions">
+      <button type="button" disabled={busy || pending} onClick={() => { setOperation("providers.save"); setFields({version: result.rows[0]!.detail}); setConfirmed(false); }}>{t("新建网关")}</button>
+      {result.rows.slice(2).map(row => <span key={row.name}>
+        <button type="button" disabled={busy || pending || result.rows[1]?.status !== "可修改"} onClick={() => { setOperation("providers.default"); setFields({version: result.rows[0]!.detail, providerId: row.name}); setConfirmed(false); }}>{t("设为默认")}: {row.detail}</button>
+        {row.status === "customGateway · 可编辑" && <button type="button" disabled={busy || pending} onClick={() => { setOperation("providers.save"); setFields({version: result.rows[0]!.detail, providerId: row.name, name: row.detail}); setConfirmed(false); }}>{t("编辑网关")}: {row.detail}</button>}
+      </span>)}
+    </div>}
     {result && <div className="codex-operation-result" aria-live="polite"><p>{t("宿主机返回")}: {t(statusLabel(result.status))}</p>{result.rows.length > 0 && <dl>{result.rows.map((row, index) => <div key={index}><dt>{codexOperationRowText(result.operation, row, "name")}<small>{codexOperationRowText(result.operation, row, "status")}</small></dt><dd>{codexOperationRowText(result.operation, row, "detail")}</dd></div>)}</dl>}{result.url && <a className="button button--quiet" href={result.url} target="_blank" rel="noopener noreferrer">{t("打开授权页面")}</a>}{result.nextCursor && <button className="button button--quiet" disabled={!editable} onClick={() => void run(result.nextCursor)}>{t("下一页")}</button>}{result.status === "unavailable" && <p>{t("当前账号未返回此项数据，无法据此计算用量。")}</p>}</div>}
   </div></details>;
 }

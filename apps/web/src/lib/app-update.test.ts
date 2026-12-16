@@ -23,10 +23,10 @@ describe("frontend build detection", () => {
     expect(await newBuildAvailable(reply(page("/assets/index-new.js"), false), "/assets/index-old.js")).toBe(false);
     expect(await newBuildAvailable(reply(page("/assets/index-new.js")), undefined)).toBe(false);
   });
-  it("treats network failures as no update and bypasses the HTTP cache", async () => {
+  it("revalidates the entry with the server and treats network failures as no update", async () => {
     expect(await newBuildAvailable(vi.fn(async () => { throw new Error("offline"); }) as unknown as typeof fetch, "/assets/index-old.js")).toBe(false);
     const fetcher = reply(page("/assets/index-old.js"));
     await newBuildAvailable(fetcher, "/assets/index-old.js");
-    expect(fetcher).toHaveBeenCalledWith("/", expect.objectContaining({ cache: "no-store" }));
+    expect(fetcher).toHaveBeenCalledWith("/", expect.objectContaining({ cache: "no-cache" }));
   });
 });

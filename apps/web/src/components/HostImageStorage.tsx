@@ -1,6 +1,7 @@
 import { wordSpace, t, locale, systemText } from "../i18n";
 import { imageSpace } from "../lib/image-space";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
+import { useVisiblePoll } from "./useVisiblePoll";
 import { Paperclip, RefreshCw } from "lucide-react";
 import { api } from "../lib/api";
 import type { CloudImageUsage } from "../lib/types";
@@ -8,7 +9,8 @@ import { SessionImageStorage } from "./SessionImageStorage";
 import { HostDisclosure } from "./HostDisclosure";
 
 
-export function HostImageStorage({ machineId, name }: { machineId: string; name: string }) {
+export function HostImageStorage({ machineId, name, active = true }: { machineId: string; name: string; active?: boolean }) {
+  const [showSessions, setShowSessions] = useState(false);
   const [usage, setUsage] = useState<CloudImageUsage>();
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<CloudImageUsage>();
@@ -21,11 +23,7 @@ export function HostImageStorage({ machineId, name }: { machineId: string; name:
     try { const next = await api.machineImages(machineId, signal); if (!signal?.aborted) { setUsage(current => current?.machineId === next.machineId && current.revision > next.revision ? current : next); setError(""); } }
     catch (reason) { if (!signal?.aborted) setError((reason as Error).message); }
   }, [machineId]);
-  useEffect(() => {
-    const controller = new AbortController(); const reload = () => { void refresh(controller.signal); };
-    reload(); window.addEventListener("focus", reload); const timer = window.setInterval(reload, 15_000);
-    return () => { controller.abort(); clearInterval(timer); window.removeEventListener("focus", reload); };
-  }, [refresh]);
+  useVisiblePoll(active, 15_000, refresh);
   const canClear = usage?.canClear === true && usage.pendingImageCommands === 0 && usage.imageCount > 0;
   const previewCurrent = preview?.machineId === machineId && preview?.revision === usage?.revision && canClear;
   async function clearCloud() {
@@ -42,7 +40,7 @@ export function HostImageStorage({ machineId, name }: { machineId: string; name:
   const description = usage
     ? t("{0} 张图片 · 云端 {1} / {2}", usage.imageCount, imageSpace(usage.usedBytes), imageSpace(usage.quotaBytes))
     : t("查看用量并按会话清理附件");
-  return <HostDisclosure className={`host-storage-disclosure host-storage-disclosure--${usage?.level ?? "normal"}`} title={t("附件存储与清理")} description={description} icon={<Paperclip size={21} />}>
+  return <HostDisclosure className={`host-storage-disclosure host-storage-disclosure--${usage?.level ?? "normal"}`} title={t("附件存储与清理")} description={description} icon={<Paperclip size={21} />} onOpenChange={open => { if (open) setShowSessions(true); }}>
     <section className={`host-image-storage host-image-storage--${usage?.level ?? "normal"}`} aria-label={t("附件存储与清理")}>
     <header><div className="host-image-storage__title"><div><h2>{t("存储用量")}</h2><p>{name} {wordSpace()}{t("· 图片使用云端配额，文件暂存在主机项目中")}</p></div></div>
       <button type="button" className="icon-button" aria-label={t("刷新附件用量")} onClick={() => void refresh()}><RefreshCw size={16} /></button></header>
@@ -68,6 +66,6 @@ export function HostImageStorage({ machineId, name }: { machineId: string; name:
       </div>
     </> : <p className="subtle">{t("正在读取图片空间…")}</p>}
     {error && <p className="catalog-error" role="alert">{systemText(error)}</p>}
-    </section><SessionImageStorage key={`${machineId}:${clearedRevision}`} machineId={machineId} />
+    </section>{showSessions && <SessionImageStorage key={`${machineId}:${clearedRevision}`} machineId={machineId} />}
   </HostDisclosure>;
 }

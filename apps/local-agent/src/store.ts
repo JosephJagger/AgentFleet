@@ -3,8 +3,10 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { chmod, mkdir, open, readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { threadProvider } from "./provider-identity.js";
+import type { ProviderId } from "./provider-catalog.js";
 import { MAX_PROJECTS, STATE_SCHEMA_VERSION } from "./constants.js";
 import { AgentError } from "./errors.js";
 import { syncDirectory } from "./durable-file.js";
@@ -273,6 +275,14 @@ export interface EventInput {
   contentEpoch?: number;
 }
 
+function syncThreadBinding(state: AgentState, thread: ManagedThread): void {
+  const binding = state.nativeThreadBindings[thread.nativeThreadId];
+  if (!binding) return;
+  binding.contentEpoch = thread.contentEpoch;
+  binding.projectId = thread.projectId;
+  if (thread.sessionCwd !== undefined) binding.sessionCwd = thread.sessionCwd;
+}
+
 function appendEventToState(state: AgentState, input: EventInput): DurableAgentEvent {
   const stream = state.producerStreams[input.producerEpoch];
   if (!stream) throw new AgentError("PRODUCER_EPOCH_UNKNOWN", "producer epoch has not been initialized");
@@ -328,6 +338,9 @@ export class StateStore {
   private database: DatabaseSync | undefined;
   /** Revision of the exact row this process last committed or loaded. */
   private committedStamp: string | undefined;
+  private revisionQuery: StatementSync | undefined;
+  private receiptInsert: StatementSync | undefined;
+  private outboxIds: Set<string> | undefined;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -422,11 +435,99 @@ export class StateStore {
     return structuredClone(this.state);
   }
 
+  pairingCredential(): AgentState["pairing"] {
+    this.ensureFresh();
+    return structuredClone(this.state.pairing);
+  }
+
+  streamsAcknowledged(watermarks: readonly {producerEpoch: string; throughHostSeq: number}[]): boolean {
+    this.ensureFresh();
+    return watermarks.every(({producerEpoch, throughHostSeq}) => {
+      const stream = this.state.producerStreams[producerEpoch];
+      return stream !== undefined && stream.lastAckedSeq >= throughHostSeq;
+    });
+  }
+
+  discoveryTargets() {
+    this.ensureFresh();
+    const managed = Object.values(this.state.managedThreads);
+    return {
+      metadataRevisions: Object.fromEntries(managed.map(thread => [thread.nativeThreadId, thread.metadataRevision ?? 0])),
+      background: structuredClone(managed.filter(thread => thread.backgroundCommands?.length)),
+    };
+  }
+
+  projectRecords(): ProjectRecord[] {
+    this.ensureFresh();
+    return structuredClone(this.state.projects);
+  }
+
+  previousSessionCwd(threadId: string): string | undefined {
+    this.ensureFresh();
+    return (this.state.managedThreads[threadId] ?? this.state.discoveredThreads[threadId])?.sessionCwd;
+  }
+
+  discoveryUsage(threadId: string, projectId: string) {
+    this.ensureFresh();
+    if (this.state.projectContentPolicies[projectId]?.syncContent === false) return { syncContent: false } as const;
+    const prior = this.state.managedThreads[threadId]?.nativeUsage ?? this.state.discoveredThreads[threadId]?.nativeUsage;
+    return { syncContent: true, prior: structuredClone(prior) } as const;
+  }
+
+  /** Only clone the selected rotating window, never unrelated outbox bodies. */
+  historyWindow(offset: number) {
+    this.ensureFresh();
+    const managed = Object.values(this.state.managedThreads);
+    const eligible = managed.filter(thread => {
+      const canSync = thread.historySyncInitialized === true ||
+        (thread.historyMode === "paginated" && threadProvider(thread.nativeThreadId) === "codex");
+      return canSync && !thread.realtimeSessionId && thread.activeTurnId === undefined && !this.state.projectReservations[thread.projectId];
+    }).sort((a,b) => a.nativeThreadId.localeCompare(b.nativeThreadId));
+    const start = offset % Math.max(eligible.length, 1);
+    const threads = Array.from({length: Math.min(25, eligible.length)}, (_, i) => eligible[(start+i) % eligible.length]!);
+    return { discoveredCount: Object.keys(this.state.discoveredThreads).length + managed.length,
+      total: eligible.length, start, threads: structuredClone(threads) };
+  }
+
+  idleHistoryThread(threadId: string): ManagedThread | undefined {
+    this.ensureFresh();
+    const thread = this.state.managedThreads[threadId];
+    if (!thread || thread.activeTurnId || thread.realtimeSessionId || this.state.projectReservations[thread.projectId]) return undefined;
+    return structuredClone(thread);
+  }
+
+  // Bound pending body data while the relay drains it to the control plane.
+  historyPageTarget(threadId: string): ManagedThread | undefined {
+    this.ensureFresh();
+    if (this.state.outbox.length >= 1000) return undefined;
+    return structuredClone(this.state.managedThreads[threadId]);
+  }
+
   /** One managed thread, without cloning the outbox or the rest of the snapshot. */
   managedThread(threadId: string): ManagedThread | undefined {
     this.ensureFresh();
     const thread = this.state.managedThreads[threadId];
     return thread ? structuredClone(thread) : undefined;
+  }
+
+  /** Deltas need only immutable scalar bindings, never the potentially large history digests. */
+  volatileBinding(threadId: string) {
+    this.ensureFresh();
+    const thread = this.state.managedThreads[threadId];
+    if (!thread) return undefined;
+    const { appServerEpoch, realtimeSessionId, logicalSessionId, executionSegmentId, projectId } = thread;
+    return { appServerEpoch, realtimeSessionId, logicalSessionId, executionSegmentId, projectId };
+  }
+
+  projectDirectoryKey(projectId: string): string | undefined {
+    this.ensureFresh();
+    const project = this.state.projects.find(candidate => candidate.id === projectId);
+    return project && JSON.stringify([project.device, project.inode]);
+  }
+
+  syncsProjectContent(projectId: string): boolean {
+    this.ensureFresh();
+    return this.state.projectContentPolicies[projectId]?.syncContent !== false;
   }
 
   /** Persisted events waiting for acknowledgement, in host sequence order. */
@@ -437,11 +538,15 @@ export class StateStore {
 
   outboxHas(eventId: string): boolean {
     this.ensureFresh();
-    return this.state.outbox.some(event => event.eventId === eventId);
+    // A mutator may still change the draft. Never build a reusable index on it.
+    if (this.database?.isTransaction) return this.state.outbox.some(event => event.eventId === eventId);
+    this.outboxIds ??= new Set(this.state.outbox.map(event => event.eventId));
+    return this.outboxIds.has(eventId);
   }
 
   externalProjectActivity(projectId: string, appServerEpoch: string): DiscoveredThread | undefined {
-    const activity = externalProjectActivity(this.snapshot(), projectId, appServerEpoch);
+    this.ensureFresh();
+    const activity = externalProjectActivity(this.state, projectId, appServerEpoch);
     return activity ? structuredClone(activity) : undefined;
   }
 
@@ -455,6 +560,7 @@ export class StateStore {
         // length can stay the same for a same-sized write in the same millisecond,
         // so those are not a safe stamp. Skip the full parse only when revision matches.
         if (this.readStamp() !== this.committedStamp) this.state = this.readCurrentState();
+        this.outboxIds = undefined;
         mutated = true;
         const value = mutator(this.state);
         if (isPromiseLike(value)) {
@@ -546,6 +652,8 @@ export class StateStore {
   close(): void {
     if (!this.database?.isOpen) return;
     if (this.database.isTransaction) this.database.exec("ROLLBACK");
+    this.revisionQuery = undefined;
+    this.receiptInsert = undefined;
     this.database.close();
     this.database = undefined;
   }
@@ -579,9 +687,8 @@ export class StateStore {
 
   /** Monotonic commit counter. It changes on every write, including another connection's. */
   private readStamp(): string | undefined {
-    const row = this.requireDatabase().prepare(
-      "SELECT revision FROM agent_state WHERE singleton = 1",
-    ).get() as { revision: number | bigint } | undefined;
+    this.revisionQuery ??= this.requireDatabase().prepare("SELECT revision FROM agent_state WHERE singleton = 1");
+    const row = this.revisionQuery.get() as { revision: number | bigint } | undefined;
     return row ? String(row.revision) : undefined;
   }
 
@@ -611,6 +718,7 @@ export class StateStore {
   private readCurrentState(): AgentState {
     const row = this.requireStateRow();
     const validated = this.parseStateRow(row);
+    this.outboxIds = undefined;
     this.committedStamp = String(row.revision);
     return validated;
   }
@@ -749,7 +857,14 @@ export class StateStore {
     const state = this.snapshot();
     const ignored = new Set(recoverableClaims.filter(id => recoverableClaimTimeout(state.commandJournal[id])));
     return this.auxiliaryActivities.size === 0 && !state.panelVoiceRuntime && !Object.values(state.maintenanceOperations).some(operation => operation.state === "running" && ["images.preview", "images.clean", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"].includes(operation.operationType)) &&
-      !Object.values(state.managedThreads).some((thread) => thread.activeTurnId !== undefined || thread.realtimeSessionId !== undefined) &&
+      !Object.values(state.managedThreads).some((thread) =>
+        thread.activeTurnId !== undefined ||
+        thread.realtimeSessionId !== undefined ||
+        (!thread.archived && Boolean(thread.backgroundCommands?.some(entry =>
+          entry.logicalSessionId === thread.logicalSessionId &&
+          entry.executionSegmentId === thread.executionSegmentId &&
+          entry.contentEpoch === thread.contentEpoch,
+        )))) &&
       !Object.values(state.approvals).some((approval) => approval.state === "pending" || approval.state === "delivery_unknown") &&
       !Object.values(state.commandJournal).some((command) => ["claimed", "invoking", "responded", "unknown"].includes(command.state) && !ignored.has(command.commandId) && !state.recoveryDisposals?.[command.commandId]) &&
       Object.values(state.projectReservations).every(reservation => ignored.has(reservation.commandId));
@@ -885,6 +1000,43 @@ export class StateStore {
     });
   }
 
+  /** One durable write for all providers sharing this directory. */
+  async addProjectProviders(directory: ProjectRecord, providers: readonly ProviderId[]): Promise<ProjectRecord[]> {
+    return this.update(state => {
+      const siblings = state.projects.filter(project => project.root === directory.root);
+      const worktree = siblings.find(project => project.worktree && !project.worktree.removedAt)?.worktree;
+      const policies = siblings.flatMap(project => state.projectContentPolicies[project.id] ?? []);
+      const registered = providers.map(provider => {
+        const existing = siblings.find(project => (project.provider ?? "codex") === provider);
+        if (existing) {
+          if (existing.device !== directory.device || existing.inode !== directory.inode || existing.worktree?.removedAt) {
+            throw new AgentError("PROJECT_IDENTITY_CHANGED", "现有项目的目录已变化，请先核验宿主机路径");
+          }
+          if ((existing.source ?? "explicit") !== "explicit") {
+            const aliasTaken = state.projects.some(project => (project.provider ?? "codex") === provider &&
+              (project.source ?? "explicit") === "explicit" && project.id !== existing.id && project.alias === existing.alias);
+            if (aliasTaken) throw new AgentError("PROJECT_ALIAS_EXISTS", `项目名称 ${existing.alias} 已被 ${provider} 中的其他目录使用`);
+            existing.source = "explicit";
+          }
+          return existing;
+        }
+        if (state.projects.some(project => (project.provider ?? "codex") === provider &&
+          (project.source ?? "explicit") === "explicit" && project.alias === directory.alias)) {
+          throw new AgentError("PROJECT_ALIAS_EXISTS", `项目名称 ${directory.alias} 已被 ${provider} 中的其他目录使用`);
+        }
+        if (state.projects.length >= MAX_PROJECTS) throw new AgentError("PROJECT_LIMIT_REACHED", "主机已达到项目登记上限");
+        const project: ProjectRecord = { ...directory, id: identifier("proj"), provider, sharedRegistration: true, ...(worktree ? { worktree: { ...worktree } } : {}) };
+        state.projects.push(project);
+        if (policies.length) state.projectContentPolicies[project.id] = {
+          syncContent: policies.every(policy => policy.syncContent),
+          retentionDays: Math.min(...policies.map(policy => policy.retentionDays)),
+        };
+        return project;
+      });
+      return structuredClone(registered);
+    });
+  }
+
   async beginProducerEpoch(epoch: string): Promise<void> {
     await this.update((state) => {
       state.activeProducerEpoch = epoch;
@@ -922,6 +1074,18 @@ export class StateStore {
         if (input.nativeThreadId !== threadId || input.logicalSessionId !== thread.logicalSessionId || input.executionSegmentId !== thread.executionSegmentId || input.appServerEpoch !== epoch) {
           throw new AgentError("PRECONDITION_INVALID", "event batch does not match the managed thread");
         }
+        if (input.type === "item.completed" && input.nativeItemId && input.nativeTurnId && threadId.startsWith("acp_antigravity_")) {
+          const pending = thread.backgroundCommands ?? [];
+          const matches = (entry: typeof pending[number]) => entry.itemId === input.nativeItemId && entry.turnId === input.nativeTurnId
+            && entry.contentEpoch === input.contentEpoch && entry.logicalSessionId === input.logicalSessionId && entry.executionSegmentId === input.executionSegmentId;
+          if (input.payload.backgroundResultPending === true && !pending.some(matches)) {
+            thread.backgroundCommands = [...pending, { itemId:input.nativeItemId, turnId:input.nativeTurnId, logicalSessionId:thread.logicalSessionId,
+              executionSegmentId:thread.executionSegmentId, contentEpoch:thread.contentEpoch }];
+          } else if (input.payload.backgroundResultReceipt === true) {
+            if (!pending.some(matches) || thread.contentEpoch !== input.contentEpoch) continue;
+            thread.backgroundCommands = pending.filter(entry=>!matches(entry));
+          }
+        }
         const event = appendEventToState(state, input);
         if (input.type === "item.completed" && input.nativeTurnId && input.nativeItemId) this.rememberHistoryItem(input);
         events.push(event);
@@ -929,6 +1093,14 @@ export class StateStore {
       if (history && history.count > 0) {
         thread.historySyncInitialized = true;
         thread.historyCursor = history.cursor;
+        delete thread.historyReplyAnchor;
+        if (thread.historyMode !== "paginated" && threadProvider(threadId) === "codex") {
+          const live = inputs.findLast(input => input.type === "item.completed" && input.nativeItemId === history.cursor);
+          const item = live?.payload.item;
+          if (live?.nativeTurnId && isRecord(item) && item.type === "agentMessage" && typeof item.text === "string" && item.text && !item.truncated) {
+            thread.historyReplyAnchor = { itemId: history.cursor, turnId: live.nativeTurnId, textHash: sha256(item.text) };
+          }
+        }
         thread.historyItemCount = (thread.historyItemCount ?? 0) + history.count;
         thread.lastHistoryUpdatedAt = Math.floor(Date.now() / 1_000);
         const binding = state.nativeThreadBindings[threadId];
@@ -943,14 +1115,45 @@ export class StateStore {
   }
 
   async setProjectContentPolicy(projectId: string, syncContent: boolean, retentionDays: number): Promise<void> {
-    await this.update((state) => {
-      state.projectContentPolicies[projectId] = { syncContent, retentionDays };
-      if (syncContent) return;
+    await this.applyContentBindings(new Map([[projectId, { syncContent, retentionDays }]]), new Map());
+  }
+
+  /** Apply one hello acknowledgement atomically, before any pending content is drained. */
+  async applyContentBindings(
+    policies: ReadonlyMap<string, { syncContent: boolean; retentionDays: number }>,
+    epochs: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    const shouldScrub = (event: DurableAgentEvent) =>
+      event.projectId !== undefined && policies.get(event.projectId)?.syncContent === false &&
+      event.payloadState !== "suppressed" && !["thread.released", "thread.claimed"].includes(event.type);
+    const nextEpoch = (thread: ManagedThread) =>
+      thread.logicalSessionId === undefined ? undefined : epochs.get(thread.logicalSessionId);
+    this.ensureFresh();
+    // A periodic hello normally changes nothing. Avoid serializing the entire
+    // state even once in that case, including when a peer has already updated it.
+    const changed = [...policies].some(([id, policy]) => {
+      const prior = this.state.projectContentPolicies[id];
+      return prior?.syncContent !== policy.syncContent || prior.retentionDays !== policy.retentionDays;
+    });
+    if (!changed && !(policies.size && this.state.outbox.some(shouldScrub)) &&
+        !(epochs.size && Object.values(this.state.managedThreads).some(t => (nextEpoch(t) ?? 0) > (t.contentEpoch ?? 1)))) return;
+
+    await this.update(state => {
+      for (const [id, policy] of policies) state.projectContentPolicies[id] = { ...policy };
       for (const event of state.outbox) {
-        if (event.projectId !== projectId || event.payloadState === "suppressed" || ["thread.released", "thread.claimed"].includes(event.type)) continue;
+        if (!shouldScrub(event)) continue;
         event.payload = { suppressed: true };
         event.payloadState = "suppressed";
         event.payloadHash = sha256(canonicalJson({ suppressed: true }));
+      }
+      // Recheck inside the write transaction. A second connection may have
+      // advanced a binding since the initial read.
+      for (const thread of Object.values(state.managedThreads)) {
+        const epoch = nextEpoch(thread);
+        if (epoch !== undefined && epoch > (thread.contentEpoch ?? 1)) {
+          thread.contentEpoch = epoch;
+          syncThreadBinding(state, thread);
+        }
       }
     });
   }
@@ -970,11 +1173,23 @@ export class StateStore {
   }
 
   private rememberHistoryItem(event: Pick<EventInput,"nativeThreadId"|"contentEpoch"|"nativeTurnId"|"nativeItemId">): boolean {
-    return Number(this.requireDatabase().prepare("INSERT OR IGNORE INTO history_item_receipts(native_thread_id,content_epoch,turn_id,item_id) VALUES(?,?,?,?)")
-      .run(event.nativeThreadId!,event.contentEpoch ?? 1,event.nativeTurnId!,event.nativeItemId!).changes) === 1;
+    this.receiptInsert ??= this.requireDatabase().prepare("INSERT OR IGNORE INTO history_item_receipts(native_thread_id,content_epoch,turn_id,item_id) VALUES(?,?,?,?)");
+    return Number(this.receiptInsert.run(event.nativeThreadId!,event.contentEpoch ?? 1,event.nativeTurnId!,event.nativeItemId!).changes) === 1;
   }
 
-  async appendHistoryBatch(nativeThreadId: string, events: EventInput[], cursor: string, checkpoint?: ManagedThread["historyPage"], skipped: {nativeTurnId:string;nativeItemId:string}[] = []): Promise<number> {
+  async appendHistoryBatch(
+    nativeThreadId: string, events: EventInput[], cursor: string, checkpoint?: ManagedThread["historyPage"],
+    skipped: {nativeTurnId:string;nativeItemId:string}[] = [], pageSize?: number,
+  ): Promise<number> {
+    // A native reader may return the same empty terminal page on every scan.
+    // Never skip the first baseline or a page with receipts to record.
+    if (!events.length && !skipped.length && checkpoint?.complete) {
+      this.ensureFresh();
+      const current = this.state.managedThreads[nativeThreadId];
+      if (current?.historySyncInitialized && current.historyPage?.complete &&
+          canonicalJson(current.historyPage) === canonicalJson(checkpoint) &&
+          (!cursor || current.historyCursor === cursor) && (!pageSize || current.historyPageSize === pageSize)) return 0;
+    }
     return this.update((state) => {
       const thread = state.managedThreads[nativeThreadId];
       if (!thread) throw new AgentError("THREAD_NOT_MANAGED", "History target was released");
@@ -988,6 +1203,7 @@ export class StateStore {
         if (this.rememberHistoryItem(event)) { appendEventToState(state, event); imported++; }
       }
       if (checkpoint) { thread.historyPage = checkpoint; thread.historySyncInitialized = thread.historySyncInitialized || checkpoint.complete; thread.historyItemCount = (thread.historyItemCount ?? 0) + imported; }
+      if (pageSize) thread.historyPageSize = pageSize;
       // Commit the cursor with its events so interruption cannot duplicate a batch.
       if (cursor) thread.historyCursor = cursor;
       return imported;
@@ -1411,6 +1627,9 @@ export class StateStore {
       const previous = state.nativeThreadBindings[thread.nativeThreadId];
       const revision = previous === undefined ? 1 : previous.managementRevision + (previous.managed ? 0 : 1);
       const managed = { ...structuredClone(thread), managementRevision: revision, codexProfileId: thread.codexProfileId ?? "default" };
+      const prior=state.managedThreads[thread.nativeThreadId];
+      if (prior?.backgroundCommands?.length && prior.logicalSessionId===managed.logicalSessionId && prior.executionSegmentId===managed.executionSegmentId && prior.contentEpoch===managed.contentEpoch)
+        managed.backgroundCommands=prior.backgroundCommands;
       state.managedThreads[thread.nativeThreadId] = managed;
       if (thread.logicalSessionId && thread.executionSegmentId) {
         state.nativeThreadBindings[thread.nativeThreadId] = {
@@ -1571,7 +1790,7 @@ export class StateStore {
     observed: Array<Omit<DiscoveredThread, "firstSeenAt" | "lastSeenAt" | "lastReconciledAt">>,
     appServerEpoch: string,
     scan: { complete: boolean; seenNativeThreadIds?: readonly string[]; metadataRevisions?: Record<string, number> } = { complete: true },
-  ): Promise<boolean> {
+  ): Promise<"catalog" | "usage" | "unchanged"> {
     return this.update((state) => {
       const snapshotForChange = () => canonicalJson({
         titles: Object.values(state.managedThreads).map(thread => ({ id: thread.nativeThreadId, title: thread.title, source: thread.titleSource, archived: thread.archived })),
@@ -1584,8 +1803,8 @@ export class StateStore {
           identityVersion: project.identityVersion,
           source: project.source ?? "explicit",
         })).sort((left, right) => left.id.localeCompare(right.id)),
-        managedUsage: Object.values(state.managedThreads).map(thread => [thread.nativeThreadId, thread.nativeUsage ?? null]),
         threads: Object.values(state.discoveredThreads).map(({
+          nativeUsage: _nativeUsage,
           firstSeenAt: _firstSeenAt,
           lastSeenAt: _lastSeenAt,
           lastReconciledAt: _lastReconciledAt,
@@ -1593,6 +1812,7 @@ export class StateStore {
         }) => thread).sort((left, right) => left.nativeThreadId.localeCompare(right.nativeThreadId)),
       });
       const before = snapshotForChange();
+      let usageChanged = false;
       const timestamp = nowIso();
 
       for (const project of discoveredProjects) {
@@ -1644,11 +1864,15 @@ export class StateStore {
             managed.archived = thread.archived;
             if (beforeMetadata !== canonicalJson({ title: managed.title, source: managed.titleSource, archived: managed.archived })) managed.metadataRevision = (managed.metadataRevision ?? 0) + 1;
           }
-          if (current && sameTarget && thread.nativeUsage) managed.nativeUsage = structuredClone(thread.nativeUsage);
+          if (current && sameTarget && thread.nativeUsage) {
+            if (canonicalJson(managed.nativeUsage ?? null) !== canonicalJson(thread.nativeUsage)) usageChanged = true;
+            managed.nativeUsage = structuredClone(thread.nativeUsage);
+          }
           delete state.discoveredThreads[thread.nativeThreadId];
           continue;
         }
         const existing = state.discoveredThreads[thread.nativeThreadId];
+        if (canonicalJson(existing?.nativeUsage ?? null) !== canonicalJson(thread.nativeUsage ?? null)) usageChanged = true;
         const binding = bindDiscovery(state, thread);
         state.discoveredThreads[thread.nativeThreadId] = {
           ...structuredClone(thread),
@@ -1661,7 +1885,8 @@ export class StateStore {
           lastReconciledAt: timestamp,
         };
       }
-      return before !== snapshotForChange();
+      if (before !== snapshotForChange()) return "catalog";
+      return usageChanged ? "usage" : "unchanged";
     });
   }
 
@@ -1671,6 +1896,7 @@ export class StateStore {
       let changed = false;
       for (const project of state.projects) {
         const previous = state.projectDiscovery[project.id];
+        if (previous?.state !== "unavailable" || previous.appServerEpoch !== appServerEpoch) changed = true;
         state.projectDiscovery[project.id] = {
           projectId: project.id,
           appServerEpoch,
@@ -1681,7 +1907,7 @@ export class StateStore {
       }
       // Keep last-known catalog visible on transient scan failures. Project
       // discovery remains unavailable, so this cannot enable remote writes.
-      return changed || state.projects.length > 0;
+      return changed;
     });
   }
 
@@ -1719,12 +1945,7 @@ export class StateStore {
       const thread = state.managedThreads[threadId];
       if (!thread) throw new AgentError("THREAD_NOT_MANAGED", "thread was not created and owned by AgentFleet");
       mutator(thread);
-      const binding = state.nativeThreadBindings[threadId];
-      if (binding) {
-        binding.contentEpoch = thread.contentEpoch;
-        binding.projectId = thread.projectId;
-        if (thread.sessionCwd !== undefined) binding.sessionCwd = thread.sessionCwd;
-      }
+      syncThreadBinding(state, thread);
       return structuredClone(thread);
     });
   }

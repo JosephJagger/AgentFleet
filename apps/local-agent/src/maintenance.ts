@@ -11,7 +11,7 @@ import { readUpdateTransaction, workerHealthDiagnostics } from "./supervisor.js"
 import { collectServiceDiagnostics } from "./service-diagnostics.js";
 import { delay } from "./util.js";
 
-const TYPES: readonly MaintenanceType[] = ["provider.runtime","connection.repair", "catalog.refresh", "agent.update", "runtime.reconnect", "diagnostics.collect", "session.reconcile", "commands.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"];
+const TYPES: readonly MaintenanceType[] = ["directory.changes","provider.runtime","connection.repair", "catalog.refresh", "agent.update", "runtime.reconnect", "diagnostics.collect", "session.reconcile", "commands.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"];
 
 export class AgentMaintenance {
   private readonly active = new Set<string>();
@@ -26,6 +26,7 @@ export class AgentMaintenance {
   }
 
   private report(operation: MaintenanceOperation): void {
+    if(operation.operationType === "directory.changes" && operation.expiresAt && Date.parse(operation.expiresAt)<=Date.now())return;
     this.options.report({ operationId: operation.operationId, state: operation.state,
       ...(operation.result ? { result: operation.result } : {}), ...(operation.error ? { error: operation.error } : {}) });
   }
@@ -54,7 +55,11 @@ export class AgentMaintenance {
 
   async replay(): Promise<void> {
     for (const operation of Object.values(this.options.store.snapshot().maintenanceOperations)) {
-      if (operation.state === "running" && ["provider.runtime", "images.preview", "images.clean", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"].includes(operation.operationType) && !this.active.has(operation.operationId) && (["provider.runtime", "images.clean", "codex.host", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"].includes(operation.operationType) || operation.expiresAt && Date.parse(operation.expiresAt) <= Date.now())) {
+      if(operation.operationType === "directory.changes" && operation.expiresAt && Date.parse(operation.expiresAt)<=Date.now()) {
+        if(operation.result){const cleared={...operation};delete cleared.result;await this.options.store.recordMaintenance(cleared);}
+        continue;
+      }
+      if (operation.state === "running" && ["directory.changes", "provider.runtime", "images.preview", "images.clean", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"].includes(operation.operationType) && !this.active.has(operation.operationId) && (["provider.runtime", "images.clean", "codex.host", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"].includes(operation.operationType) || operation.expiresAt && Date.parse(operation.expiresAt) <= Date.now())) {
         const stopped: MaintenanceOperation = { ...operation, state: "failed", updatedAt: new Date().toISOString(), error: { code: operation.operationType.startsWith("worktree.") ? "WORKTREE_OUTCOME_UNCONFIRMED" : ["codex.host","provider.runtime"].includes(operation.operationType) ? "OPERATION_UNCONFIRMED" : operation.operationType.startsWith("versions.") ? "VERSION_CLEANUP_UNCONFIRMED" : "IMAGE_CLEANUP_UNCONFIRMED", message: "操作已中断或过期，请先核验实际结果；不会自动重试" } };
         await this.options.store.recordMaintenance(stopped);
         if (this.options.store.snapshot().maintenanceDrain?.operationId === operation.operationId) await this.options.store.setMaintenanceDrain(undefined);
@@ -101,7 +106,7 @@ export class AgentMaintenance {
       await this.options.store.recordMaintenance(operation);
       this.report(operation);
     };
-    if (["provider.runtime", "connection.repair", "session.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "worktree.create", "worktree.merge", "worktree.remove"].includes(operationType)) operation.recoveryTarget = previous?.recoveryTarget ?? (offer.recoveryTarget as Record<string, unknown>);
+    if (["catalog.refresh", "directory.changes", "provider.runtime", "connection.repair", "session.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "worktree.create", "worktree.merge", "worktree.remove"].includes(operationType)) operation.recoveryTarget = previous?.recoveryTarget ?? (offer.recoveryTarget as Record<string, unknown>);
     if (operationType === "commands.reconcile" && Array.isArray(offer.commands) && offer.commands.length <= 20 && offer.commands.every(id => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id))) operation.commands = offer.commands;
     const versionsMayClean = operationType !== "versions.clean" || this.options.store.canSafelyRestart();
     let staged = false;
@@ -115,7 +120,7 @@ export class AgentMaintenance {
           if (!this.options.updater) throw new AgentError("UPDATE_SERVICE_REQUIRED", "automatic updates require an installed AgentFleet service");
           await this.options.updater.confirmRuntime(providerRequest.version);
           result = await this.options.runtime.providerInventory();
-        } else result = await this.options.runtime.manageProviderRuntime(operation.recoveryTarget, operationId);
+        } else result = await this.options.runtime.manageProviderRuntime(operation.recoveryTarget, operationId,{signal:this.options.signal,expiresAt:operation.expiresAt!,progress});
       } else if (operationType === "versions.preview" || operationType === "versions.clean") {
         if (operationType === "versions.clean" && (!versionsMayClean || this.options.store.snapshot().maintenanceDrain)) throw new AgentError("VERSION_HOST_BUSY", "请在任务或通话结束后清理版本");
         if (operationType === "versions.clean") await this.options.store.setMaintenanceDrain(operationId);
@@ -137,6 +142,8 @@ export class AgentMaintenance {
         await this.options.store.setMaintenanceDrain(operationId);
         for(const commandId of commands)await this.options.store.recoverLateTerminalTurn(commandId);
         result={...await this.options.runtime.repairConnection(target),reconciledCommands:commands.length};
+      } else if (operationType === "directory.changes") {
+        result = await this.options.runtime.previewDirectoryChanges(operation.recoveryTarget);
       } else if (operationType === "worktree.create" || operationType === "worktree.merge" || operationType === "worktree.remove") {
         result = await this.options.runtime.manageWorktree(operationType, operation.recoveryTarget);
       } else if (operationType === "project.add") {
@@ -144,8 +151,21 @@ export class AgentMaintenance {
         if (!target || typeof target.path !== "string" || typeof target.alias !== "string" || typeof target.createDirectory !== "boolean") {
           throw new AgentError("PROJECT_TARGET_INVALID", "project path, alias, and directory option are required");
         }
-        const project = await this.options.runtime.addProject(target.path, target.alias, target.createDirectory, isProviderId(target.provider) ? target.provider : "codex");
-        result = { projectExternalId: project.id, alias: project.alias, canonicalRoot: project.root };
+        if (target.providers !== undefined) {
+          const providers = target.providers;
+          if (!Array.isArray(providers) || !providers.length || !providers.every(isProviderId) || new Set(providers).size !== providers.length) {
+            throw new AgentError("PROJECT_TARGET_INVALID", "请选择有效且不重复的智能体");
+          }
+          const { projects, discoveryReady } = await this.options.runtime.addProjectProviders(target.path, target.alias, target.createDirectory, providers);
+          result = {
+            projects: projects.map(project => ({ projectExternalId: project.id, provider: project.provider ?? "codex", alias: project.alias })),
+            canonicalRoot: projects[0]!.root,
+            discoveryReady,
+          };
+        } else {
+          const project = await this.options.runtime.addProject(target.path, target.alias, target.createDirectory, isProviderId(target.provider) ? target.provider : "codex");
+          result = { projectExternalId: project.id, alias: project.alias, canonicalRoot: project.root };
+        }
       } else if (operationType === "images.preview" || operationType === "images.clean") {
         if (!operation.recoveryTarget) throw new AgentError("IMAGE_SCOPE_INVALID", "缺少会话清理目标");
         result = await this.options.runtime.manageSessionImages(operation.recoveryTarget, operationType === "images.clean");
@@ -188,6 +208,10 @@ export class AgentMaintenance {
           discovery: this.options.runtime.getDiscoveryStatus(), outboxDepth: state.outbox.length,
           pendingApprovals: Object.values(state.approvals).filter((entry) => entry.state === "pending").length,
           canRestart: this.options.store.canSafelyRestart() };
+      } else if (operationType === "catalog.refresh" && operation.recoveryTarget?.modelsOnly === true) {
+        const provider=operation.recoveryTarget.provider;
+        if(provider!==undefined && provider!=="cursor" && provider!=="antigravity")throw new AgentError("INVALID_OPERATION_TARGET","Unknown model catalog");
+        result = await this.options.runtime.refreshModels(provider);
       } else if (operationType === "catalog.refresh") {
         const deadline = Date.now() + 120_000;
         let refreshModels = true;

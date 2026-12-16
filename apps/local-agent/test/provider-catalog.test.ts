@@ -4,7 +4,7 @@ import {readFile,mkdtemp,writeFile,rm,mkdir,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,delimiter} from 'node:path';
 import {encodeProviderThread,decodeProviderThread,threadProvider} from '../src/provider-identity.js';
-import {PROVIDER_IDS,isProviderId,unavailableCapabilities} from '../src/provider-catalog.js';
+import {PROVIDER_IDS,ACTIVE_ACP_PROVIDER_IDS,isProviderId,unavailableCapabilities} from '../src/provider-catalog.js';
 test('Cursor discovery rejects Grok agent alias and continues to the actual Cursor CLI', {skip:process.platform==='win32'},async t=>{
   const dir=await mkdtemp(join(tmpdir(),'provider-vendor-'));
   const oldPath=process.env.PATH;
@@ -51,12 +51,18 @@ test('Cursor symlink in a later PATH directory is not shadowed by the Grok agent
 test('provider registration is identical across services and excludes deferred providers',async()=>{
   const root=new URL('../../../../',import.meta.url);
   const texts=await Promise.all(['apps/local-agent/src/provider-catalog.ts','apps/control-plane/src/provider-catalog.ts','apps/web/src/lib/provider-catalog.ts'].map(p=>readFile(new URL(p,root),'utf8')));
-  assert.equal(texts[0],texts[1]);assert.equal(texts[1],texts[2]);
+  const wireIds=(source:string)=>source.split('\n').filter(line=>/^export const (PROVIDER_NAMES|ACP_PROVIDER_IDS) =/.test(line));
+  const [agent,server,web]=texts.map(wireIds);
+  assert.equal(agent?.length,2);
+  assert.deepEqual(server,agent);
+  assert.deepEqual(web,agent);
+  assert.equal(ACTIVE_ACP_PROVIDER_IDS.some(id=>String(id)==='cursor'),false);
+  assert.ok(ACTIVE_ACP_PROVIDER_IDS.includes('grok'));
   const catalog=JSON.parse(await readFile(new URL('packages/agent-providers/catalog.json',root),'utf8'));
   const {ACP_COMMANDS}=await import('../src/acp-providers.js');
   assert.deepEqual(catalog.map((p:{id:string})=>p.id),PROVIDER_IDS);
   for(const [id,command] of Object.entries(ACP_COMMANDS)){const row=catalog.find((p:{id:string})=>p.id===id);assert.equal(row.command,command.command);assert.deepEqual(row.args,command.args);}
-  assert.deepEqual(PROVIDER_IDS,['codex','claude','qwen','kimi','cursor','codebuddy','grok']);
+  assert.deepEqual(PROVIDER_IDS,['codex','claude','qwen','kimi','cursor','codebuddy','grok','antigravity','devin']);
   assert.equal(isProviderId('copilot'),false);assert.equal(isProviderId('__proto__'),false);
   assert.ok(Object.values(unavailableCapabilities()).every(v=>v===false));
 });
@@ -73,4 +79,11 @@ test('host readiness does not promote an incompatible Codex runtime',async()=>{
  const host=evaluateSupport(inputs);assert.equal(host.providerHostSupported,true);assert.equal(host.writable,false);assert.equal(host.readable,false);
  assert.equal(evaluateSupport({...inputs,credentialProtectionLevel:'unknown'}).providerHostSupported,false);
  assert.equal(evaluateSupport({...inputs,nodeVersion:'22.0.0'}).providerHostSupported,false);
+});
+
+test('Devin preserves native session IDs in its own provider namespace',()=>{
+ const id=encodeProviderThread('devin','quark-cocoa');
+ assert.deepEqual(decodeProviderThread(id),{provider:'devin',nativeId:'quark-cocoa'});
+ assert.notEqual(id,encodeProviderThread('antigravity','quark-cocoa'));
+ assert.equal(threadProvider(id),'devin');
 });

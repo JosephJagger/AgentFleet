@@ -86,6 +86,7 @@ export interface Machine {
 }
 
 export interface DiscoveryProgress {
+  projectRegistrationProviders?: ProviderId[];
   managedProviderSupport?: boolean;
   managedEligibilitySupport?:boolean;
   managedEligibility?:Partial<Record<import('./managed-provider').ManagedProvider,import('./managed-provider').ManagedEligibility>>;
@@ -119,9 +120,10 @@ export interface HostCheck {
   action?: MaintenanceType;
 }
 
-export type MaintenanceType = "provider.runtime" | "connection.repair" | "catalog.refresh" | "agent.update" | "runtime.reconnect" | "diagnostics.collect" | "session.reconcile" | "commands.reconcile" | "images.preview" | "images.clean" | "project.add" | "codex.host" | "versions.preview" | "versions.clean" | "worktree.create" | "worktree.merge" | "worktree.remove";
+export type MaintenanceType = "directory.changes" | "provider.runtime" | "connection.repair" | "catalog.refresh" | "agent.update" | "runtime.reconnect" | "diagnostics.collect" | "session.reconcile" | "commands.reconcile" | "images.preview" | "images.clean" | "project.add" | "codex.host" | "versions.preview" | "versions.clean" | "worktree.create" | "worktree.merge" | "worktree.remove";
 export interface HostOperation {
   id: string;
+  waitMs?: number;
   type: MaintenanceType;
   state: "accepted" | "running" | "succeeded" | "failed" | "unknown" | "expired";
   createdAt: string;
@@ -165,6 +167,9 @@ export interface SessionState {
 export interface ClaudeModel {model:string;displayName:string;efforts:string[];supportsAutoMode?:boolean;}
 
 export interface FleetSession {
+  /** Matches the detail returned by a notification-only subscription. */
+  detailRevision?: string;
+  favoriteKind?: "main" | "worktree" | null;
   claudeModels?: ClaudeModel[];
   claudePermissionModes?:string[];
   provider?: ProviderId;
@@ -193,6 +198,8 @@ export interface FleetSession {
   state: SessionState;
   lastActivityAt: string;
   lastTurnEndedAt?: string | null;
+  lastMessageAt?: string | null;
+  createdAt?: string;
   sessionSeq: number;
   projectionEpoch: number;
   contentEpoch: number;
@@ -214,6 +221,8 @@ export interface CommandReceipt {
   codexResult?: { operation: string; status: string; rows: { name: string; detail: string; status: string }[]; url?: string; nextCursor?: string };
   deletionPreview?: {nativeThreadId:string;fingerprint:string;expiresAt:string;threads:{id:string;title:string;cwd:string}[]};
   clientMutationId?: string;
+  nativeTurnId?: string;
+  payloadDeleted?: boolean;
   writerReleased?: boolean;
   inspection?: { observedAt: string; cwd: string; sections: Record<string, { available: boolean; truncated: boolean; errorCode?: string; rows: { name: string; detail: string; status: string }[] }> };
   id: string;
@@ -227,8 +236,15 @@ export interface CommandReceipt {
 }
 
 export interface TimelineEvent {
-  /** Logical request identity shared by its command.result lifecycle events. */
+  /** Routine native Codex notifications are available in raw diagnostics. */
+  routineCodexStatus?: boolean;
+  mcpStartupFailure?: { serverName: string; category: string };
+  diagnosticGroup?: { lines: string[]; unreported: number; lastSeq: number };
+  pendingCommandIds?: string[];
+  backgroundResultReceipt?: boolean;
+  /** Logical request identity for command results and correlated turn starts. */
   commandId?: string;
+  localSendStatus?: string;
   itemType?: string;
   changeSource?:string; changeLimited?:boolean; changeSupported?:boolean;
   fileChanges?: Array<{path:string;diff:string}>;
@@ -259,6 +275,7 @@ export interface TimelineEvent {
 }
 
 export interface Approval {
+  assistedAuto?:boolean;
   grokPlan?: string;
   planExit?: { plan: string; executionPermissionMode?: string };
   grantScope?: "turn";
@@ -291,18 +308,12 @@ export interface CurrentUser {
   clientSessionId: string;
 }
 
+export interface DirectoryProject { id:string; alias:string; provider:ProviderId; cwd:string; worktree:boolean; canCreate?:boolean }
 export interface PendingCommit {
-  dismissalToken?: string;
-  id: string;
-  logicalSessionId: string;
-  title: string;
-  machineId: string;
-  machineName: string;
-  projectAlias: string;
-  path: string;
-  provider: ProviderId;
-  checkedAt: string;
+  dismissalToken?:string; id:string; machineId:string; machineName:string; projectId:string;
+  projectAlias:string; path:string; projects:DirectoryProject[]; checkedAt:string; previewSupported:boolean;
 }
+export interface DirectoryChanges { files:Array<{path:string;status:string;diff?:string;limited?:boolean;unavailable?:string}>; limited:boolean; checkedAt:string }
 
 export interface Dashboard {
   pendingCommits?: PendingCommit[];

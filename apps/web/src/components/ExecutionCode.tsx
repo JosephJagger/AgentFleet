@@ -1,4 +1,5 @@
 import { memo, useMemo, useState } from "react";
+import { useCopyFeedback } from "../lib/copy-feedback";
 import { Copy, Check } from "lucide-react";
 import { createLowlight } from "lowlight";
 import bash from "highlight.js/lib/languages/bash";
@@ -20,11 +21,16 @@ export const ExecutionCode = memo(function ExecutionCode({ text, command = false
     if (!command && /^[\s]*[\[{]/.test(clean)) { try { JSON.parse(clean); language = "json"; } catch { /* Partial output remains literal. */ } }
     try { return language ? nodes(syntax.highlight(language, clean).children) : clean; } catch { return clean; }
   }, [clean, command]);
-  const [copied, setCopied] = useState<string>();
+  const [copied, setCopied] = useCopyFeedback();
   const [failed, setFailed] = useState(false);
   async function copy() { try { await navigator.clipboard.writeText(clean); setCopied(clean); setFailed(false); } catch { setFailed(true); } }
   return <div className="execution-code">
-    <div className="execution-code__label"><span>{command ? "Shell" : t("输出")}</span><button type="button" onClick={() => void copy()} aria-label={command ? t("复制命令") : t("复制输出")}>{copied === clean ? <Check size={14} /> : <Copy size={14} />}<span>{copied === clean ? t("已复制") : t("复制")}</span></button></div>
+    <div className="execution-code__label">
+      <span>{command ? "Shell" : t("输出")}</span>
+      <button type="button" data-copied={copied === clean} aria-live="polite" onClick={() => void copy()} aria-label={copied === clean ? t("已复制") : command ? t("复制命令") : t("复制输出")}>
+        {copied === clean ? <Check size={15} className="copy-pop" /> : <Copy size={15} />}<span>{copied === clean ? t("已复制") : t("复制")}</span>
+      </button>
+    </div>
     {failed && <div role="status" className="execution-code__notice">{t("复制失败，请手动选择代码复制。")}</div>}
     <pre className={command ? "command-block" : "output-block"}>{command && <span className="execution-code__prompt" aria-hidden="true">$ </span>}<code>{highlighted}</code></pre>
   </div>;

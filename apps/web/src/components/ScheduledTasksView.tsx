@@ -1,6 +1,7 @@
+import { useVisiblePoll } from "./useVisiblePoll";
 import { displayName } from "../lib/display-name";
 import { agentName } from "../lib/agent-provider";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { CalendarClock, Check, ChevronRight, LoaderCircle, Pause, Play, Plus, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import type { FleetSession, Machine, ScheduledHistoryRun, ScheduledRun, ScheduledTask, ScheduledTaskSchedule } from "../lib/types";
@@ -73,17 +74,18 @@ export function ScheduledTasksView({ machines, initialProjectId, initialSessionI
   const [loading, setLoading] = useState(true);
   const lockedProjectId = selectedId ? projectId : undefined;
 
-  const refresh = async () => {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     const [result, recent] = await Promise.all([api.scheduledTasks(), api.scheduledHistory()]);
+    if (signal?.aborted) return;
     setTasks(result.tasks);
     setHistory(recent.runs);
-  };
-  useEffect(() => {
-    let active = true;
-    void Promise.all([api.scheduledTasks(), api.scheduledHistory()]).then(([result, recent]) => { if (active) { setTasks(result.tasks); setHistory(recent.runs); } }).catch(reason => { if (active) setError((reason as Error).message); }).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
   }, []);
-  useEffect(() => { const timer = window.setInterval(() => void refresh().catch(() => {}), 30_000); return () => window.clearInterval(timer); }, []);
+  const refreshList = useCallback(async (signal: AbortSignal) => {
+    try { await refresh(signal); }
+    catch (reason) { if (!signal.aborted) setError((reason as Error).message); }
+    finally { if (!signal.aborted) setLoading(false); }
+  }, [refresh]);
+  useVisiblePoll(true, 30_000, refreshList);
   useEffect(() => { if (initialProjectId) setProjectId(initialProjectId); if (initialSessionId) { setSessionId(initialSessionId); setDestination("existing"); } }, [initialProjectId,initialSessionId]);
   useEffect(() => {
     if (destination !== "existing") { setSessions([]); setNextCursor(null); return; }

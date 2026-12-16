@@ -7,7 +7,7 @@
 .settings-view .settings-more { margin: 18px 0; border: 1px solid var(--component-line); border-radius: 10px; background: var(--canvas); }
 .settings-view .settings-more-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; text-align: left; cursor: pointer; padding: 12px 14px; color: var(--cobalt); font: inherit; font-size: var(--text-small); min-height: 44px; background: transparent; border: 0; border-radius: 10px; }
 .settings-more-toggle span { min-width: 0; }
-.settings-more-toggle strong { font-weight: 500; }
+.settings-more-toggle strong { font-weight: var(--fw-medium); }
 .settings-more-toggle small { display: block; margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }
 .settings-more-toggle > svg { flex-shrink: 0; }
 .settings-more-toggle[aria-expanded="true"] > svg { transform: rotate(180deg); }
@@ -61,7 +61,7 @@ dialog.modal.usage-dialog > .usage-body { flex: 1 1 auto; min-height: 0; overflo
 .codex-configuration input[type="checkbox"], .codex-configuration input[type="radio"] { width: auto; flex: 0 0 auto; }
 .codex-configuration .permission-confirm, .codex-configuration .permission-inherit, .codex-configuration .checkbox-row { display: flex; align-items: flex-start; gap: 8px; }
 .codex-configuration .codex-settings-panel, .codex-configuration .permission-panel { margin-top: 18px; background: var(--paper-solid); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 16px; min-width: 0; }
-.codex-settings-fields > label > small { color: var(--muted); font-weight: normal; overflow-wrap: anywhere; }
+.codex-settings-fields > label > small { color: var(--muted); font-weight: var(--fw-regular); overflow-wrap: anywhere; }
 .codex-config-context { border-left: 3px solid var(--teal); padding: 8px 12px; overflow-wrap: anywhere; }
 .codex-configuration .codex-settings-save { display: flex; flex-wrap: wrap; gap: 8px; }
 @media (max-width: 600px) {
@@ -71,7 +71,7 @@ dialog.modal.usage-dialog > .usage-body { flex: 1 1 auto; min-height: 0; overflo
 }
 .codex-configuration .codex-settings-panel { max-height: none; overflow: visible; }
 .codex-configuration .codex-settings-panel > summary { position: static; font-size: var(--text-small); }
-.codex-settings-panel > summary small { display: block; color: var(--muted); margin-top: 4px; font-weight: normal; }
+.codex-settings-panel > summary small { display: block; color: var(--muted); margin-top: 4px; font-weight: var(--fw-regular); }
 .codex-settings-fields > label > small { grid-column: 1 / -1; }
 .codex-configuration .codex-settings-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; }
 .codex-configuration .codex-settings-panel label { grid-template-columns: minmax(0, 1fr); font-size: var(--text-small); }
@@ -84,9 +84,9 @@ dialog.modal.usage-dialog > .usage-body { flex: 1 1 auto; min-height: 0; overflo
 .settings-sections { display: flex; gap: 6px; padding: 6px; margin: 20px 0; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); overflow-x: auto; scrollbar-width: thin; }
 .settings-sections > button { display: flex; align-items: center; gap: 9px; flex: 1 0 auto; min-height: 48px; padding: 10px 14px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--muted); text-align: left; font: inherit; cursor: pointer; }
 .settings-sections > button > svg { flex-shrink: 0; }
-.settings-sections strong { display: block; font-size: var(--text-small); font-weight: 600; white-space: nowrap; }
+.settings-sections strong { display: block; font-size: var(--text-small); font-weight: var(--fw-semibold); white-space: nowrap; }
 .settings-sections small { display: block; margin-top: 3px; font-size: var(--text-caption); white-space: nowrap; }
-.settings-sections > button[aria-pressed="true"] { background: var(--paper-solid); border-color: var(--component-line); color: var(--ink); box-shadow: 0 2px 5px #00000008; }
+.settings-sections > button[aria-pressed="true"] { background: var(--paper-solid); border-color: var(--component-line); color: var(--ink); box-shadow: 0 2px 5px #0a0c1208; }
 .settings-sections > button[aria-pressed="true"] > svg { color: var(--cobalt); }
 .settings-sections > button:focus-visible, .host-settings-link:focus-visible { outline: 2px solid var(--cobalt); outline-offset: 2px; }
 .settings-view .settings-layout--grouped { display: block; }
@@ -150,19 +150,133 @@ dialog.modal.usage-dialog > .usage-body { flex: 1 1 auto; min-height: 0; overflo
 .host-common-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin-top: 18px; }
 .host-common-actions > .button { min-width: 0; align-items: flex-start; text-align: left; white-space: normal; padding: 12px; }
 .host-common-actions svg { flex-shrink: 0; margin-top: 2px; }
-.host-common-actions small { display: block; margin-top: 6px; color: var(--muted); font-size: var(--text-caption); font-weight: normal; line-height: 1.5; }
+.host-common-actions small { display: block; margin-top: 6px; color: var(--muted); font-size: var(--text-caption); font-weight: var(--fw-regular); line-height: 1.5; }
 @media(max-width: 400px) { .host-common-actions { grid-template-columns: minmax(0,1fr); } }
 .config-heading h2 { display: flex; align-items: center; gap: 8px; margin: 0; }
 .config-heading p { color: var(--muted); font-size: var(--text-small); margin: 6px 0 0; }
-@media(max-width:600px) {
-  .settings-view > .settings-sections { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); overflow: visible; }
-  .settings-view > .settings-sections > button { padding: 10px 6px; justify-content: center; gap: 5px; }
-  .settings-view > .settings-sections strong { font-size: var(--text-micro); }
-  .settings-view > .settings-sections svg { width: 16px; height: 16px; }
-  .settings-view .codex-config-tabs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
-  .settings-view .codex-config-tabs .button { flex: 0 0 auto; white-space: nowrap; font-size: var(--text-micro); }
+/* Desktop navigation shows the entire list, including localized headings. */
+:is(.settings-view, .hosts-view).wide-view { padding-top: 24px; }
+:is(.settings-view, .hosts-view) > .wide-view__heading { padding-bottom: 16px; }
+:is(.settings-view, .hosts-view) > .wide-view__heading h1 { margin: 0; }
+:is(.settings-view, .hosts-view) > .settings-sections > button {
+  min-width: 0;
 }
-.settings-view .settings-layout--grouped { margin-top: 16px; }
+:is(.settings-view, .hosts-view) > .settings-sections :is(strong, small) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+  line-height: 1.4;
+}
+@media (min-width: 901px) {
+  .settings-view {
+    display: grid;
+    grid-template-columns: clamp(218px, 20vw, 250px) minmax(0, 1fr);
+    gap: 20px;
+    align-items: start;
+  }
+  .settings-view > .wide-view__heading { grid-column: 1 / -1; }
+  .settings-view > .settings-sections {
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+  }
+  .settings-view > .settings-sections > button { padding: 8px 10px; gap: 12px; }
+  .settings-view > .settings-layout--grouped { min-width: 0; }
+  .hosts-view > .settings-sections {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .hosts-view > .settings-sections > button { justify-content: center; padding-inline: 6px; }
+}
+@media (min-width: 901px) and (max-width: 1100px) {
+  .settings-view > .settings-sections small { display: none; }
+  .settings-view .settings-category--pair { grid-template-columns: minmax(0,1fr); }
+}
+
+/* Keep all categories reachable without making users scroll past a directory. */
+.settings-picker { position: relative; display: flex; align-items: center; margin-block: 14px; }
+.settings-picker > svg { position: absolute; pointer-events: none; }
+.settings-picker > svg:first-child { left: 14px; color: var(--cobalt); }
+.settings-picker > svg:last-child { right: 14px; color: var(--muted); }
+.settings-picker > select {
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+  padding: 10px 42px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+  font-weight: var(--fw-semibold);
+  cursor: pointer;
+}
+@media (max-width: 900px) {
+  :is(.settings-view, .hosts-view).wide-view { padding-top: 16px; }
+  :is(.settings-view, .hosts-view) > .wide-view__heading { margin: 0; padding-bottom: 12px; }
+  .hosts-view .host-overview { margin-block: 14px; }
+  .hosts-view .host-overview__heading { margin-bottom: 8px; }
+  .hosts-view .host-overview__hint { margin-top: 6px; }
+  .hosts-view .host-cards .host-card { min-height: 0; gap: 8px; padding: 14px; }
+  .settings-view .codex-config-tabs,
+  .settings-view .codex-configuration .settings-sections {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin: 12px 0;
+  }
+  .settings-view .codex-config-tabs .button,
+  .settings-view .codex-configuration .settings-sections > button {
+    justify-content: center;
+    min-width: 0;
+    min-height: 44px;
+    padding: 6px 4px;
+    font-size: var(--text-caption);
+    text-align: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    hyphens: auto;
+  }
+  .settings-view .codex-configuration .settings-sections strong {
+    font-size: var(--text-caption);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .hosts-view .settings-block .settings-sections {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .hosts-view .settings-block .settings-sections > button { min-width: 0; }
+  .hosts-view .settings-block .settings-sections strong { white-space: normal; overflow-wrap: anywhere; }
+}
+@media (max-width: 600px) {
+  .settings-view .codex-configuration .settings-sections > button { flex-direction: column; gap: 4px; padding-inline: 0; }
+  .hosts-view .host-cards .host-card { grid-template-columns: minmax(0,1fr); }
+  .hosts-view .host-card__identity small { margin-top: 3px; }
+  .hosts-view .host-card__activity { margin-top: 0; }
+  .hosts-view .host-card__bars i:nth-child(3n) { height: 20px; }
+  .hosts-view .host-card__bars i:nth-child(2n) { height: 16px; }
+  .hosts-view .settings-block .settings-sections > button { padding-inline: 4px; justify-content: center; }
+  .hosts-view .settings-block .settings-sections strong { font-size: var(--text-caption); }
+}
+/* Narrow Latin labels need more than a third of the row for compound words. */
+@media (max-width: 480px) {
+  :root:not(:lang(zh), :lang(ko), :lang(ja)) .settings-view .codex-config-tabs {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  :root:not(:lang(zh), :lang(ko), :lang(ja)) .settings-view .codex-config-tabs .button {
+    flex: 1 0 min-content;
+    max-width: 100%;
+    overflow-wrap: break-word;
+  }
+  :root:not(:lang(zh), :lang(ko), :lang(ja)) .settings-view .codex-config-tabs .button:first-child { flex-basis: 100%; }
+  :root:not(:lang(zh), :lang(ko), :lang(ja)) .settings-view .codex-configuration .settings-sections {
+    grid-template-columns: minmax(30%, 1fr) minmax(25%, auto) minmax(30%, auto);
+  }
+}
 
 .host-version-storage { margin-top: 16px; }
 .version-storage-summary { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; margin: 20px 0; }
@@ -186,7 +300,7 @@ dialog.modal.usage-dialog > .usage-body { flex: 1 1 auto; min-height: 0; overflo
 :is(.codex-settings-panel .config-disclosure, .codex-settings-panel.config-disclosure) > summary {
   display: flex; align-items: center; gap: 12px; min-height: 54px;
   padding: 14px 16px; margin: 0; background: transparent; color: var(--ink);
-  font-size: inherit; font-weight: 500; line-height: 1.5; list-style: none;
+  font-size: inherit; font-weight: var(--fw-medium); line-height: 1.5; list-style: none;
   cursor: pointer; position: static;
 }
 :is(.codex-settings-panel .config-disclosure, .codex-settings-panel.config-disclosure) > summary::-webkit-details-marker { display: none; }

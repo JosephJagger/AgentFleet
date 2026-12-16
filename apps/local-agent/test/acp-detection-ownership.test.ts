@@ -61,3 +61,21 @@ test('completed Cursor helper remains owned after its parent exits, without exem
  assert.equal(running,false,'orphan worker must self-terminate when its fixture is removed');
  worker=undefined;
 });
+
+test('Devin owned subagent descendants are not mistaken for external CLI writers',async()=>{
+ const rows=[{pid:41001,ppid:41000,exe:'devin',args:'devin acp --process-model in-process'},{pid:41002,ppid:41001,exe:'devin',args:'devin acp --process-model in-process'}];
+ const inspection={rows:async()=>rows,startToken:async()=>undefined};
+ await assertAcpUnoccupied('devin',new Set([41001]),inspection);
+ await assert.rejects(assertAcpUnoccupied('devin',new Set(),inspection),{code:'PROVIDER_NATIVE_BUSY'});
+ rows.push({pid:41003,ppid:1,exe:'devin',args:'devin'});
+ await assert.rejects(assertAcpUnoccupied('devin',new Set([41001]),inspection),{code:'PROVIDER_NATIVE_BUSY'});
+});
+
+test('Antigravity owned child processes are exempted while external agy CLI writers still block',async()=>{
+ const rows=[{pid:51001,ppid:51000,exe:'agy',args:'agy acp'},{pid:51002,ppid:51001,exe:'agy',args:'agy -p helper'}];
+ const inspection={rows:async()=>rows,startToken:async()=>undefined};
+ await assertAcpUnoccupied('antigravity',new Set([51001]),inspection);
+ await assert.rejects(assertAcpUnoccupied('antigravity',new Set(),inspection),{code:'PROVIDER_NATIVE_BUSY'});
+ rows.push({pid:51003,ppid:1,exe:'agy',args:'agy'});
+ await assert.rejects(assertAcpUnoccupied('antigravity',new Set([51001]),inspection),{code:'PROVIDER_NATIVE_BUSY'});
+});

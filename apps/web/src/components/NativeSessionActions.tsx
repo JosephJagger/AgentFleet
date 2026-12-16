@@ -33,9 +33,10 @@ export function NativeSessionActions({ session, request, pending, onChanged }: {
     if (!enabled) return;
     setBusy(true); setMessage("");
     try {
-      await api.command(session.id, { type: action === "stop" ? "thread.terminals.stop" : action === "compact" || action === "review" ? `turn.${action}` : `thread.${action}`, clientMutationId: crypto.randomUUID(),
+      if (action === "rename") await api.renameSession(session, name);
+      else await api.command(session.id, { type: action === "stop" ? "thread.terminals.stop" : action === "compact" || action === "review" ? `turn.${action}` : `thread.${action}`, clientMutationId: crypto.randomUUID(),
         precondition: { nativeThreadId: session.nativeThreadId, executionSegmentId: session.executionSegmentId, threadControlVersion: session.threadControlVersion, expectedActiveTurnId: action === "stop" ? session.activeTurnId ?? null : null, projectLeaseVersion: session.projectLeaseVersion },
-        payload: action === "fork" && advanced && forkRange !== "all" ? { [forkRange === "before" ? "beforeTurnId" : "lastTurnId"]: forkTurn.trim() } : action === "rename" ? { name: name.trim() } : action === "review" && advanced && reviewType !== "uncommittedChanges" ? { target: { type: reviewType, [reviewType === "baseBranch" ? "branch" : reviewType === "commit" ? "sha" : "instructions"]: reviewValue.trim() } } : {} });
+        payload: action === "fork" && advanced && forkRange !== "all" ? { [forkRange === "before" ? "beforeTurnId" : "lastTurnId"]: forkTurn.trim() } : action === "review" && advanced && reviewType !== "uncommittedChanges" ? { target: { type: reviewType, [reviewType === "baseBranch" ? "branch" : reviewType === "commit" ? "sha" : "instructions"]: reviewValue.trim() } } : {} });
       setMessage(t("请求已提交，请在操作进度中查看宿主机回执。")); onChanged();
     } catch (e) { setMessage(e instanceof Error ? e.message : t("操作失败")); }
     finally { setBusy(false); }

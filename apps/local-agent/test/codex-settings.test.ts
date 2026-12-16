@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseModels, validateSettings, turnSettingsParams, readObservedSettings, settingsAfterPlan, resolveTurnMode, type CodexCatalog } from "../src/codex-settings.js";
+import { supportsNativeSettingsV2, parseModels, validateSettings, turnSettingsParams, readObservedSettings, settingsAfterPlan, resolveTurnMode, type CodexCatalog } from "../src/codex-settings.js";
 
 const catalog: CodexCatalog = { models: [{ model: "model-a", displayName: "A", efforts: ["low", "high"], defaultEffort: "low" }], modes: ["default", "plan"], fetchedAt: new Date().toISOString() };
 test("service tier and personality are capability-gated typed parameters, including explicit reset", () => {
@@ -56,4 +56,26 @@ test("new panel turns explicitly leave native Plan without changing selected mod
   assert.deepEqual(resolveTurnMode({model:"model-a",effort:"low"},observed,undefined,"plan",catalog),{model:"model-a",effort:"low",mode:"plan"});
   assert.throws(()=>resolveTurnMode(undefined,undefined,undefined,"default",catalog),{code:"CODEX_MODEL_UNRESOLVED"});
   assert.throws(()=>resolveTurnMode(undefined,observed,undefined,"invented",catalog),{code:"CODEX_MODE_UNAVAILABLE"});
+});
+
+test("Guardian is an explicit verified capability and does not become a sandbox override", () => {
+  const settings = { model: "model-a", approvalsReviewer: "auto_review" } as const;
+  assert.throws(() => validateSettings(settings, catalog));
+  assert.deepEqual(validateSettings(settings, { ...catalog, nativeSettingsV2: true }), settings);
+  for (const approvalsReviewer of [true, null, "never", "guardian_subagent"])
+    assert.throws(() => validateSettings({ model: "model-a", approvalsReviewer }, { ...catalog, nativeSettingsV2: true }));
+  assert.deepEqual(turnSettingsParams(settings), { model: "model-a" });
+  assert.deepEqual(validateSettings({ model: "model-a", personality: "friendly", multiAgentMode: "proactive" }, { ...catalog, nativeSettingsV2: true }), { model: "model-a" });
+  assert.deepEqual(turnSettingsParams({ model: "model-a", personality: "friendly", multiAgentMode: "proactive" }, true), { model: "model-a" });
+});
+
+test("new settings are only advertised for a reviewed native handshake", () => {
+  assert.equal(supportsNativeSettingsV2("agentfleet-local/0.171.0 (Linux; x86_64)"), true);
+  assert.equal(supportsNativeSettingsV2("agentfleet-local/0.172.0 (Linux; x86_64)"), true);
+  assert.equal(supportsNativeSettingsV2("agentfleet-local/0.173.0 (Linux; x86_64)"), true);
+  assert.equal(supportsNativeSettingsV2("agentfleet-local/0.177.1 (Linux; x86_64)"), true);
+  assert.equal(supportsNativeSettingsV2("agentfleet-local/0.177.4 (Linux; x86_64)"), true);
+  assert.equal(supportsNativeSettingsV2("agentfleet-local/0.177.1-alpha.1 (Linux; x86_64)"), false);
+  for (const ua of [undefined, "codex/0.177.4-alpha.1", "codex/0.177.40", "codex/0.177.3", "0.171.01", "codex/0.171.0-alpha.1", "codex/0.169.1", "codex/0.172.0-alpha.1", "codex/0.173.0-alpha.5", "codex/0.174.0"])
+    assert.equal(supportsNativeSettingsV2(ua), false);
 });

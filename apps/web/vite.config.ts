@@ -1,8 +1,10 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+import { loginAssets } from "./scripts/login-assets.mjs";
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), loginAssets()],
   build: {
     outDir: "dist",
     sourcemap: false,

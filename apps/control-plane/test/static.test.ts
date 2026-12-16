@@ -125,3 +125,75 @@ test('JSON read compression respects negotiation and keeps identity responses un
   const auth=await app.inject({method:'GET',url:'/api/auth/traffic-test',headers:{'accept-encoding':'gzip'}});
   assert.equal(auth.headers['content-encoding'],undefined);
 });
+
+test("large app-shell text is compressed once and served with the right encoding", async (t) => {
+  const { brotliDecompressSync, gunzipSync } = await import("node:zlib");
+  const webDistDir = await mkdtemp(join(tmpdir(), "agentfleet-static-"));
+  const script = `console.log("${"x".repeat(5000)}");`;
+  await writeFile(join(webDistDir, "index.html"), "<!doctype html>");
+  await mkdir(join(webDistDir, "assets"));
+  await writeFile(join(webDistDir, "assets", "index-aBc12345.js"), script);
+  const { app } = await buildControlPlane(config(webDistDir));
+  await app.ready();
+  t.after(async () => app.close());
+
+  const br = await app.inject({ method: "GET", url: "/assets/index-aBc12345.js", headers: { "accept-encoding": "gzip, br" } });
+  assert.equal(br.headers["content-encoding"], "br");
+  assert.equal(br.headers.vary, "Accept-Encoding");
+  assert.equal(brotliDecompressSync(br.rawPayload).toString(), script);
+  const gz = await app.inject({ method: "GET", url: "/assets/index-aBc12345.js", headers: { "accept-encoding": "gzip" } });
+  assert.equal(gz.headers["content-encoding"], "gzip");
+  assert.equal(gunzipSync(gz.rawPayload).toString(), script);
+  const plain = await app.inject({ method: "GET", url: "/assets/index-aBc12345.js" });
+  assert.equal(plain.headers["content-encoding"], undefined);
+  assert.equal(plain.body, script);
+});
+
+test("hashed bundles serve the prebuilt bytes for the negotiated encoding", async t => {
+  const { gzipSync, brotliCompressSync, constants } = await import("node:zlib");
+  const root = await mkdtemp(join(tmpdir(), "agentfleet-precompressed-"));
+  t.after(async () => (await import("node:fs/promises")).rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "assets"));
+  await writeFile(join(root, "index.html"), "<!doctype html>");
+  const url = "/assets/panel-KszU38ja.js";
+  const js = "console.log('hashed bundle');\n".repeat(512);
+  await writeFile(join(root, url), js);
+  const br = brotliCompressSync(js, { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } });
+  const gz = gzipSync(js, { level: 1 });
+  await writeFile(join(root, url + ".br"), br);
+  await writeFile(join(root, url + ".gz"), gz);
+  const { app } = await buildControlPlane(config(root));
+  t.after(() => app.close());
+  for (const [accept, encoding, expected] of [
+    ["br, gzip", "br", br], ["br;q=0, gzip", "gzip", gz], ["identity", undefined, Buffer.from(js)],
+  ] as const) {
+    const response = await app.inject({ method: "GET", url, headers: { "accept-encoding": accept } });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers["content-encoding"], encoding);
+    assert.equal(response.headers.vary, "Accept-Encoding");
+    assert.match(String(response.headers["content-type"]), /^text\/javascript/);
+    assert.equal(Number(response.headers["content-length"]), expected.length);
+    assert.deepEqual(response.rawPayload, expected);
+  }
+});
+
+test("unchanged shell routes revalidate without a body and changed shells get a new validator", async t => {
+  const root = await mkdtemp(join(tmpdir(), "agentfleet-shell-etag-"));
+  const path = join(root, "index.html");
+  await writeFile(path, "first shell ".repeat(128));
+  const { app } = await buildControlPlane(config(root));
+  t.after(() => app.close());
+  const shell = await app.inject({ method: "GET", url: "/workbench" });
+  const etag = String(shell.headers.etag);
+  assert.match(etag, /^W\//);
+  const check = () => app.inject({ method: "GET", url: "/", headers: {"if-none-match":etag,"accept-encoding":"br"} });
+  const unchanged = await check();
+  assert.equal(unchanged.statusCode, 304);
+  assert.equal(unchanged.rawPayload.length, 0);
+  assert.equal(unchanged.headers.vary, "Accept-Encoding");
+  await writeFile(path, "new build");
+  const changed = await check();
+  assert.equal(changed.statusCode, 200);
+  assert.equal(changed.body, "new build");
+  assert.notEqual(changed.headers.etag, etag);
+});

@@ -1,3 +1,4 @@
+import { visibleSession } from "./panel-visibility.js";
 import { isProviderId } from "./provider-catalog.js";
 import type {ControlPlaneDatabase} from './db.js';
 import type {RegistryService} from './registry.js';
@@ -24,7 +25,7 @@ export class VoiceDirectory {
   const online="m.reachability='online' AND m.last_heartbeat_at>=?";
   const live=`(${online} AND s.reachability='live')`;
   const running=`(${live} AND s.active_turn_id IS NOT NULL AND s.execution_state='running')`;
-  const where=["s.workspace_id=?","m.identity_state='active'","s.deleted_at IS NULL"];
+  const where=["s.workspace_id=?","m.identity_state='active'","s.deleted_at IS NULL",visibleSession()];
   const params:Array<string|number>=[principal.workspaceId];
   const match=(fields:string[],value:string)=>{if(value){where.push('('+fields.map(f=>`instr(lower(coalesce(${f},'')),lower(?))>0`).join(' OR ')+')');params.push(...fields.map(()=>value));}};
   for(const term of query.split(/\s+/).filter(Boolean))match(['s.title','p.alias','p.canonical_root','m.name','m.display_alias','s.session_cwd','p.provider'],term);

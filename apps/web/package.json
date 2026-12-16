@@ -7,8 +7,9 @@
     "prepare:terms": "node scripts/build-term-dictionary.mjs",
     "dev": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
+    "postbuild": "node scripts/compress-panel-assets.mjs",
     "lint": "tsc -b --pretty false",
-    "test": "vitest run"
+    "test": "node --test startup.test.mjs && vitest run --exclude startup.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.0",
@@ -17,6 +18,7 @@
     "highlight.js": "11.12.0",
     "lowlight": "3.3.0",
     "lucide-react": "^0.468.0",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "10.1.0",
@@ -26,10 +28,12 @@
   "devDependencies": {
     "@cspell/dict-software-terms": "5.4.4",
     "@testing-library/react": "^16.1.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.0.3",
     "@types/react-dom": "^19.0.2",
     "@vitejs/plugin-react": "^4.3.4",
     "jsdom": "^25.0.1",
+    "postcss": "8.5.28",
     "typescript": "^5.7.2",
     "vite": "^6.0.5",
     "vitest": "^2.1.8"

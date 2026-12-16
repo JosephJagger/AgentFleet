@@ -41,4 +41,12 @@ export function parseCursorModels(v:unknown):CursorModel[]{
   for(const raw of v.slice(0,128))if(record(raw)&&text(raw.value)&&!result.some(m=>m.value===raw.value))result.push({value:raw.value,name:text(raw.name)?raw.name:raw.value,configOptions:parseCursorOptions(raw.configOptions)});
   return result;
 }
+/** Replace only model choices. Mode, effort and current selection belong to the session. */
+export function hostModelChoices(options:CursorOption[], models:CursorModel[], allowNew:boolean){
+  if (!models.length) return;
+  const option=options.find(item=>item.id==='model');
+  const values=models.map(({value,name})=>({value,name}));
+  if (option) option.values=values;
+  else if (allowNew) options.push({id:'model',category:'model',name:'Model',values});
+}
 export function supportsCursorSettings(version:string){const m=/^(\d+)\.(\d+)\.(\d+)$/.exec(version);return !!m&&(Number(m[1])>0||Number(m[2])>30||Number(m[2])===30&&Number(m[3])>=127);}

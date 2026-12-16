@@ -6,7 +6,7 @@ import { api } from "../lib/api";
 import { ApiError, type Dashboard } from "../lib/types";
 import { setLocale, t } from "../i18n";
 
-vi.mock("../lib/api", () => ({ api: { requestLoginCode: vi.fn(), verifyLoginCode: vi.fn() } }));
+vi.mock("../lib/api", () => ({ api: { requestLoginCode: vi.fn(), verifyLoginCode: vi.fn(), registerAccount: vi.fn() } }));
 beforeEach(() => {
   setLocale("zh-CN"); sessionStorage.clear(); vi.clearAllMocks();
   vi.mocked(api.requestLoginCode).mockResolvedValue({ challengeId: "challenge", expiresIn: 600, resendAfter: 60 });
@@ -60,4 +60,22 @@ it("keeps the code step on a wrong code and shows a localized error", async () =
   expect((screen.getByLabelText(t("6 位验证码")) as HTMLInputElement).value).toBe("111111");
   expect(screen.getByText("u@example.com")).toBeTruthy();
   expect(api.requestLoginCode).toHaveBeenCalledTimes(1);
+});
+
+it("uses a registration challenge and keeps the password out of browser storage", async () => {
+  const onLogin = vi.fn();
+  const dashboard = { user: { email: "new@example.com" } } as Dashboard;
+  vi.mocked(api.registerAccount).mockResolvedValue({ dashboard });
+  render(<EmailLoginForm register onLogin={onLogin} />);
+  fireEvent.change(screen.getByLabelText("邮箱"), { target: { value: "new@example.com" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送验证码" }));
+  fireEvent.change(await screen.findByLabelText("6 位验证码"), { target: { value: "123456" } });
+  fireEvent.change(screen.getByLabelText("用户名"), { target: { value: "new-user" } });
+  fireEvent.change(screen.getByLabelText("密码"), { target: { value: "local-test-password" } });
+  expect(api.requestLoginCode).toHaveBeenCalledWith("new@example.com", "zh", "register");
+  expect(sessionStorage.getItem("agentfleet.email-register")).not.toContain("local-test-password");
+  fireEvent.click(screen.getByRole("button", { name: "注册并登录" }));
+  await waitFor(() => expect(onLogin).toHaveBeenCalledWith(dashboard));
+  expect(api.registerAccount).toHaveBeenCalledWith("challenge", "123456", "new-user", "local-test-password");
+  expect(api.verifyLoginCode).not.toHaveBeenCalled();
 });

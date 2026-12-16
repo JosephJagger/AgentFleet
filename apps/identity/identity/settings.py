@@ -25,3 +25,13 @@ OTP_RESEND_SECONDS = 60
 OTP_MAX_ATTEMPTS = 5
 DATA_UPLOAD_MAX_MEMORY_SIZE = 8192
 SECURE_CONTENT_TYPE_NOSNIFF = True
+
+# Explicit native bundle allowlist and server-only grant credentials.
+APPLE_CLIENT_IDS = tuple(x.strip() for x in os.getenv("APPLE_CLIENT_IDS", "").split(",") if x.strip())
+
+APPLE_TEAM_ID = os.getenv("APPLE_TEAM_ID", "")
+APPLE_KEY_ID = os.getenv("APPLE_KEY_ID", "")
+APPLE_PRIVATE_KEY = os.getenv("APPLE_PRIVATE_KEY", "")
+
+APPLE_WEB_CLIENT_ID = os.getenv("APPLE_WEB_CLIENT_ID", "")
+APPLE_WEB_REDIRECT_URI = os.getenv("APPLE_WEB_REDIRECT_URI", "")

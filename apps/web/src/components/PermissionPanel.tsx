@@ -10,6 +10,13 @@ const descriptions: Record<PermissionProfile, string> = localized(() => ({
   full: t("使用安装账号的文件、网络与系统权限，不再逐次审批。可用于部署。"),
 }));
 
+// Preserve unsaved changes across dialog dismissals after the first open.
+export function SessionPermissions({ open, sessionId, observed }: { open: boolean; sessionId: string; observed?: RuntimeSettings | null }) {
+  const [visited, setVisited] = useState(false);
+  useEffect(() => { if (open) setVisited(true); }, [open]);
+  return open || visited ? <PermissionPanel sessionId={sessionId} observed={observed} /> : null;
+}
+
 export function PermissionPanel({ machineId, projectId, workspace = false, sessionId, observed }: { machineId?: string; projectId?: string; workspace?: boolean; sessionId?: string; observed?: RuntimeSettings | null }) {
   const kind = workspace ? "workspace" : projectId ? "projects" : machineId ? "machines" : "sessions";
   const id = projectId ?? machineId ?? sessionId ?? "";

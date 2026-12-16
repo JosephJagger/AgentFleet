@@ -47,8 +47,6 @@
 :root:is([data-theme="daylight"],[data-theme="midnight"],[data-theme="forest"],[data-theme="eyecare"]) .inspector--empty {
   background-image: var(--scene); background-position: center bottom; background-repeat: no-repeat; background-size: 100% auto;
 }
-:is(.theme-option--daylight,.theme-option--midnight,.theme-option--forest,.theme-option--eyecare) .theme-option__preview { display: block; padding: 0; }
-:is(.theme-option--daylight,.theme-option--midnight,.theme-option--forest,.theme-option--eyecare) .theme-option__preview::before { display: none; }
 .theme-scene--daylight { background: #cde6f3; }
 .theme-scene--midnight { background: #17202e; }
 .theme-scene--forest { background: #203d31; }

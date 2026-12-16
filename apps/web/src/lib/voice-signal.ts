@@ -65,7 +65,7 @@ class VoiceSignal {
       const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctor || !stream.getAudioTracks().length) return;
       this.ctx ??= new Ctor();
-      void this.ctx.resume?.();
+      void this.ctx.resume?.().catch(() => undefined); // WebKit can reject the optional visualizer independently of playback.
       const source = this.ctx.createMediaStreamSource(stream), analyser = this.ctx.createAnalyser();
       analyser.fftSize = 512; analyser.smoothingTimeConstant = 0.35;
       source.connect(analyser); // analysis only: the analyser is not connected to the destination

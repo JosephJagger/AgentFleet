@@ -87,35 +87,32 @@
 .catalog-worktrees { margin: 0 12px 14px; min-width: 0; }
 .catalog-worktrees-toggle { display:flex; flex-wrap:wrap; align-items:center; gap:8px; width:100%; min-height:42px; padding:10px 8px; border:0; border-top:1px solid var(--line); background:transparent; color:var(--ink); font:inherit; text-align:left; cursor:pointer; }
 .catalog-worktrees-toggle > svg { flex-shrink:0; }
-.catalog-worktrees-toggle:focus-visible, .catalog-worktree-path summary:focus-visible { outline:2px solid var(--cobalt); outline-offset:2px; }
+.catalog-worktrees-toggle:focus-visible { outline:2px solid var(--cobalt); outline-offset:2px; }
 .catalog-main-toggle { width:calc(100% - 24px); margin:6px 12px 0; }
 .catalog-worktrees-list { margin-left:14px; padding-left:12px; border-left:1px solid var(--line-strong); }
 .catalog-worktrees-list > .project-session-group { position:relative; margin:8px 0 0; border:1px solid var(--line); border-radius:8px; min-width:0; }
 .catalog-worktrees-list > .project-session-group::before { content:""; position:absolute; left:-13px; top:25px; width:12px; border-top:1px solid var(--line-strong); }
 :root .workspace-catalog .project-session-group--worktree > .catalog-project-heading { background:var(--paper); border-radius:inherit; border-left:0; }
 :root .workspace-catalog .project-session-group--worktree .project-session-group__heading { padding:12px 10px 4px; min-height:0; }
-:root .workspace-catalog .project-session-group--worktree .project-usage { padding:0 10px 6px 35px; }
 /* Compact metadata badges follow the active theme without competing with project names. */
 .workspace-catalog .project-session-group__heading :is(.catalog-worktree-label, .catalog-worktree-count, .project-agent-label) {
   display:inline-flex; align-items:center; flex:0 0 auto; margin:0; padding:2px 7px;
   border:0; border-radius:5px; background:color-mix(in srgb, var(--muted) 9%, transparent);
-  color:var(--muted); font-family:inherit; font-size:var(--text-micro); font-weight:500;
+  color:var(--muted); font-family:inherit; font-size:var(--text-micro); font-weight:var(--fw-medium);
   line-height:1.5; letter-spacing:0; white-space:nowrap;
 }
 .catalog-family-activity { display:flex; gap:4px 10px; flex-wrap:wrap; font-size:var(--text-small); color:var(--ink); }
 .catalog-family-activity:empty { display:none; }
-.catalog-worktree-path { padding:0 10px 10px 35px; color:var(--muted); font-size:var(--text-small); }
-.catalog-worktree-path summary { cursor:pointer; }
+.catalog-worktree-path { min-width:0; color:var(--muted); font-size:var(--text-small); }
 .catalog-worktree-path code, .catalog-worktree-path small { display:block; margin-top:6px; white-space:normal; overflow-wrap:anywhere; }
 .project-usage > small { display:block; color:var(--muted); font-size:var(--text-small); }
 .workspace-catalog .project-session-group__heading strong { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; overflow-wrap:anywhere; }
-.project-session-group__copy > .catalog-worktree-branch { white-space:normal; overflow-wrap:anywhere; }
+.project-session-group__copy > .catalog-worktree-branch { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .project-session-group__copy > .catalog-family-activity { display:flex; white-space:normal; font-family:inherit; color:var(--ink); }
 @media(max-width:720px) {
   .catalog-worktrees { margin:0 6px 10px; }
   .catalog-worktrees-list { margin-left:7px; padding-left:9px; }
   .catalog-worktrees-list > .project-session-group::before { left:-10px; width:9px; }
-  :root .workspace-catalog .project-session-group--worktree .project-session-group__children { margin:8px 6px; padding-left:6px; }
 }
 
 .catalog-main-session-pages { touch-action: pan-y pinch-zoom; }
@@ -129,4 +126,28 @@
 .commit-reminder-card > .approval-preview { width:100%; flex:1; }
 .commit-reminder-dismiss { align-self:flex-end; min-height:40px; }
 
-.catalog-worktree-actions { padding:0 10px 12px; }
+/* Worktree sessions follow one compact toolbar, with secondary details on demand. */
+.catalog-worktree-actions { padding:2px 10px 6px; }
+.catalog-worktree-actions > .project-session-group__actions { display:flex; flex-wrap:wrap; align-items:center; gap:2px 8px; }
+.catalog-worktree-actions .project-create-session { width:auto; min-height:40px; margin:0; padding:6px 4px; gap:4px; border:0; border-radius:6px; background:transparent; white-space:nowrap; }
+.catalog-worktree-actions .project-create-session:hover { background:var(--cobalt-soft); }
+.catalog-worktree-actions .project-create-session:focus-visible { outline:2px solid var(--cobalt); outline-offset:2px; }
+.catalog-worktree-actions .catalog-worktree-more { margin-left:auto; color:var(--muted); }
+.catalog-worktree-details { padding:8px; border-top:1px solid var(--line); color:var(--muted); }
+.catalog-worktree-details > .project-create-session { margin-top:6px; }
+:root .workspace-catalog .project-session-group--worktree > .project-session-group__children { margin:0 10px 10px; padding:0; border-left:0; }
+
+.favorite-card { position:relative; min-width:0; }
+.favorite-card > button:first-child { width:100%; height:100%; }
+.session-favorite {
+  position:absolute; inset-inline-end:5px; top:50%; transform:translateY(-50%);
+  display:grid; place-items:center; width:32px; height:32px;
+  border:0; border-radius:4px; background:transparent; color:var(--muted);
+}
+.session-favorite[aria-pressed="true"], .session-favorite:hover { color:var(--cobalt); }
+.session-favorite:focus-visible { outline:2px solid var(--cobalt); }
+.activity-favorite-card > .activity-item { padding-inline-end:42px; }
+.host-favorite-card { flex:0 0 206px; }
+.host-favorite-card .buzhou-session-window__title { padding-inline-end:27px; }
+.host-favorite-card .session-favorite { top:3px; transform:none; }
+@media (max-width:600px) { .host-favorite-card { flex-basis:190px; } }

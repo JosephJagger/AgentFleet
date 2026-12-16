@@ -1,0 +1,69 @@
+/* A small first-paint shell, independent of the application bundle and fonts. */
+:root { --startup-bg: #f4ecd6; --startup-fg: #534832; }
+:root[data-theme="buzhoushan"] { --startup-bg: #1e1e1e; --startup-fg: #eee; }
+:root[data-theme="official"] { --startup-bg: #fff; --startup-fg: #263b58; }
+:root[data-theme="cyber"], :root[data-theme="midnight"] { --startup-bg: #14171c; --startup-fg: #e8edf5; }
+:root[data-theme="daylight"] { --startup-bg: #edf5fa; --startup-fg: #294452; }
+:root[data-theme="forest"] { --startup-bg: #14251e; --startup-fg: #e3eedf; }
+:root[data-theme="matrix"] { --startup-bg: #050907; --startup-fg: #8fffa4; }
+:root[data-theme="frozen"] { --startup-bg: #eaf4fb; --startup-fg: #294452; }
+:root[data-theme="wizard"] { --startup-bg: #171522; --startup-fg: #eee4c8; }
+:root[data-theme="starwars"] { --startup-bg: #0c1420; --startup-fg: #eee4c8; }
+:root[data-theme="spirited"] { --startup-bg: #f4eddf; --startup-fg: #534832; }
+:root[data-theme="rivendell"] { --startup-bg: #edf0e6; --startup-fg: #354b39; }
+:root[data-theme="mario"] { --startup-bg: #edf6fc; --startup-fg: #294452; }
+:root[data-theme="wukong"] { --startup-bg: #241b20; --startup-fg: #f4e4c4; --startup-accent: #edc777; --startup-muted: #cbb79c; }
+:root[data-theme="nezha"] { --startup-bg: #fbefe7; --startup-fg: #633d32; }
+:root[data-theme="whitesnake"] { --startup-bg: #edf4f0; --startup-fg: #354b39; }
+:root[data-theme="qingming"] { --startup-bg: #f0e8d6; --startup-fg: #534832; }
+:root[data-theme="jiangshan"] { --startup-bg: #102d32; --startup-fg: #eee4c8; }
+html { background: var(--startup-bg); }
+body { margin: 0; }
+.startup-shell {
+  box-sizing: border-box;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: var(--startup-bg);
+  color: var(--startup-fg);
+  font: 400 .875rem/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  text-align: center;
+}
+.startup-brand { display: flex; align-items: center; gap: .65rem; }
+.startup-brand strong { font-size: clamp(2rem, 5vw, 2.5rem); line-height: 1.1; font-weight: 600; letter-spacing: -.04em; }
+:is([data-theme="wukong"], [data-theme="wizard"], [data-theme="qingming"], [data-theme="jiangshan"]) .startup-brand strong {
+  font-family: "Iowan Old Style", "Palatino Linotype", Georgia, "Times New Roman", serif;
+  font-weight: 500;
+  letter-spacing: -.035em;
+}
+[data-theme="matrix"] .startup-brand strong { font-family: ui-monospace, monospace; }
+/* The dot and two arcs echo the radio mark on the workbench. */
+.startup-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2.25rem;
+  height: 2.25rem;
+  color: var(--startup-accent, currentColor);
+  background: radial-gradient(circle, currentColor 0 .16rem, transparent .2rem);
+}
+.startup-mark::before, .startup-mark::after {
+  content: "";
+  grid-area: 1 / 1;
+  border: 2px solid;
+  border-color: transparent currentColor;
+  border-radius: 50%;
+}
+.startup-mark::before { width: .85rem; height: .85rem; }
+.startup-mark::after { width: 1.65rem; height: 1.65rem; opacity: .65; }
+.startup-shell p { margin: 0; max-width: 28em; color: var(--startup-muted, color-mix(in srgb, var(--startup-fg) 80%, var(--startup-bg))); text-wrap: pretty; }
+.startup-shell button { padding: 10px 20px; border: 1px solid currentColor; border-radius: 12px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+@media (prefers-reduced-motion: no-preference) {
+  .startup-mark::after { animation: startup-signal 1.8s ease-in-out infinite alternate; }
+}
+@keyframes startup-signal { from { opacity: .42; } to { opacity: 1; } }

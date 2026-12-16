@@ -6,7 +6,7 @@ import { api } from '../lib/api';
 vi.mock('../lib/api', () => ({api:{videoStorage:vi.fn(),deleteVideo:vi.fn(),downloadVideo:vi.fn()}}));
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 const item={key:'grok-videos/test.mp4',bytes:42,etag:'"abc"',modifiedAt:'2026-10-19T00:00:00Z',canDelete:true};
-const page={configured:true,label:'B52H',quotaBytes:5e9,items:[item],nextCursor:null};
+const page={configured:true,label:'DEMO-03',quotaBytes:5e9,items:[item],nextCursor:null};
 it('requires explicit confirmation, sends exact snapshot and refreshes after deletion',async()=>{
  vi.mocked(api.videoStorage).mockResolvedValue(page);vi.mocked(api.deleteVideo).mockResolvedValue({deleted:true});render(<VideoStoragePanel/>);
  fireEvent.click(await screen.findByRole('button',{name:'删除'}));expect(api.deleteVideo).not.toHaveBeenCalled();

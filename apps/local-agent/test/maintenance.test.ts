@@ -291,3 +291,35 @@ test("worktree mutations and command admission serialize by directory across pro
   await store.reserveProjectCommand(claude);
   await store.reserveProjectCommand(main);
 });
+
+test('directory previews do not drain running agents and expired results are not replayed',async t=>{
+ const directory=await mkdtemp(join(tmpdir(),'directory-maintenance-'));const store=new StateStore(directory);await store.initialize();t.after(async()=>{store.close();await rm(directory,{recursive:true,force:true});});
+ let reads=0;const reports:Record<string,unknown>[]=[];const target={projectExternalId:'p',cwd:'/repo'};
+ const runtime={previewDirectoryChanges:async(actual:unknown)=>{reads++;assert.deepEqual(actual,target);assert.equal(store.snapshot().maintenanceDrain,undefined);return {files:[{path:'file',diff:'content'}],limited:false};}} as unknown as AgentRuntime;
+ const maintenance=new AgentMaintenance({store,runtime,signal:new AbortController().signal,report:r=>reports.push(r)});
+ const offer={operationId:'directory-preview',operationType:'directory.changes',recoveryTarget:target,expiresAt:new Date(Date.now()+300000).toISOString()};
+ await maintenance.handle(offer);await maintenance.handle(offer);assert.equal(reads,1);assert.equal(reports.at(-1)?.state,'succeeded');
+ const operation=store.snapshot().maintenanceOperations['directory-preview']!;await store.recordMaintenance({...operation,expiresAt:'2000-01-01T00:00:00Z'});reports.length=0;await maintenance.replay();assert.equal(reports.length,0);assert.equal(store.snapshot().maintenanceOperations['directory-preview']!.result,undefined);
+});
+
+test("model-only maintenance does not scan sessions, quota, or restart the host", async t => {
+ const directory=await mkdtemp(join(tmpdir(),"agentfleet-model-only-"));const store=new StateStore(directory);await store.initialize();
+ t.after(async()=>{store.close();await rm(directory,{recursive:true,force:true});});
+ let reads=0;const reports:Record<string,unknown>[]=[];
+ const runtime={refreshModels:async()=>{reads++;return {state:"ready",modelCount:2};},refreshCatalog:async()=>{throw new Error("must not scan history");}} as unknown as AgentRuntime;
+ const maintenance=new AgentMaintenance({store,runtime,signal:new AbortController().signal,report:result=>reports.push(result)});
+ const offer={operationId:"models-only",operationType:"catalog.refresh",recoveryTarget:{modelsOnly:true},expiresAt:new Date(Date.now()+60_000).toISOString()};
+ await maintenance.handle(offer);await maintenance.handle(offer);
+ assert.equal(reads,1);assert.equal(reports.at(-1)?.state,"succeeded");assert.equal(store.snapshot().maintenanceDrain,undefined);
+});
+
+test('native Antigravity upgrade persists phases and duplicate delivery never reruns it',async t=>{
+ const directory=await mkdtemp(join(tmpdir(),'agentfleet-native-update-'));const store=new StateStore(directory);await store.initialize();
+ t.after(async()=>{store.close();await rm(directory,{recursive:true,force:true});});
+ let runs=0;const reports:Record<string,unknown>[]=[];
+ const runtime={manageProviderRuntime:async(_q:unknown,_id:string,ctx:{signal:AbortSignal;progress:(r:Record<string,unknown>)=>Promise<void>})=>{runs++;assert.ok(ctx.signal);await ctx.progress({provider:'antigravity',action:'update-native',phase:'waiting_idle'});return {provider:'antigravity',action:'update-native',phase:'succeeded',version:'1.5.10'};}} as unknown as AgentRuntime;
+ const m=new AgentMaintenance({store,runtime,signal:new AbortController().signal,report:r=>reports.push(r)});
+ const offer={operationId:'op-agy-upgrade',operationType:'provider.runtime',expiresAt:new Date(Date.now()+60000).toISOString(),recoveryTarget:{action:'update-native',provider:'antigravity',expectedVersion:'1.5.9'}};
+ await m.handle(offer);await m.handle(offer);assert.equal(runs,1);assert.equal(reports.at(-1)?.state,'succeeded');
+ assert.ok(reports.some(r=>(r.result as Record<string,unknown>)?.phase==='waiting_idle'));
+});

@@ -62,7 +62,7 @@ export function CodexConfiguration({ machines, initialMachineId }: { machines: M
           {id:"permissions",label:t("执行权限"),icon:<ShieldCheck size={17}/>},
         ]}/>
         <div hidden={defaultsSection !== "runtime"} className="config-subpanel"><CodexSettingsPanel workspace /></div>
-        <div hidden={defaultsSection !== "voice"} className="config-subpanel"><VoiceSettingsPanel /></div>
+        <div hidden={defaultsSection !== "voice"} className="config-subpanel"><VoiceSettingsPanel machines={hosts} visible={defaultsSection === "voice"} /></div>
         <div hidden={defaultsSection !== "permissions"} className="config-subpanel"><PermissionPanel workspace /></div>
       </> : <>
         <label>{t("搜索主机")}<input type="search" value={query} onChange={e => setQuery(e.target.value)} /></label>

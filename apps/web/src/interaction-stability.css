@@ -36,4 +36,4 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
 }
 /* Theme decoration must not change the picker geometry while choosing a palette. */
 :root[data-theme] .settings-block.theme-settings-block { border-width: 1px; }
-:root[data-theme] .theme-option { font-family: "Noto Sans SC Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+:root[data-theme] .theme-option { font-family: var(--font); }

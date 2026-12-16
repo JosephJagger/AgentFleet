@@ -84,8 +84,11 @@ test("runtime refuses foreign bindings and discards reads when sharing or connec
   assert.deepEqual(activities, [true, false, true, false]);
 });
 
-test("retired native orchestration guidance is cleared even for legacy enabled requests", () => {
+test("Codex turn context asks through the native tool only on verified runtimes", () => {
   assert.deepEqual(nativeCollaborationContext(), { additionalContext: {} });
   assert.deepEqual(nativeCollaborationContext(false), { additionalContext: {} });
-  assert.deepEqual(nativeCollaborationContext(true), { additionalContext: {} });
+  const context = nativeCollaborationContext(true).additionalContext;
+  assert.deepEqual(Object.keys(context), ["agentfleet.required-choice"]);
+  assert.equal(context["agentfleet.required-choice"]?.kind, "application");
+  assert.match(context["agentfleet.required-choice"]?.value ?? "", /request_user_input tool and wait/);
 });

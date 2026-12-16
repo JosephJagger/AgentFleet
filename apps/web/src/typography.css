@@ -21,7 +21,7 @@
 }
 
 /* Heading rhythm. Tight tracking only suits Latin; CJK keeps natural spacing. */
-:is(h1, h2, h3) { font-weight: 600; }
+:is(h1, h2, h3) { font-weight: var(--fw-semibold); }
 :lang(en) :is(h1, h2, h3), :is(h1, h2, h3):lang(en) { letter-spacing: -.012em; }
 :lang(en) :is(.host-heading h2, .machine-summary h1) { letter-spacing: -.015em; }
 

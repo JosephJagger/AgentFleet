@@ -7,11 +7,19 @@
     <meta name="description" content="AgentFleets — 连接 Codex、Claude Code 等智能体的多主机工作台" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/startup.css" />
     <script src="/theme-init.js"></script>
     <title>AgentFleets</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main class="startup-shell" aria-label="AgentFleets">
+        <div class="startup-brand"><span class="startup-mark" aria-hidden="true"></span><strong>AgentFleets</strong></div>
+        <p id="startup-status" role="status">正在打开工作台…</p>
+        <button id="startup-retry" type="button" hidden>重新加载</button>
+      </main>
+    </div>
+    <script src="/startup.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

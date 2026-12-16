@@ -11,6 +11,7 @@ export interface ListOptions {
   q?: string;
   executionState?: string;
   managed?: boolean;
+  favorite?: boolean;
 }
 
 export function pageLimit(value: unknown, defaultValue = 100): number {

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentFleets</title>
+  <style>
+    :root {
+      color-scheme: {{SCHEME}};
+      --page: {{BACKGROUND}};
+      --ink: #111e35; --muted: #53667c; --line: #a3b2c2; --accent: #11588a; --button-ink: #fff;
+      font: 15px/1.5 Inter, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      color: var(--ink); background: var(--page);
+    }
+    :root[data-scheme=dark] { --ink: #eef5fb; --muted: #a7b8cd; --line: #5e718a; --accent: #83d8ed; --button-ink: #101928; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body { display: grid; place-items: center; }
+    main { max-width: 34rem; padding: 2rem; }
+    header { display: flex; align-items: center; gap: .6rem; font-weight: 650; letter-spacing: -.025em; }
+    header svg { display: block; width: 1.85rem; height: 1.85rem; }
+    h1 { font-size: 1.45rem; font-weight: 600; line-height: 1.25; letter-spacing: -.02em; margin: 1.2rem 0 .6rem; }
+    p { margin: .45rem 0; }
+    .muted { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+    footer { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1.3rem; }
+    button { font: inherit; cursor: pointer; border-radius: 6px; padding: .45rem .95rem; }
+    #retry { color: var(--button-ink); background: var(--accent); border: 1px solid transparent; font-weight: 600; }
+    #settings { color: var(--ink); background: transparent; border: 1px solid var(--line); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header aria-hidden="true">{{BRAND_MARK}} AgentFleets</header>
+    <h1 data-zh="暂时连不上面板">Can't reach the panel</h1>
+    <p data-zh="请检查网络，或等待面板更新完成。恢复后会自动重新连接。">Check your network, or wait for a panel update to finish. The app reconnects automatically.</p>
+    <p class="muted">{{PANEL_URL}}</p>
+    <p class="muted" id="status" role="status" aria-live="polite"></p>
+    <footer>
+      <button type="button" id="retry" autofocus data-zh="立即重试">Retry now</button>
+      <button type="button" id="settings" data-zh="更改面板连接…">Change connection…</button>
+    </footer>
+  </main>
+  <script>
+    document.documentElement.dataset.scheme = '{{SCHEME}}';
+    const zh = navigator.language.toLowerCase().startsWith('zh');
+    if (zh) {
+      document.documentElement.lang = 'zh-CN';
+      document.querySelectorAll('[data-zh]').forEach(element => element.textContent = element.dataset.zh);
+    }
+    const status = document.querySelector('#status');
+    let remaining = {{RETRY_SECONDS}};
+    let sent = false;
+    const retry = () => {
+      if (sent) return;
+      sent = true;
+      status.textContent = zh ? '正在重新连接…' : 'Reconnecting…';
+      window.ipc.postMessage('retry');
+    };
+    const tick = () => {
+      if (sent) return;
+      if (remaining <= 0) return retry();
+      status.textContent = zh ? `${remaining} 秒后自动重试` : `Retrying in ${remaining}s`;
+      remaining -= 1;
+      setTimeout(tick, 1000);
+    };
+    tick();
+    window.addEventListener('online', retry);
+    document.querySelector('#retry').addEventListener('click', retry);
+    document.querySelector('#settings').addEventListener('click', () => window.ipc.postMessage('settings'));
+  </script>
+</body>
+</html>

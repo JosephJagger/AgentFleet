@@ -12,9 +12,13 @@ export function UpdatePrompt() {
   useEffect(() => {
     if (available) return;
     let active = true;
+    let pending = false;
+    let lastCheck = Date.now();
     const check = () => {
-      if (document.visibilityState !== "visible") return;
-      void newBuildAvailable().then(found => { if (active && found) setAvailable(true); });
+      if (document.visibilityState !== "visible" || pending || Date.now() - lastCheck < CHECK_INTERVAL_MS) return;
+      pending = true;
+      lastCheck = Date.now();
+      void newBuildAvailable().then(found => { if (active && found) setAvailable(true); }).finally(() => { pending = false; });
     };
     const timer = window.setInterval(check, CHECK_INTERVAL_MS);
     document.addEventListener("visibilitychange", check);
@@ -23,7 +27,7 @@ export function UpdatePrompt() {
   if (!available || dismissed) return null;
   return <div className="update-prompt" role="status">
     <span>{t("有新版本可用，刷新后生效")}</span>
-    <button type="button" className="button" onClick={() => window.location.reload()}>{t("立即刷新")}</button>
+    <button type="button" className="button button--primary" onClick={() => window.location.reload()}>{t("立即刷新")}</button>
     <button type="button" className="button" onClick={() => setDismissed(true)}>{t("稍后")}</button>
   </div>;
 }

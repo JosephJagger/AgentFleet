@@ -9,5 +9,6 @@ it('uses 24-hour time, city dates and daylight saving',()=>{
  expect(cityTime(new Date('2026-01-01T12:00:00Z'),'Europe/London').time).toBe('12:00');
  expect(cityTime(new Date('2026-07-01T12:00:00Z'),'Australia/Sydney').time).toBe('22:00');
  expect(cityTime(new Date('2026-01-01T12:00:00Z'),'Australia/Sydney').time).toBe('23:00');
+ expect(cityTime(new Date('2026-07-01T04:00:00Z'),'America/New_York','en').time).toBe('00:00');
  expect(cityTime(new Date('2026-07-01T04:00:00Z'),'America/Los_Angeles','en').weekday).toBe('Tue');
 });

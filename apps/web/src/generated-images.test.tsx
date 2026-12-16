@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { mapEvent } from "./lib/api";
 import { timelineItems } from "./lib/timeline-items";
 import { GeneratedImage } from "./components/GeneratedImage";
@@ -16,14 +16,15 @@ it("displays generated pixels directly in the conversation with enlarge and orig
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value: showModal });
   Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value: close });
   const { container } = render(<GeneratedImage event={event} />);
-  expect(screen.getByRole("img", { name: "生成的图片" }).getAttribute("src")).toBe(png);
-  expect(container.querySelector("figure > button > img")).toBeTruthy();
-  expect(screen.getByRole("link", { name: "下载图片" }).getAttribute("href")).toBe(png);
-  expect(container.querySelector("dialog img")).toBeNull();
+  expect(container.querySelector("img")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "放大生成的图片" }));
+  expect(document.querySelector("dialog img")?.getAttribute("src")).toBe(png);
+  expect(container.querySelector("figure > button > img")).toBeNull();
+  expect(screen.getByRole("link", { name: "下载图片" }).getAttribute("href")).toBe(png);
+
   expect(container.querySelector("dialog img")?.getAttribute("src")).toBe(png);
   fireEvent(container.querySelector("dialog")!, new Event("close"));
-  expect(container.querySelector("dialog img")).toBeNull();
+  expect(container.querySelector("dialog img")).toBeTruthy();
   expect(showModal).toHaveBeenCalledOnce();
 });
 it("retains large output images without expanding pasted image limits", () => {
@@ -32,7 +33,8 @@ it("retains large output images without expanding pasted image limits", () => {
   const event = mapEvent(native("completed", image));
   expect(event.images).toEqual([image]);
   render(<GeneratedImage event={event} />);
-  expect(screen.getByRole("img", { name: "生成的图片" }).getAttribute("src")).toBe(image);
+  fireEvent.click(screen.getByRole("button", { name: "放大生成的图片" }));
+  expect(document.querySelector("dialog img")?.getAttribute("src")).toBe(image);
 });
 it("merges started/completed into one native image after replay and retains failure and unavailable states", () => {
   const started = { ...mapEvent(native("in_progress", "")), type: "item.started", sessionSeq: 1 };
@@ -41,7 +43,7 @@ it("merges started/completed into one native image after replay and retains fail
   const view = render(<GeneratedImage event={started} />); expect(screen.getByRole("status").textContent).toContain("正在生成");
   view.rerender(<GeneratedImage event={mapEvent(native("failed", ""))} />); expect(screen.getByRole("status").textContent).toContain("生成失败");
   view.rerender(<GeneratedImage event={mapEvent(native("completed", ""))} />); expect(screen.getByRole("status").textContent).toContain("暂不可用");
-  view.rerender(<GeneratedImage event={completed} />); fireEvent.error(screen.getByRole("img", { name: "生成的图片" }));
+  view.rerender(<GeneratedImage event={completed} />); fireEvent.click(screen.getByRole("button",{name:"放大生成的图片"})); fireEvent.error(document.querySelector("dialog img")!);
   expect(screen.getByRole("status").textContent).toContain("暂不可用");
 });
 it("never restores cleared, suppressed or deleted pixels or loads remote/SVG images", () => {
@@ -62,9 +64,10 @@ it("renders arbitrarily large originals through an authenticated URL without emb
   const url = "/api/sessions/session-large/files?generatedEvent=event";
   expect(event.images).toEqual([url]);
   const view=render(<GeneratedImage event={event} />);
-  expect(screen.getByRole("img",{name:"生成的图片"}).getAttribute("src")).toBe(url);
+  fireEvent.click(screen.getByRole("button",{name:"放大生成的图片"}));
+  expect(document.querySelector("dialog img")?.getAttribute("src")).toBe(url);
   expect(screen.getByRole("link",{name:"下载图片"}).getAttribute("href")).toBe(url+"&download=1");
-  fireEvent.error(screen.getByRole("img",{name:"生成的图片"}));
+  fireEvent.error(document.querySelector("dialog img")!);
   expect(screen.getByRole("status").textContent).toContain("主机在线");
   view.unmount();
   expect(mapEvent({...raw,payloadState:"deleted"}).images).toEqual([]);
@@ -77,15 +80,44 @@ it("displays stored image URLs as history only, preserving input validation", ()
   const event = mapEvent(native("completed", url));
   expect(event.images).toEqual([url]);
   const view = render(<GeneratedImage event={event} />);
+  expect(view.container.querySelector("img")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"放大生成的图片"}));
   expect(view.container.querySelector("figure img")?.getAttribute("src")).toBe(url);
-  expect(view.container.querySelector("dialog img")).toBeNull();
+  fireEvent(view.container.querySelector("dialog")!,new Event("close"));
+  expect(view.container.querySelector("dialog img")).toBeTruthy();
   view.unmount();
   const raw = native("completed", url); raw.payload.item.type = "userMessage";
   expect(mapEvent(raw).images).toEqual([url]);
   const user = render(<MessageImages images={[url]} />);
+  expect(user.container.querySelector("img")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"查看图片 1"}));
   expect(user.container.querySelector("img")?.getAttribute("src")).toBe(url);
   user.rerender(<MessageImages images={[url]} onRemove={() => undefined} />);
   expect(user.container.querySelector("img")).toBeNull();
   for (const invalid of ["https://example.com"+url, "//example.com"+url, url+"?redirect=evil", url.replace("session", "../session")])
     expect(mapEvent(native("completed", invalid)).images).toEqual([]);
+});
+
+it("keeps draft previews visible while history images wait for an explicit click", () => {
+ const history=render(<MessageImages images={[png]}/>);
+ expect(history.container.querySelectorAll("img")).toHaveLength(0);
+ history.rerender(<MessageImages images={[png]} onRemove={()=>undefined}/>);
+ expect(history.container.querySelectorAll("img")).toHaveLength(1);
+ expect(history.container.querySelector("img")?.getAttribute("src")).toBe(png);
+});
+
+it("defers policy reads until an image is present and shares the setting across the timeline", async () => {
+  const {api} = await import("./lib/api");
+  const {ProjectImagePolicy} = await import("./components/ProjectImagePolicy");
+  const policy = vi.spyOn(api, "projectImagePolicy").mockResolvedValue({ loading: "on-demand" });
+  const url = "/api/sessions/test/images/event/" + "a".repeat(64);
+  const view = render(<ProjectImagePolicy projectId="p">text only</ProjectImagePolicy>);
+  await Promise.resolve();
+  expect(policy).not.toHaveBeenCalled();
+  view.rerender(<ProjectImagePolicy projectId="p"><MessageImages images={[url]} /><MessageImages images={[url]} /></ProjectImagePolicy>);
+  await waitFor(() => expect(policy).toHaveBeenCalledTimes(1));
+  expect(view.container.querySelector("img")).toBeNull();
+  policy.mockResolvedValue({loading:"automatic"});
+  view.rerender(<ProjectImagePolicy projectId="other"><MessageImages images={[url]} /></ProjectImagePolicy>);
+  await waitFor(() => expect(view.container.querySelector("img")?.getAttribute("src")).toBe(url));
 });

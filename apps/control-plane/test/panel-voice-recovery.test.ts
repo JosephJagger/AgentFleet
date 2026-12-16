@@ -5,7 +5,7 @@ import {loadConfig} from '../src/config.js';
 import {sha256} from '../src/crypto.js';
 import {WebSocket} from 'ws';
 
-async function fixture(t: import('node:test').TestContext,resumeAck=false,options:{resumable?:boolean;graceMs?:number}={}) {
+async function fixture(t: import('node:test').TestContext,resumeAck=false,options:{resumable?:boolean;graceMs?:number;accountVoiceSettings?:boolean}={}) {
   const config={...loadConfig({AUTH_MODE:'password',ADMIN_EMAIL:'voice@example.test',ADMIN_PASSWORD:'voice-test-password',PUBLIC_ORIGIN:'http://voice.test',COOKIE_SECURE:'false',LOG_LEVEL:'silent'}),databasePath:':memory:',...(options.graceMs?{panelResumeGraceMs:options.graceMs}:{})};
   const h=await buildControlPlane(config);const {app,db}=h;const address=await app.listen({host:"127.0.0.1",port:0});
   const sockets:WebSocket[]=[];
@@ -32,7 +32,7 @@ async function fixture(t: import('node:test').TestContext,resumeAck=false,option
     db.run("INSERT INTO agent_tickets(ticket_id,machine_id,token_hash,audience,transport_generation,created_at,expires_at) VALUES(?,'m',?,'agent-ws',?,?,?)",ticket,sha256(ticket),generation,new Date().toISOString(),new Date(Date.now()+60000).toISOString());
     const c=await connect(`/ws/agent?ticket=${ticket}`);await c.next('welcome');
     const streams=[{producerEpoch,throughHostSeq:0}];
-    c.send({type:'hello',producerEpoch,appServerEpoch:'native',agentVersion:'0.30.99',codexVersion:'0.154.0',schemaHash:'f3487938786b729cb6773dbc9e83a7efab9c78c845db7094e8f539f373cbacc9',credentialProtectionLevel:'software_protected',platform:'linux',platformRelease:'24',architecture:'x86_64',capacity:'idle',capabilities:{realtimeVoice:true,commandTypes:[]},projects:[],sessions:[],reconciliationStreams:streams});
+    c.send({type:'hello',producerEpoch,appServerEpoch:'native',agentVersion:'0.30.99',codexVersion:'0.154.0',schemaHash:'f3487938786b729cb6773dbc9e83a7efab9c78c845db7094e8f539f373cbacc9',credentialProtectionLevel:'software_protected',platform:'linux',platformRelease:'24',architecture:'x86_64',capacity:'idle',capabilities:{realtimeVoice:true,accountVoiceSettings:options.accountVoiceSettings,commandTypes:[]},projects:[],sessions:[],reconciliationStreams:streams});
     const ack=await c.next('hello.ack');c.send({type:'reconciliation.complete',reconciliationId:ack.reconciliationId,reconciliationStreams:streams});await c.next('reconciliation.ack');return c;
   }
   const first=await host(1);const browser=await connect('/ws/voice',{cookie,origin:'http://voice.test'});await browser.next('ready');
@@ -41,8 +41,23 @@ async function fixture(t: import('node:test').TestContext,resumeAck=false,option
   const start=await first.next('voice.control','start');const voiceId=String(start.voiceId),instanceId='fixture-original-instance';
   const event=(extra:Record<string,unknown>)=>({type:'voice.event',voiceId,producerEpoch:'producer',appServerEpoch:'native',...extra});
   first.send(event({event:'sdp',sdp:'v=0\r\nm=audio 9\r\n',instanceId,resumeAck}));await browser.next('answer');
-  return {...h,cookie,csrf:logged.json().csrfToken,first,browser,host,event,voiceId,instanceId,resume,connect,row:()=>db.get<{state:string;binding_json:string}>('SELECT state,binding_json FROM panel_voice_calls WHERE voice_id=?',voiceId)!};
+  return {...h,start,cookie,csrf:logged.json().csrfToken,first,browser,host,event,voiceId,instanceId,resume,connect,row:()=>db.get<{state:string;binding_json:string}>('SELECT state,binding_json FROM panel_voice_calls WHERE voice_id=?',voiceId)!};
 }
+
+test('account voice read is authenticated, uses the bound host, and leaves the call without a voice override', async t => {
+  const f = await fixture(t, false, { accountVoiceSettings: true });
+  assert.ok(!Object.hasOwn(f.start, "voice"));
+  const url = "/api/settings/codex/voice/hosts/m";
+  assert.equal((await f.app.inject({ url })).statusCode, 401);
+  assert.equal((await f.app.inject({ url: url + "-unknown", headers: { cookie: f.cookie } })).statusCode, 404);
+  const pending = f.app.inject({ url, headers: { cookie: f.cookie } });
+  const request = await f.first.next("voice.account.read");
+  f.first.send({ type: "voice.account.result", requestId: request.requestId, result: { voice: "spruce", unrelated: "not returned" } });
+  const response = await pending;
+  assert.equal(response.statusCode, 200, response.body);
+  assert.equal(response.headers["cache-control"], "no-store");
+  assert.deepEqual(response.json(), { voice: "spruce" });
+});
 
 test('short host reconnect restores only original call; stale proof and duplicate proof cannot rebind or start calls',async t=>{
   const f=await fixture(t);f.first.socket.close();await f.browser.next('recovering');

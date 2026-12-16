@@ -4,14 +4,14 @@
 :root .timeline-event__head > time { flex: none; margin-left: auto; }
 :root .timeline-event__head > .timeline-event__turn-tokens {
   flex: 0 0 100%; min-width: 0; color: var(--muted); font-family: var(--font);
-  font-size: var(--text-caption); line-height: 1.5; font-weight: 400;
+  font-size: var(--text-caption); line-height: 1.5; font-weight: var(--fw-regular);
   font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 }
 @media (max-width: 900px) {
   :root .wide-view__heading { margin-bottom: 20px; padding-bottom: 18px; gap: 12px; }
   :root .wide-view__heading h1 { font-size: 1.5rem; line-height: 1.35; }
   :root .wide-view__heading > svg { width: 24px; height: 24px; }
-  :root .inspector-head--compact .session-heading h2 { font-size: .9375rem; font-weight: 600; }
+  :root .inspector-head--compact .session-heading h2 { font-size: .9375rem; font-weight: var(--fw-semibold); }
   :root .timeline-event__head > strong { font-size: .875rem; }
   :root .timeline-event__head > time { font-size: .75rem; color: var(--muted); }
   :root .timeline-event__head > .timeline-event__turn-tokens { font-size: .8125rem; }
@@ -19,7 +19,7 @@
   :root .host-settings-link small { line-height: 1.5; }
   /* Primary content gets space; the menu already names its controls. */
   :root .composer-add-popover__head > strong { font-size: .8125rem; letter-spacing: 0; }
-  :root .composer-add-popover b { font-size: .875rem; font-weight: 600; }
+  :root .composer-add-popover b { font-size: .875rem; font-weight: var(--fw-semibold); }
 }
 
 /* The live theme has an additional voice control. On very narrow phones,
@@ -54,4 +54,47 @@
     white-space: nowrap;
   }
   :root[data-theme="buzhoushan"] .topbar .brand-lockup { flex: none; gap: 0; }
+}
+
+@media (max-width: 900px) {
+  :root .fleet-layout > .machine-rail { padding: 4px 16px 8px; border: 0; }
+  :root .machine-rail .rail-heading { padding: 0; gap: 10px; }
+  .machine-rail .rail-heading h2 { display: block; font-size: 1.375rem; margin: 0; }
+  .rail-heading .eyebrow, :root .rail-status .relay-state, .rail-status .rail-theme { display: none; }
+  .rail-heading .relay-state { display: flex; align-items: center; gap: 6px; margin-left: auto; color: var(--muted); font-size: var(--text-caption); }
+  :root .rail-heading .icon-button { width: 44px; height: 44px; }
+  :root .machine-rail .rail-track { display: flex; gap: 8px; overflow-x: auto; margin: 2px 0 0; padding: 0 0 8px; scrollbar-width: none; }
+  :root .machine-rail :is(.machine-link, .rail-empty) { flex: 0 0 clamp(150px, 45vw, 200px); min-height: 60px; padding: 7px 9px; margin: 0; grid-template-columns: 30px minmax(0, 1fr); }
+  :root .machine-rail .machine-link > .status-dot { display: none; }
+  :root .machine-rail .machine-link:has(.machine-warning) { grid-template-columns: 30px minmax(0, 1fr) auto; }
+  :root .machine-link .machine-warning { display: block; }
+  :root .machine-rail .rail-status { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 0; margin: 0; border: 0; }
+  :root .rail-status .fleet-shortcut { display: flex; justify-content: center; gap: 4px; min-height: 44px; padding: 5px 2px; }
+  .rail-status > .fleet-shortcut > svg, .fleet-shortcut__full { display: none; }
+  .fleet-shortcut__short { display: inline; }
+  :root .fleet-shortcut__label { white-space: normal; overflow-wrap: anywhere; text-align: center; }
+  :root:not(:lang(zh)) .rail-status .fleet-shortcut { flex-direction: column; gap: 1px; }
+  :root .fleet-main { padding-top: 0; }
+  /* The top bar already provides global search on touch layouts. */
+  :root .fleet-main > .catalog-toggle-bar { display: none; }
+  :root .machine-summary { padding-block: 6px 12px; gap: 6px; }
+  :root .machine-summary__actions { width: 100%; }
+  :root .machine-name-line .icon-button { height: 44px; min-width: 44px; width: 44px; }
+  :root .machine-name-line .agent-picker-trigger { min-height: 44px; }
+  :root .host-agent-toolbar { padding: 2px 12px; }
+  :root .buzhou-session-switcher .session-favorite { width: 44px; height: 44px; }
+  :root .buzhou-session-empty-actions button { min-height: 44px; }
+  :root .workspace-catalog > .section-heading { padding: 12px 12px 8px; }
+  :root .workspace-catalog .catalog-search { padding-bottom: 12px; }
+  .project-session-group__children > .project-session-group__actions > button { min-height: 44px; }
+  .activity-favorite-card > .session-favorite { width: 44px; height: 44px; right: 1px; }
+  :root .activity-favorite-card > .activity-item { padding-inline-end: 46px; }
+  .workspace-catalog .session-rename-form { flex-wrap: wrap; padding-bottom: 8px; }
+  .workspace-catalog .session-rename-form label { flex: 1 0 100%; }
+  .workspace-catalog .session-rename-form button { flex: 1; min-height: 44px; }
+}
+@media (max-width: 480px) {
+  :root .activity-panel .activity-tabs { padding: 0 8px 10px; gap: 2px; }
+  :root .activity-tabs button { min-width: 0; flex-direction: column; gap: 2px; padding: 6px 2px; overflow-wrap: anywhere; }
+  :root .activity-panel .activity-item { gap: 10px; padding-block: 12px; }
 }

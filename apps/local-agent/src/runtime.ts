@@ -1,3 +1,10 @@
+import { readAntigravitySwarm } from './antigravity-swarm.js';
+import {updateNativeAntigravity} from './native-provider-update.js';
+import {parseDevinSettings} from './devin-settings.js';
+import {parseAntigravitySettings} from './antigravity-settings.js';
+import { parseFileReferences, downloadFileReference, type FileReference, type FileDownloadContext } from "./file-transfers.js";
+import { nativeHistoryFingerprint, claudeHistoryFingerprint } from "./native-usage.js";
+import { readDirectoryChanges } from "./directory-changes.js";
 import {retrySessionRecovery,recoveredTurnKey} from "./session-retry.js";
 import { ManagedProviderUpdates, fetchManagedTarget } from './managed-provider-updates.js';
 import { parseProviderRuntimeRequest } from './provider-runtime-policy.js';
@@ -6,11 +13,12 @@ import {parseGrokOperation,grokOperations,grokLiveOperation} from './grok-operat
 import { sshAccess } from "./ssh-access.js";
 import { parseWorktreeRequest, worktrees } from "./worktrees.js";
 import { ProviderRuntimeManager } from "./provider-runtime-manager.js";
+import { assertUniqueTitle, sessionTitleKey } from "./session-title.js";
 import { threadProvider } from "./provider-identity.js";
-import { isAcpProvider, isProviderId, supportsProviderCommand, type ProviderId } from "./provider-catalog.js";
+import { isAcpProvider, isProviderId, PROVIDER_IDS, supportsFileInput, supportsProviderCommand, type ProviderId } from "./provider-catalog.js";
 import {snapshotWorkspace, workspaceChanges, type WorkspaceSnapshot} from "./workspace-changes.js";
 import {preferenceRules} from './voice-preference-rules.js';
-import { parseRealtimeVoice, supportsNativeVoice } from "./voice-options.js";
+import { parseRealtimeVoice, supportsNativeVoice, usesAccountVoiceSettings } from "./voice-options.js";
 import { PanelVoiceRuntime } from "./panel-voice.js";
 import { parseOutputSchema } from "./output-schema.js";
 import { parseHostCodexOperation, parseCodexOperation, readOnlyCodexOperation, liveCodexOperation, parseReviewTarget, parseForkRange } from "./codex-operations.js";
@@ -44,7 +52,7 @@ import {
 } from "./app-server.js";
 import { createMultiRuntime } from "./multi-runtime.js";
 import { isClaudeThread, isClaudeProject } from "./claude-runtime.js";
-import { AgentError, publicError } from "./errors.js";
+import { AgentError, publicError, errorMessage } from "./errors.js";
 import { CatalogSyncScheduler, CodexCatalogWatcher, ClaudeCatalogWatcher, CATALOG_RECONCILE_MS } from "./catalog-sync.js";
 import { detectHostCodex } from "./host-codex.js";
 import { refreshEnvironmentChecks } from "./platform.js";
@@ -52,10 +60,13 @@ import { check } from "./preflight.js";
 import { resolveTurnMode, validateSettings, type CodexSettings } from "./codex-settings.js";
 import { inputAnswers, inputQuestions } from "./user-input.js";
 import type { MachineIdentity } from "./identity.js";
-import { addProjectFromPanel, discoverProjectFromCwd, projectById, verifyProjectIdentity, verifySessionCwd } from "./projects.js";
+import { addProjectFromPanel, addProjectProvidersFromPanel, discoverProjectFromCwd, projectById, verifyProjectIdentity, verifySessionCwd } from "./projects.js";
+import {readBackgroundResults} from "./antigravity-background.js";
+import {decodeProviderThread} from "./provider-identity.js";
 import type { EventInput, StateStore } from "./store.js";
 import { selectDurableStreams } from "./stream-selection.js";
 import type {
+  AgentState,
   ApprovalRecord,
   DiscoveredThread,
   DurableAgentEvent,
@@ -79,8 +90,9 @@ async function plainFiles(root:string,current=root):Promise<string[]>{
   return result.sort();
 }
 
-async function materializeAttachments(project: ProjectRecord, commandId: string, value: unknown): Promise<MaterializedAttachment[]> {
-  const attachments = parseAttachments(value);
+async function materializeAttachments(project: ProjectRecord, commandId: string, value: unknown, refs: FileReference[] = [], context?: FileDownloadContext): Promise<MaterializedAttachment[]> {
+  const attachments = [...parseAttachments(value), ...refs];
+  if (attachments.length > 32 || new Set(attachments.map(f => f.relativePath)).size !== attachments.length) throw new AgentError("ATTACHMENT_INVALID", "Duplicate paths or too many attachments");
   if (!attachments.length) return [];
   const base = resolve(project.root, ".agentfleets");
   const uploads = join(base, "uploads");
@@ -99,6 +111,11 @@ async function materializeAttachments(project: ProjectRecord, commandId: string,
     const relativeParts = attachment.relativePath.split("/").slice(0, -1);
     let parent = commandDir;
     for (const part of relativeParts) { parent = join(parent, part); await ensurePlainDirectory(parent); }
+    if (!('data' in attachment)) {
+      if (!context) throw new AgentError("ATTACHMENT_DOWNLOAD_DENIED", "Missing attachment transfer context");
+      await downloadFileReference(attachment,destination,context);
+      continue;
+    }
     const content = Buffer.from(attachment.data, "base64");
     try { await writeFile(destination, content, { flag: "wx", mode: 0o600 }); }
     catch (error) {
@@ -238,12 +255,15 @@ const KNOWN_FAILED_INVOCATION_CODES = new Set([
   "PROVIDER_OWNERSHIP_UNKNOWN",
   "PROVIDER_RELEASE_PENDING",
   "THREAD_CLAIM_ABORTED",
+  "TURN_RESUME_TIMEOUT",
   "CODEX_TARGET_CHANGED", "CODEX_OPERATION_INVALID", "HOST_BUSY", "AGENT_CAPABILITY_UNAVAILABLE", "NO_ACTIVE_TURN", "CODEX_CONFIG_UNAVAILABLE", "MCP_FORM_UNSUPPORTED",
-  "AGENT_INPUT_UNSUPPORTED", "AGENT_IMAGE_UNSUPPORTED",
+  "AGENT_INPUT_UNSUPPORTED", "AGENT_IMAGE_UNSUPPORTED", "AGENT_FILE_UNSUPPORTED",
+  "ATTACHMENT_PREPARATION_FAILED", "ATTACHMENT_INVALID", "ATTACHMENT_TYPE_UNSUPPORTED",
   "INPUT_ANSWERS_INVALID", "INPUT_QUESTIONS_INVALID", "INPUT_RESPONSE_REQUIRED",
   "CODEX_SETTINGS_INVALID", "CODEX_MODEL_UNAVAILABLE", "CODEX_EFFORT_UNAVAILABLE", "CODEX_MODE_UNAVAILABLE",
   "APP_SERVER_RPC_ERROR",
   "APP_SERVER_EPOCH_STALE",
+  "ANTIGRAVITY_EDIT_TARGET_CHANGED", "ANTIGRAVITY_READ_TARGET_CHANGED",
   "APPROVAL_ALREADY_RESOLVED",
   "APPROVAL_DECISION_INVALID",
   "APPROVAL_EXPIRED",
@@ -256,7 +276,7 @@ const KNOWN_FAILED_INVOCATION_CODES = new Set([
   "PRECONDITION_INVALID",
   "PROJECT_BUSY",
   "PROJECT_VERSION_CONFLICT",
-  "THREAD_BUSY",
+  "THREAD_BUSY", "THREAD_NAME_DUPLICATE", "THREAD_NAME_CONFLICT",
   "THREAD_RELEASE_PENDING",
   "THREAD_WRITER_BUSY",
   "THREAD_HISTORY_UNSUPPORTED",
@@ -306,6 +326,7 @@ export interface AgentRuntimeOptions {
 }
 
 export class AgentRuntime {
+  private readonly fileDownloadAbort = new AbortController();
   readonly producerEpoch = randomUUID();
   readonly store: StateStore;
   readonly identity: MachineIdentity;
@@ -318,6 +339,7 @@ export class AgentRuntime {
     onRegistryChanged: () => undefined,
   };
   private appServer: AppServerClient | undefined;
+  private readonly renamesInFlight = new Set<string>();
   private readonly executingCommands=new Set<FleetCommand>();
   private readonly recoveringProjects=new Set<string>();
   private startingAppServer: AppServerClient | undefined;
@@ -335,6 +357,7 @@ export class AgentRuntime {
   private readonly discoveryCursors = new Set<string>();
   private historySyncOffset = 0;
   private discoveryMetadata: Promise<void> | undefined;
+  private initialDiscovery: Promise<void> | undefined;
   private projectDiscoveryJobs = 0;
   private discoveryScanId = randomUUID();
   private discoveryScannedPages = 0;
@@ -351,13 +374,114 @@ export class AgentRuntime {
   private shuttingDown = false;
   private readonly workspaceGitStatus = new WorkspaceGitStatusSampler();
   private workspaceWatches = new Map<string,{before:WorkspaceSnapshot; thread:ManagedThread; turnId?:string; epoch:string; lastDigest?:string; timer:ReturnType<typeof setInterval>; lane:Promise<void>}>();
+  private idleWriterTimers: Map<string, NodeJS.Timeout> | undefined;
+  private clearIdleWriterTimer(nativeThreadId: string): void {
+    const timer = this.idleWriterTimers?.get(nativeThreadId);
+    if (timer) {
+      clearTimeout(timer);
+      this.idleWriterTimers?.delete(nativeThreadId);
+    }
+  }
+  private scheduleIdleWriterRelease(nativeThreadId: string, epoch: string, delayMs = 90_000): void {
+    this.clearIdleWriterTimer(nativeThreadId);
+    const timers = (this.idleWriterTimers ??= new Map());
+    const timer = setTimeout(() => {
+      void (async () => {
+        this.idleWriterTimers?.delete(nativeThreadId);
+        if (this.shuttingDown) return;
+        const server = this.appServer;
+        const current = this.store.managedThread(nativeThreadId);
+        if (
+          !server ||
+          server.appServerEpoch !== epoch ||
+          !current ||
+          current.activeTurnId ||
+          current.realtimeSessionId ||
+          current.backgroundCommands?.some(entry => entry.contentEpoch === current.contentEpoch && entry.executionSegmentId === current.executionSegmentId)
+        ) {
+          return;
+        }
+        const snapshot = await server.readThread(nativeThreadId, true).catch(() => undefined);
+        if (snapshot?.executionState === "running") {
+          this.scheduleIdleWriterRelease(nativeThreadId, epoch, delayMs);
+          return;
+        }
+        await server
+          .unsubscribeThread(nativeThreadId)
+          .then(() => this.store.updateManagedThread(nativeThreadId, candidate => { candidate.subscribed = false; }))
+          .catch(() => undefined);
+      })();
+    }, delayMs);
+    timer.unref();
+    timers.set(nativeThreadId, timer);
+  }
+  private backgroundPollTimer: NodeJS.Timeout | undefined;
+  private backgroundPollRunning = false;
+  private clearBackgroundPollTimer(): void {
+    if (this.backgroundPollTimer) {
+      clearTimeout(this.backgroundPollTimer);
+      this.backgroundPollTimer = undefined;
+    }
+  }
+  private hasActiveBackgroundCommands(thread: ManagedThread | undefined): boolean {
+    return Boolean(
+      thread?.backgroundCommands?.some(
+        entry =>
+          entry.logicalSessionId === thread.logicalSessionId &&
+          entry.executionSegmentId === thread.executionSegmentId &&
+          entry.contentEpoch === thread.contentEpoch,
+      ),
+    );
+  }
+  private maybeScheduleIdleReleaseAfterBg(nativeThreadId: string): void {
+    const updated = this.store.managedThread(nativeThreadId);
+    if (
+      updated &&
+      threadProvider(nativeThreadId) === "antigravity" &&
+      !this.hasActiveBackgroundCommands(updated) &&
+      !updated.activeTurnId &&
+      !updated.realtimeSessionId &&
+      this.appServer?.appServerEpoch === updated.appServerEpoch
+    ) {
+      this.scheduleIdleWriterRelease(nativeThreadId, updated.appServerEpoch, 90_000);
+    }
+  }
+  private hasPendingBackgroundCommands(): boolean {
+    if (typeof this.store?.snapshot !== "function") return false;
+    return Object.values(this.store.snapshot().managedThreads).some(
+      thread => !thread.archived && this.hasActiveBackgroundCommands(thread),
+    );
+  }
+  hasActiveNativeWork(): boolean {
+    return this.hasPendingBackgroundCommands() || Boolean(this.appServer?.hasActiveNativeWork?.());
+  }
+  private scheduleBackgroundCommandPoll(delayMs = 2_000): void {
+    if (this.shuttingDown || this.backgroundPollTimer || !this.hasPendingBackgroundCommands()) return;
+    const timer = setTimeout(() => {
+      this.backgroundPollTimer = undefined;
+      if (this.shuttingDown || typeof this.store?.snapshot !== "function") return;
+      void (async () => {
+        try {
+          await this.reconcileBackgroundCommands(Object.values(this.store.snapshot().managedThreads), true);
+        } catch {
+          /* Busy or unreadable native DB remains pending for the next poll. */
+        } finally {
+          if (!this.shuttingDown && this.hasPendingBackgroundCommands()) {
+            this.scheduleBackgroundCommandPoll(2_000);
+          }
+        }
+      })();
+    }, delayMs);
+    timer.unref();
+    this.backgroundPollTimer = timer;
+  }
   private discardWorkspaceWatch(id:string):void {
     const watch=this.workspaceWatches.get(id);if(watch)clearInterval(watch.timer);
     this.workspaceWatches.delete(id);
   }
   private async beginWorkspaceWatch(thread:ManagedThread,root:string,epoch:string):Promise<void> {
     this.discardWorkspaceWatch(thread.nativeThreadId);
-    if(this.store.snapshot().projectContentPolicies[thread.projectId]?.syncContent===false)return;
+    if(!this.store.syncsProjectContent(thread.projectId))return;
     const before=await snapshotWorkspace(root);
     const timer=setInterval(()=>{void this.sampleWorkspaceWatch(thread.nativeThreadId,false);},15_000);timer.unref();
     this.workspaceWatches.set(thread.nativeThreadId,{before,thread,epoch,timer,lane:Promise.resolve()});
@@ -366,15 +490,15 @@ export class AgentRuntime {
     const watch=this.workspaceWatches.get(id);if(!watch||!watch.turnId)return;
     if(final)clearInterval(watch.timer);
     const sample=async()=>{
-      const current=this.store.snapshot().managedThreads[id];
-      if(this.workspaceWatches.get(id)!==watch||!current||current.appServerEpoch!==watch.epoch||current.logicalSessionId!==watch.thread.logicalSessionId||current.projectId!==watch.thread.projectId||current.contentEpoch!==watch.thread.contentEpoch||current.executionSegmentId!==watch.thread.executionSegmentId||this.store.snapshot().projectContentPolicies[current.projectId]?.syncContent===false)return;
+      const current=this.store.managedThread(id);
+      if(this.workspaceWatches.get(id)!==watch||!current||current.appServerEpoch!==watch.epoch||current.logicalSessionId!==watch.thread.logicalSessionId||current.projectId!==watch.thread.projectId||current.contentEpoch!==watch.thread.contentEpoch||current.executionSegmentId!==watch.thread.executionSegmentId||!this.store.syncsProjectContent(current.projectId))return;
       const after=watch.before.supported?await snapshotWorkspace(watch.before.root):watch.before;
       const result=workspaceChanges(watch.before,after);
       const digest=sha256(canonicalJson(result));
       if(!final&&digest===watch.lastDigest)return;
       // Content policy may change while reading files. Never publish that stale snapshot.
-      const fresh=this.store.snapshot().managedThreads[id];
-      if(this.workspaceWatches.get(id)!==watch||!fresh||fresh.appServerEpoch!==watch.epoch||fresh.logicalSessionId!==current.logicalSessionId||fresh.executionSegmentId!==current.executionSegmentId||fresh.contentEpoch!==current.contentEpoch||this.store.snapshot().projectContentPolicies[current.projectId]?.syncContent===false)return;
+      const fresh=this.store.managedThread(id);
+      if(this.workspaceWatches.get(id)!==watch||!fresh||fresh.appServerEpoch!==watch.epoch||fresh.logicalSessionId!==current.logicalSessionId||fresh.executionSegmentId!==current.executionSegmentId||fresh.contentEpoch!==current.contentEpoch||!this.store.syncsProjectContent(current.projectId))return;
       watch.lastDigest=digest;
       await this.emitForThread(current,{type:final?"item.completed":"item.started",appServerEpoch:watch.epoch,nativeThreadId:id,nativeTurnId:watch.turnId!,nativeItemId:`workspace-${watch.turnId}`,
         payload:{item:{id:`workspace-${watch.turnId}`,type:"fileChange",status:final?"completed":"running",source:"workspace_snapshot",limited:result.limited,supported:watch.before.supported&&after.supported,changes:result.changes}}});
@@ -387,7 +511,7 @@ export class AgentRuntime {
   private hostCodexLastAttempt = Date.now();
   private readonly exitedAppServerEpochs = new Set<string>();
 
-  getDiscoveryStatus(): Record<string, unknown> {
+  getDiscoveryStatus(state = this.store.snapshot()): Record<string, unknown> {
     // Periodic checks in the same App Server epoch do not invalidate a completed
     // catalog. Keep its visible counters while the next scan is in flight.
     // A restart or an actual scan failure must still be shown explicitly.
@@ -405,11 +529,12 @@ export class AgentRuntime {
     ];
     const readiness = checks.some(item => item.state === "failed") ? "action_required"
       : visibleState !== "ready" ? "checking" : this.isWritable() ? "ready" : "read_only";
-    return { ...this.discoveryStatus, state: visibleState, backgroundSync, providerRuntimePolicy:this.providerRuntimeManager.state(), managedUpdates:this.managedProviderUpdates.status(), managedGrokVersion:this.store.snapshot().managedGrok?.current.release.version??null,managedGrokPrevious:this.store.snapshot().managedGrok?.previous?.release.version??null, managedProviderSupport:true,managedEligibilitySupport:true,managedEligibility:this.managedProviderUpdates.eligibility(), agentRuntimes: this.appServer?.getAgentRuntimes?.() ?? {},
+    const agentRuntimes = this.appServer?.getAgentRuntimes?.() ?? {};
+    return { ...this.discoveryStatus, projectRegistrationProviders: this.projectRegistrationProviders(agentRuntimes), state: visibleState, backgroundSync, providerRuntimePolicy:state.providerRuntimeState ?? {revision:0, mode:"host"}, managedUpdates:this.managedProviderUpdates.status(state), managedGrokVersion:state.managedGrok?.current.release.version??null,managedGrokPrevious:state.managedGrok?.previous?.release.version??null, managedProviderSupport:true,managedEligibilitySupport:true,managedEligibility:this.managedProviderUpdates.eligibility(), agentRuntimes,
       ...(serverUnavailable ? { error: "Codex 会话服务启动失败，项目和会话扫描暂不可用。连接服务会自动重试。" } : {}),
       syncMode: this.catalogWatcher?.mode ?? "fallback", reconcileIntervalSeconds: CATALOG_RECONCILE_MS / 1000,
       ...(completed ? { scannedCount: completed.scannedCount, discoveredCount: completed.discoveredCount, lastSuccessfulAt: completed.lastSuccessfulAt } : {}),
-      scanId: completed?.scanId ?? this.discoveryScanId, discoveredProjects: this.store.snapshot().projects.length,
+      scanId: completed?.scanId ?? this.discoveryScanId, discoveredProjects: state.projects.length,
       discoveredSessions: completed?.discoveredCount ?? this.discoveryStatus.discoveredCount, scannedPages: completed?.scannedPages ?? this.discoveryScannedPages,
       skippedCount: completed?.skippedCount ?? this.discoverySkippedCount, readiness, checks };
   }
@@ -451,11 +576,12 @@ export class AgentRuntime {
 
   async readNativeSubagents(target: Record<string, unknown>): Promise<unknown> {
     const server = this.appServer, id = requireString(target.nativeThreadId, "nativeThreadId", { maxLength: 256 });
-    if (!this.canRead() || !server?.readNativeSubagents) throw new AgentError("SUBAGENTS_UNSUPPORTED", "请更新连接服务以查看原生分工");
+    if (!this.canRead() || !server) throw new AgentError("SUBAGENTS_UNSUPPORTED", "请更新连接服务以查看原生分工");
     const state = this.store.snapshot(), binding = state.nativeThreadBindings[id];
+    const profileId = target.view === "swarm" ? "default" : this.support.codexProfile?.id;
     const check = () => {
       const currentState = this.store.snapshot(), current = currentState.nativeThreadBindings[id];
-      if (!binding || !current || current.codexProfileId !== this.support.codexProfile?.id || current.logicalSessionId !== target.logicalSessionId || current.executionSegmentId !== target.executionSegmentId || current.contentEpoch !== target.contentEpoch || current.projectId !== target.projectExternalId || canonicalJson(current) !== canonicalJson(binding) || this.appServer !== server) throw new AgentError("SUBAGENTS_TARGET_CHANGED", "会话绑定已变化，请重新读取");
+      if (!binding || !current || current.codexProfileId !== profileId || current.logicalSessionId !== target.logicalSessionId || current.executionSegmentId !== target.executionSegmentId || current.contentEpoch !== target.contentEpoch || current.projectId !== target.projectExternalId || canonicalJson(current) !== canonicalJson(binding) || this.appServer !== server) throw new AgentError("SUBAGENTS_TARGET_CHANGED", "会话绑定已变化，请重新读取");
       if (target.transportGeneration !== this.transportGeneration || target.producerEpoch !== this.producerEpoch || target.appServerEpoch !== this.getAppServerEpoch()) throw new AgentError("SUBAGENTS_TARGET_CHANGED", "主机连接已变化，请重新读取");
       if (currentState.projectContentPolicies[current.projectId]?.syncContent === false) throw new AgentError("SUBAGENTS_CONTENT_DISABLED", "请先允许项目内容同步");
     };
@@ -468,6 +594,14 @@ export class AgentRuntime {
     const activity = "subagents-" + String(target.requestId);
     this.store.setAuxiliaryActivity(activity, true);
     try {
+      if (target.view === "swarm") {
+        const native = decodeProviderThread(id);
+        if (project.provider !== "antigravity" || native?.provider !== "antigravity") throw new AgentError("SUBAGENTS_TARGET_CHANGED", "会话不是 Antigravity 会话");
+        const result = await readAntigravitySwarm(native.nativeId);
+        check();
+        return result;
+      }
+      if (!server.readNativeSubagents) throw new AgentError("SUBAGENTS_UNSUPPORTED", "请更新连接服务以查看原生分工");
       const page = await server.readNativeSubagents(id, project, cwd, target.childId as string | undefined, target.cursor as string | null | undefined);
       check();
       return page;
@@ -514,6 +648,7 @@ export class AgentRuntime {
     let result:Record<string,unknown>={threadId:id,targets:[],byteOffsetsPreserved:true};
     // Stop only this idle panel writer. External CLI writers are fenced by native flock.
     if(turns.size){
+    this.clearIdleWriterTimer(id);
     await server.unsubscribeThread(id);
     if (thread) await this.store.updateManagedThread(id, t => { t.subscribed = false; t.policyVerified = false; t.metadataRevision = (t.metadataRevision ?? 0) + 1; });
     const snapshot = await server.readThread(id, true);
@@ -582,8 +717,14 @@ export class AgentRuntime {
 
   private readonly providerRuntimeManager: ProviderRuntimeManager;
   private readonly managedProviderUpdates: ManagedProviderUpdates;
-  async manageProviderRuntime(value: unknown, operationId: string): Promise<Record<string, unknown>> {
+  async manageProviderRuntime(value: unknown, operationId: string, native?:{signal:AbortSignal;expiresAt:string;progress:(result:Record<string,unknown>)=>Promise<void>}): Promise<Record<string, unknown>> {
     const request=parseProviderRuntimeRequest(value);
+    if(request.action==='update-native'){
+      if(!native||!this.appServer?.withAntigravityUpdate)throw new AgentError('PROVIDER_RUNTIME_UNAVAILABLE','请更新连接服务后重试');
+      const server=this.appServer;
+      try{return await updateNativeAntigravity({store:this.store,operationId,expectedVersion:request.expectedVersion,...native,activate:work=>server.withAntigravityUpdate!(work)});}
+      finally{this.notifyRegistryChanged();}
+    }
     if(request.action==='install-managed'||request.action==='cancel-managed'||request.action==='rollback-managed'){await this.managedProviderUpdates.request(request,operationId);this.notifyRegistryChanged();return {accepted:true,managedUpdates:this.managedProviderUpdates.status()};}
     if(request.action==='check')await this.managedProviderUpdates.refreshEligibility();
     await this.providerRuntimeManager.operate(value, operationId);
@@ -634,9 +775,25 @@ export class AgentRuntime {
     }
   }
 
+  async refreshModels(provider?:'antigravity'|'cursor'): Promise<Record<string, unknown>> {
+    if (provider) {
+      if (!this.appServer?.refreshProviderModels) throw new AgentError("CATALOG_READ_UNSUPPORTED","Model reader is unavailable");
+      const modelCatalogReadAt=await this.appServer.refreshProviderModels(provider);
+      this.notifyRegistryChanged();
+      return {state:"ready",modelCatalogReadAt};
+    }
+    if (!this.appServer?.refreshCodexCatalog || !this.canRead()) throw new AgentError("CATALOG_READ_UNSUPPORTED", "Model reader is unavailable");
+    await this.appServer.refreshCodexCatalog(true);
+    this.notifyRegistryChanged();
+    const catalog = this.appServer.getCodexCatalog?.();
+    if (!catalog?.models.length || catalog.error) throw new AgentError("MODEL_CATALOG_REFRESH_FAILED", "模型列表加载失败，请稍后重试。");
+    return { state: "ready", modelCount: catalog.models.length };
+  }
+
   async refreshCatalog(refreshModels = true): Promise<Record<string, unknown>> {
     void this.appServer?.refreshQuota?.();
     if (!this.canRead()) throw new AgentError("CATALOG_READ_UNSUPPORTED", this.support.readCompatibilityReason ?? this.readOnlyReasons().join("; "));
+    if(this.appServer?.retryAdditionalDiscovery)await this.appServer.retryAdditionalDiscovery();
     if (refreshModels && this.appServer?.refreshCodexCatalog) {
       await this.appServer.refreshCodexCatalog();
       this.notifyRegistryChanged();
@@ -722,7 +879,7 @@ export class AgentRuntime {
     this.catalogWatcher = home ? new CodexCatalogWatcher(home, change => this.catalogSync.request(change), () => this.notifyRegistryChanged()) : undefined;
   }
 
-  async initialize(): Promise<void> {
+  async initialize({ backgroundHistory = false } = {}): Promise<void> {
     const oldPanel=this.store.snapshot().panelVoiceRuntime;
     if(oldPanel && !oldPanel.pid)await this.store.setPanelVoiceRuntime(undefined);
     if(oldPanel?.pid){try{process.kill(oldPanel.pid,0);}catch(error){if(isRecord(error)&&error.code==='ESRCH')await this.store.setPanelVoiceRuntime(undefined);}}
@@ -738,7 +895,15 @@ export class AgentRuntime {
       this.catalogSync.start();
       try {
         await this.startAppServerOnce();
-        await this.reconcileExistingThreads();
+        this.initialDiscovery = this.reconcileExistingThreads();
+        // The relay needs committed catalog metadata. Idle thread history can
+        // continue over the same scan while the worker connects and proves health.
+        if (backgroundHistory && this.discoveryMetadata) {
+          void this.initialDiscovery.catch(() => this.catalogSync.request("full"));
+          await this.discoveryMetadata;
+        } else {
+          await this.initialDiscovery;
+        }
       } catch (error) {
         this.appServerFailure = publicError(error).message;
         this.ensureRestartSupervisor();
@@ -746,6 +911,7 @@ export class AgentRuntime {
     }
     await this.managedProviderUpdates.start();
     void this.managedProviderUpdates.refreshEligibility();
+    this.scheduleBackgroundCommandPoll();
   }
 
   setCallbacks(callbacks: RuntimeCallbacks): void {
@@ -813,10 +979,11 @@ export class AgentRuntime {
           ? ["thread/list", "thread/read", "thread/resume", "thread/unsubscribe", "thread/start", "turn/start", "turn/steer", "turn/interrupt", "approval/reply-once"]
           : this.canRead() && this.appServer ? ["thread/list", "thread/read"] : [],
         commandTypes: this.isWritable() ? [...ALLOWED_COMMAND_TYPES] : this.support.providerHostSupported && this.appServer ? ["thread.claim","thread.release","turn.start","turn.queue","turn.cancel","approval.decide_once","input.respond"] : [],
-        maintenanceTypes: ["provider.runtime","connection.repair", "catalog.refresh", "agent.update", "runtime.reconnect", "diagnostics.collect", "session.reconcile", "commands.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"],
+        maintenanceTypes: ["directory.changes","provider.runtime","connection.repair", "catalog.refresh", "agent.update", "runtime.reconnect", "diagnostics.collect", "session.reconcile", "commands.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"],
         projectFiles: true,
         generatedImageStreaming: true,
         nativeSubagents: true,
+        antigravitySwarmBoard: true,
         sshAccess: sshAccess.supported,
         sshRoutes: sshAccess.supported,
         sshRelay: sshAccess.supported,
@@ -824,16 +991,17 @@ export class AgentRuntime {
         worktreeFork: true,
         conversationHistory: this.canRead() && Boolean(this.appServer?.readConversation),
         realtimeVoice: this.isWritable() && supportsNativeVoice(this.support.codexVersion),
+        accountVoiceSettings: this.canRead() && Boolean(this.appServer?.readAccountVoice) && usesAccountVoiceSettings(this.support.codexVersion),
         queue: this.isWritable(),
         steer: this.isWritable(),
         shell: false,
         arbitraryRpc: false,
       },
       resumeStreams,
-      capacity: this.capacityState(),
-      discovery: { ...this.getDiscoveryStatus(), sessionRecoveryDismiss: true, sessionRecoveryRetry: true, workspaceGitStatus: this.workspaceGitStatus.snapshot(), providerRuntimePolicy:this.providerRuntimeManager.state(), managedUpdates:this.managedProviderUpdates.status(), managedGrokVersion:this.store.snapshot().managedGrok?.current.release.version??null,managedGrokPrevious:this.store.snapshot().managedGrok?.previous?.release.version??null, managedProviderSupport:true,managedEligibilitySupport:true,managedEligibility:this.managedProviderUpdates.eligibility(), agentRuntimes: this.appServer?.getAgentRuntimes?.() ?? {} },
+      capacity: this.capacityState(state),
+      discovery: { ...this.getDiscoveryStatus(state), sessionRecoveryDismiss: true, sessionRecoveryRetry: true, workspaceGitStatus: this.workspaceGitStatus.snapshot() },
       maintenance: state.maintenanceDrain ?? null,
-      projects: this.projectSummaries(),
+      projects: this.projectSummaries(state),
       sessions: [...Object.values(state.managedThreads).flatMap((thread) => {
         if (thread.logicalSessionId === undefined || thread.executionSegmentId === undefined) return [];
         const belongsToCurrentAppServer = thread.appServerEpoch === this.getAppServerEpoch();
@@ -898,22 +1066,27 @@ export class AgentRuntime {
   }
 
   async advanceContentEpoch(logicalSessionId: string, contentEpoch: number): Promise<void> {
-    if (!Number.isSafeInteger(contentEpoch) || contentEpoch < 1) {
-      throw new AgentError("CONTENT_EPOCH_INVALID", "contentEpoch must be a positive integer");
-    }
-    const thread = Object.values(this.store.snapshot().managedThreads).find(
-      (candidate) => candidate.logicalSessionId === logicalSessionId,
-    );
-    if (!thread || contentEpoch <= (thread.contentEpoch ?? 1)) return;
-    await this.store.updateManagedThread(thread.nativeThreadId, (candidate) => {
-      candidate.contentEpoch = contentEpoch;
-    });
+    await this.applyContentBindings(new Map(), new Map([[logicalSessionId, contentEpoch]]));
   }
 
   async setProjectContentPolicy(projectId: string, syncContent: boolean, retentionDays: number): Promise<void> {
-    if (![1, 3, 7, 14, 30].includes(retentionDays)) throw new AgentError("PROJECT_POLICY_INVALID", "retentionDays is invalid");
-    await this.store.setProjectContentPolicy(projectId, syncContent, retentionDays);
-    if(!syncContent)for(const [id,watch] of this.workspaceWatches)if(watch.thread.projectId===projectId)this.discardWorkspaceWatch(id);
+    await this.applyContentBindings(new Map([[projectId, { syncContent, retentionDays }]]), new Map());
+  }
+
+  async applyContentBindings(
+    policies: ReadonlyMap<string, { syncContent: boolean; retentionDays: number }>,
+    epochs: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    for (const { retentionDays } of policies.values()) {
+      if (![1, 3, 7, 14, 30].includes(retentionDays)) throw new AgentError("PROJECT_POLICY_INVALID", "retentionDays is invalid");
+    }
+    for (const epoch of epochs.values()) {
+      if (!Number.isSafeInteger(epoch) || epoch < 1) throw new AgentError("CONTENT_EPOCH_INVALID", "contentEpoch must be a positive integer");
+    }
+    await this.store.applyContentBindings(policies, epochs);
+    for (const [id, watch] of this.workspaceWatches) {
+      if (policies.get(watch.thread.projectId)?.syncContent === false) this.discardWorkspaceWatch(id);
+    }
   }
 
   heartbeatPayload(): Record<string, unknown> {
@@ -927,11 +1100,11 @@ export class AgentRuntime {
     return {
       type: "heartbeat",
       quota: this.appServer?.getQuotaSnapshot?.() ?? null,
-      capacity: this.capacityState(),
+      capacity: this.capacityState(state),
       activeTurns: Object.values(state.managedThreads).filter((thread) => thread.activeTurnId !== undefined).length,
       readOnly: !this.isWritable(),
       readOnlyReasons: this.readOnlyReasons(),
-      discovery: { ...this.getDiscoveryStatus(), sessionRecoveryDismiss: true, sessionRecoveryRetry: true, workspaceGitStatus: this.workspaceGitStatus.snapshot(), providerRuntimePolicy:this.providerRuntimeManager.state(), managedUpdates:this.managedProviderUpdates.status(), managedGrokVersion:this.store.snapshot().managedGrok?.current.release.version??null,managedGrokPrevious:this.store.snapshot().managedGrok?.previous?.release.version??null, managedProviderSupport:true,managedEligibilitySupport:true,managedEligibility:this.managedProviderUpdates.eligibility(), agentRuntimes: this.appServer?.getAgentRuntimes?.() ?? {} },
+      discovery: { ...this.getDiscoveryStatus(state), sessionRecoveryDismiss: true, sessionRecoveryRetry: true, workspaceGitStatus: this.workspaceGitStatus.snapshot() },
       maintenance: state.maintenanceDrain ?? null,
       ...(this.support.codexProfile ? { codexProfile: this.support.codexProfile } : {}),
       ...(this.isWritable() ? {} : { unreachableReason: this.readOnlyReasons().join("; ") }),
@@ -949,8 +1122,7 @@ export class AgentRuntime {
     return this.hostCodexRefresh;
   }
 
-  private projectSummaries(): Record<string, unknown>[] {
-    const state = this.store.snapshot();
+  private projectSummaries(state = this.store.snapshot()): Record<string, unknown>[] {
     return state.projects.map((project) => ({
       externalId: project.id,
       provider: project.provider ?? "codex",
@@ -958,18 +1130,29 @@ export class AgentRuntime {
       canonicalRoot: project.root,
       identityHash: sha256(canonicalJson({ device: project.device, inode: project.inode, root: project.root, ...(project.provider && project.provider !== "codex" ? { provider: project.provider } : {}) })),
       leaseVersion: project.identityVersion,
+      ...(project.sharedRegistration ? { sharedRegistration: true } : {}),
       ...(project.worktree ? { repoRoot: project.worktree.sourceRoot, branch: project.worktree.branch, worktreeBase: project.worktree.base, worktreeRemoved: Boolean(project.worktree.removedAt) } : {}),
     }));
   }
 
-  private capacityState(): "unknown" | "idle" | "busy" | "saturated" {
+  private capacityState(state: AgentState): "unknown" | "idle" | "busy" | "saturated" {
     if (!this.isWritable() && !(this.support.providerHostSupported && this.appServer && !this.appServerFailure)) return "unknown";
-    return Object.values(this.store.snapshot().managedThreads).some((thread) => thread.activeTurnId !== undefined)
+    return Object.values(state.managedThreads).some((thread) => thread.activeTurnId !== undefined)
       ? "busy"
       : "idle";
   }
 
+  private usageReportTimer: NodeJS.Timeout | undefined;
+
+  private scheduleUsageReport(): void {
+    if (this.shuttingDown || this.usageReportTimer) return;
+    this.usageReportTimer = setTimeout(() => this.notifyRegistryChanged(), 60_000);
+    this.usageReportTimer.unref();
+  }
+
   private notifyRegistryChanged(): void {
+    clearTimeout(this.usageReportTimer);
+    this.usageReportTimer = undefined;
     try {
       this.callbacks.onRegistryChanged();
     } catch {
@@ -979,7 +1162,8 @@ export class AgentRuntime {
   }
 
   /** Establish write eligibility for this project without hydrating unrelated histories or models. */
-  private async refreshProjectDiscovery(project: ProjectRecord): Promise<void> {
+  private async refreshProjectDiscovery(projects: readonly ProjectRecord[]): Promise<void> {
+    if (!projects.length) return;
     const server = this.appServer;
     if (!server || !this.canRead()) throw new AgentError("PROJECT_DISCOVERY_UNAVAILABLE", "项目会话状态暂不可用，请稍后重试");
     this.projectDiscoveryJobs++;
@@ -989,15 +1173,17 @@ export class AgentRuntime {
       await this.discoveryMetadata;
       const threads = await server.listThreads();
       const known = this.store.snapshot();
-      const observed: Array<Omit<DiscoveredThread, "firstSeenAt" | "lastSeenAt" | "lastReconciledAt">> = [];
+      const projectsByProvider = new Map(projects.map(project => [project.provider ?? "codex", project]));
+      const observations = new Map(projects.map(project => [project.id, [] as Array<Omit<DiscoveredThread, "firstSeenAt" | "lastSeenAt" | "lastReconciledAt">>]));
       for (const thread of threads) {
-        if (threadProvider(thread.nativeThreadId) !== (project.provider ?? "codex")) continue;
+        const project = projectsByProvider.get(threadProvider(thread.nativeThreadId));
+        if (!project) continue;
         try {
           const prior = known.managedThreads[thread.nativeThreadId] ?? known.discoveredThreads[thread.nativeThreadId];
           const sessionCwd = (threadProvider(thread.nativeThreadId) !== "codex" ? undefined : await readNativeSessionCwd(this.support.codexProfile?.codexHome, thread.rolloutPath, thread.nativeThreadId)) ?? prior?.sessionCwd ?? thread.cwd;
           const owner = await discoverProjectFromCwd(sessionCwd, known.projects, project.provider ?? "codex");
           if (owner.id !== project.id || known.managedThreads[thread.nativeThreadId]) continue;
-          observed.push({
+          observations.get(project.id)!.push({
             externalId: thread.nativeThreadId, executionSegmentExternalId: thread.nativeThreadId,
             nativeThreadId: thread.nativeThreadId, projectId: project.id, sessionCwd, codexProfileId: "default",
             title: thread.title, ...(thread.titleSource ? { titleSource: thread.titleSource } : {}),
@@ -1010,18 +1196,22 @@ export class AgentRuntime {
           // assigned to this project. Execution still rechecks its identity.
         }
       }
-      const assertCurrent = () => {
+      const assertCurrent = (project: ProjectRecord) => {
         const current = this.store.snapshot().projects.find(candidate => candidate.id === project.id);
         if (this.appServer !== server || this.shuttingDown || !current || current.identityVersion !== project.identityVersion || current.root !== project.root) {
           throw new AgentError("PROJECT_DISCOVERY_UNAVAILABLE", "项目或会话服务已变化，请刷新后重试");
         }
       };
-      assertCurrent();
-      await verifyProjectIdentity(project);
-      assertCurrent();
-      await this.store.reconcileDiscoveredThreads(project.id, observed, server.appServerEpoch);
+      for (const project of projects) {
+        assertCurrent(project);
+        await verifyProjectIdentity(project);
+        assertCurrent(project);
+        await this.store.reconcileDiscoveredThreads(project.id, observations.get(project.id)!, server.appServerEpoch);
+      }
     } catch (error) {
-      if (this.appServer === server && !this.shuttingDown) await this.store.markDiscoveryUnavailable(project.id, server.appServerEpoch);
+      if (this.appServer === server && !this.shuttingDown) {
+        for (const project of projects) await this.store.markDiscoveryUnavailable(project.id, server.appServerEpoch);
+      }
       throw error;
     } finally {
       this.projectDiscoveryJobs--;
@@ -1036,8 +1226,42 @@ export class AgentRuntime {
 
   async addProject(path: string, alias: string, createDirectory: boolean, provider: ProviderId = "codex"): Promise<ProjectRecord> {
     const project = await addProjectFromPanel(this.store, path, alias, createDirectory, provider);
-    await this.refreshProjectDiscovery(project);
+    await this.refreshProjectDiscovery([project]);
     return project;
+  }
+
+  private projectRegistrationProviders(runtimes: Record<string, unknown>): ProviderId[] {
+    return PROVIDER_IDS.filter(provider => {
+      if (provider === "codex") return this.isWritable();
+      const runtime = runtimes[provider];
+      return provider !== "cursor" && isRecord(runtime) && runtime.installed === true;
+    });
+  }
+
+  async addProjectProviders(path: string, alias: string, createDirectory: boolean, providers: readonly ProviderId[]) {
+    const runtimes = this.appServer?.getAgentRuntimes?.() ?? {};
+    const available = this.projectRegistrationProviders(runtimes);
+    const selected = providers.map(provider => {
+      const runtime = runtimes[provider];
+      const reported = isRecord(runtime) ? runtime : undefined;
+      if (!available.includes(provider)) {
+        throw new AgentError("AGENT_CAPABILITY_UNAVAILABLE", `主机暂未识别到可登记的 ${provider}`);
+      }
+      const ready = provider === "codex" || provider === "claude" || reported?.state === "ready";
+      return { provider, ready };
+    });
+    const projects = await addProjectProvidersFromPanel(this.store, path, alias, createDirectory, providers);
+    const readyProviders = new Set(selected.filter(row => row.ready).map(row => row.provider));
+    let discoveryReady = true;
+    try {
+      await this.refreshProjectDiscovery(projects.filter(project => readyProviders.has(project.provider ?? "codex")));
+    } catch {
+      discoveryReady = false;
+      this.catalogSync.request("full");
+    } finally {
+      this.notifyRegistryChanged();
+    }
+    return { projects, discoveryReady };
   }
 
   private worktreeProject(externalId: unknown, lane: boolean): ProjectRecord {
@@ -1090,6 +1314,14 @@ export class AgentRuntime {
     throw new AgentError("WORKTREE_REQUEST_INVALID", "不支持的工作树操作");
   }
 
+  async previewDirectoryChanges(target: unknown): Promise<Record<string,unknown>> {
+    const request=target as {projectExternalId?:string;cwd?:string};
+    if(!request||typeof request.projectExternalId!=="string"||typeof request.cwd!=="string")throw new AgentError("PROJECT_TARGET_INVALID","Invalid directory target");
+    const project=this.store.snapshot().projects.find(p=>p.id===request.projectExternalId&&!p.worktree?.removedAt);
+    if(!project)throw new AgentError("PROJECT_UNAVAILABLE","Project is unavailable");
+    return readDirectoryChanges(project,request.cwd);
+  }
+
   async manageWorktree(type: "worktree.create" | "worktree.merge" | "worktree.remove", target: unknown): Promise<Record<string, unknown>> {
     const request = parseWorktreeRequest(target);
     if (type === "worktree.create") {
@@ -1102,7 +1334,7 @@ export class AgentRuntime {
         // Another agent joins an existing lane: same directory, same branch, its own project.
         const project = await addProjectFromPanel(this.store, joined.root, request.alias, false, request.provider);
         await this.store.setProjectWorktree(project.root, joined.worktree!);
-        await this.refreshProjectDiscovery(project);
+        await this.refreshProjectDiscovery([project]);
         return { projectExternalId: project.id, provider: request.provider, canonicalRoot: project.root, branch: joined.worktree!.branch, base: joined.worktree!.base, setup: { ran: false } };
       }
       const lane = new Set(this.store.snapshot().projects.filter(project => project.worktree?.sourceRoot === source.root && !project.worktree.removedAt).map(project => project.root)).size + 1;
@@ -1120,7 +1352,7 @@ export class AgentRuntime {
           throw error;
         }
       }
-      await this.refreshProjectDiscovery(project);
+      await this.refreshProjectDiscovery([project]);
       return { projectExternalId: project.id, provider: request.provider, canonicalRoot: project.root, branch: created.metadata.branch, base: created.metadata.base, setup: created.setup, ...fork };
     }
     const lane = this.worktreeProject(request.projectExternalId, true);
@@ -1177,6 +1409,7 @@ export class AgentRuntime {
 
     await this.emitCommandState(command, "claimed");
     this.ackCommand(command, "claimed");
+    let renameKey: string | undefined;
     let reservationOwner: Omit<ProjectCommandReservation, "state" | "createdAt" | "updatedAt"> | undefined;
     try {
       this.validateCommandEnvelope(command, deliveryGeneration);
@@ -1187,10 +1420,15 @@ export class AgentRuntime {
       if(Object.values(this.store.snapshot().managedThreads).some(t=>t.realtimeSessionId && (t.projectId===project.id || command.type==="codex.manage") && !(command.type==="turn.start" && t.logicalSessionId===command.logicalSessionId)) && !["turn.cancel","turn.steer","approval.decide_once","input.respond"].includes(command.type)) throw new AgentError("VOICE_PROJECT_BUSY", "请先结束项目的实时语音，再执行此操作");
       await verifyProjectIdentity(project);
       if (isAcpProvider(project.provider)) {
-        if (!['grok.manage','thread.claim','thread.release','turn.start','turn.queue','turn.steer','turn.cancel','approval.decide_once','input.respond'].includes(command.type)) throw new AgentError('AGENT_CAPABILITY_UNAVAILABLE','Unsupported native operation');
+        if (!['grok.manage','thread.rename','thread.claim','thread.release','turn.start','turn.queue','turn.steer','turn.cancel','approval.decide_once','input.respond'].includes(command.type)) throw new AgentError('AGENT_CAPABILITY_UNAVAILABLE','Unsupported native operation');
         const grokSettings=project.provider==='grok'?parseGrokSettings(command.payload.settings):undefined;
-        const settingsRejected=project.provider==='grok'?command.payload.settings!==undefined&&!grokSettings:project.provider==='cursor'?command.payload.settings!==undefined&&!parseCursorSettings(command.payload.settings):command.payload.settings!==undefined;
-        if (settingsRejected || (command.payload.goal !== undefined && project.provider !== "grok") || command.payload.outputSchema !== undefined || command.payload.nativeCollaboration !== undefined || ['attachments','references','plugins','pluginSkills'].some(key => Array.isArray(command.payload[key]) && (command.payload[key] as unknown[]).length)) throw new AgentError('AGENT_INPUT_UNSUPPORTED','Only text with native settings is supported');
+        const settingsRejected=project.provider==='grok'?command.payload.settings!==undefined&&!grokSettings:project.provider==='devin'?command.payload.settings!==undefined&&!parseDevinSettings(command.payload.settings):project.provider==='antigravity'?command.payload.settings!==undefined&&!parseAntigravitySettings(command.payload.settings):project.provider==='cursor'?command.payload.settings!==undefined&&!parseCursorSettings(command.payload.settings):command.payload.settings!==undefined;
+        const hasPluginInputs = ['plugins','pluginSkills'].some(key => Array.isArray(command.payload[key]) && (command.payload[key] as unknown[]).length);
+        const hasFileInputs = ['attachments','fileReferences','references'].some(key => Array.isArray(command.payload[key]) && (command.payload[key] as unknown[]).length);
+        if (hasFileInputs && !supportsFileInput(project.provider, false, this.appServer?.getAgentRuntimes?.()[project.provider])) {
+          throw new AgentError('AGENT_FILE_UNSUPPORTED', '当前智能体未提供可用的文件输入能力；附件未发送，请检查原生版本');
+        }
+        if (settingsRejected || (command.payload.goal !== undefined && project.provider !== "grok") || command.payload.outputSchema !== undefined || command.payload.nativeCollaboration !== undefined || hasPluginInputs) throw new AgentError('AGENT_INPUT_UNSUPPORTED','Only text with native settings is supported');
       }
 
       if (isAcpProvider(project.provider) ? !(this.support.providerHostSupported ?? this.support.writable) || !supportsProviderCommand(this.appServer?.getAgentRuntimes?.()[project.provider],command.type,Boolean(command.precondition.nativeThreadId)) : !this.isWritable()) throw new AgentError("MACHINE_READ_ONLY", this.readOnlyReasons().join("; "));
@@ -1208,6 +1446,18 @@ export class AgentRuntime {
         }
       }
 
+      if (command.type === "thread.rename") {
+        const name = requireString(command.payload.name, "name", { maxLength: 200 }).trim();
+        if (!name || /[\x00-\x1f\x7f]/u.test(name)) throw new AgentError("PRECONDITION_INVALID", "请输入单行会话标题");
+        const provider = project.provider ?? "codex";
+        const key = JSON.stringify([provider, sessionTitleKey(name)]);
+        if (this.renamesInFlight.has(key)) throw new AgentError("THREAD_NAME_DUPLICATE", "此主机的同一智能体已有同名会话");
+        const state = this.store.snapshot();
+        const rows = [...Object.values(state.managedThreads), ...Object.values(state.discoveredThreads)].filter(row => threadProvider(row.nativeThreadId) === provider);
+        assertUniqueTitle(rows, String(command.precondition.nativeThreadId), name);
+        this.renamesInFlight.add(key);
+        renameKey = key;
+      }
       const owner = {
         projectId: project.id,
         commandId: command.commandId,
@@ -1279,6 +1529,8 @@ export class AgentRuntime {
       } catch {
         return;
       }
+    } finally {
+      if (renameKey) this.renamesInFlight.delete(renameKey);
     }
   }
 
@@ -1331,6 +1583,10 @@ export class AgentRuntime {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    clearTimeout(this.usageReportTimer);
+    this.fileDownloadAbort.abort();
+    this.clearBackgroundPollTimer();
+    for (const id of [...(this.idleWriterTimers?.keys() ?? [])]) this.clearIdleWriterTimer(id);
     await this.managedProviderUpdates.stop();
     await this.providerRuntimeManager.stop();
     for(const id of this.workspaceWatches.keys())this.discardWorkspaceWatch(id);
@@ -1347,27 +1603,32 @@ export class AgentRuntime {
     this.appServer = undefined;
     this.startingAppServer = undefined;
     await Promise.all([...servers].map((server) => server.stop()));
+    await this.initialDiscovery?.catch(() => undefined);
     await this.restartLoop?.catch(() => undefined);
   }
 
-  private async syncPagedHistory(thread: ManagedThread, importExisting: boolean): Promise<number> {
+  private async syncPagedHistory(thread: ManagedThread, importExisting: boolean, snapshot?: ThreadHistorySnapshot): Promise<number> {
     const server = this.appServer;
     if (!server?.readHistoryPage) throw new AgentError("HISTORY_PAGING_UNAVAILABLE","Native history pagination is unavailable");
     if (importExisting && !thread.historySyncInitialized) await this.store.updateManagedThread(thread.nativeThreadId,candidate => { candidate.historySyncInitialized = true; });
-    let imported = 0;
+    const fingerprint = async () => threadProvider(thread.nativeThreadId) === "codex"
+      ? nativeHistoryFingerprint(this.support.codexProfile?.codexHome, snapshot?.rolloutPath, thread.nativeThreadId)
+      : threadProvider(thread.nativeThreadId) === "claude" ? claudeHistoryFingerprint(snapshot?.rolloutPath,thread.nativeThreadId) : undefined;
+    const before = await fingerprint();
+    if (before && thread.historyPage?.complete && thread.historySourceFingerprint === before) return 0;
+    let imported = 0, bytes = 0;
+    const started = Date.now();
     const seen = new Set<string>();
     for (let pageNumber = 0; pageNumber < 5; pageNumber++) {
-      const state = this.store.snapshot();
-      const current = state.managedThreads[thread.nativeThreadId];
+      const current = this.store.historyPageTarget(thread.nativeThreadId);
       if (!current || current.logicalSessionId !== thread.logicalSessionId || current.executionSegmentId !== thread.executionSegmentId || current.contentEpoch !== thread.contentEpoch || current.activeTurnId) break;
-      // Bound pending body data while the relay drains it to the control plane.
-      if (state.outbox.length >= 1000) break;
       const checkpoint = current.historyPage ?? {cursor:null,complete:false,...(current.historyCursor ? {legacyAnchor:current.historyCursor} : {})};
       const cursor = checkpoint.cursor;
       if (cursor && seen.has(cursor)) throw new AgentError("HISTORY_CURSOR_STALLED","Native history cursor repeated");
       if (cursor) seen.add(cursor);
-      const page = await server.readHistoryPage(current.nativeThreadId,cursor);
-      const latest = this.store.snapshot().managedThreads[current.nativeThreadId];
+      const page = await server.readHistoryPage(current.nativeThreadId,cursor,current.historyPageSize);
+      bytes += page.bytesRead ?? Buffer.byteLength(JSON.stringify(page.items));
+      const latest = this.store.managedThread(current.nativeThreadId);
       if (this.appServer !== server || !latest || latest.activeTurnId || latest.logicalSessionId !== current.logicalSessionId || latest.executionSegmentId !== current.executionSegmentId || latest.contentEpoch !== current.contentEpoch || canonicalJson(latest.historyPage ?? null) !== canonicalJson(current.historyPage ?? null)) break;
       let anchor = checkpoint.legacyAnchor;
       let start = 0;
@@ -1383,10 +1644,10 @@ export class AgentRuntime {
         payload:{item:entry.item,synchronizedFromHost:true},
       }] : []);
       const next = {cursor:page.nextCursor ?? cursor,complete:page.nextCursor === null,...(anchor ? {legacyAnchor:anchor} : {})};
-      imported += await this.store.appendHistoryBatch(current.nativeThreadId,events,anchor ?? page.items.at(-1)?.nativeItemId ?? current.historyCursor ?? "",next,page.items.slice(0,start));
+      imported += await this.store.appendHistoryBatch(current.nativeThreadId,events,anchor ?? page.items.at(-1)?.nativeItemId ?? current.historyCursor ?? "",next,page.items.slice(0,start),page.pageSize);
       if(page.order?.length) {
         const digest=sha256(canonicalJson(page.order));const key=cursor ?? "0";
-        if(this.store.snapshot().managedThreads[current.nativeThreadId]?.historyOrderDigests?.[key] !== digest) {
+        if(this.store.managedThread(current.nativeThreadId)?.historyOrderDigests?.[key] !== digest) {
           await this.emitForThread(current,{type:"thread.history.order",nativeThreadId:current.nativeThreadId,payload:{items:page.order}});
           await this.store.updateManagedThread(current.nativeThreadId,candidate=>{candidate.historyOrderDigests={...candidate.historyOrderDigests,[key]:digest};});
         }
@@ -1394,19 +1655,27 @@ export class AgentRuntime {
       this.callbacks.onOutboxChanged();
       await yieldToIO();
       if (!page.nextCursor) {
+        // Record only a complete read whose source remained stable. A changing,
+        // missing, replaced or inaccessible file always gets another read.
+        const after = await fingerprint();
+        if (before && after === before) await this.store.updateManagedThread(current.nativeThreadId, candidate => {
+          if (candidate.contentEpoch === current.contentEpoch && candidate.executionSegmentId === current.executionSegmentId && !candidate.activeTurnId) candidate.historySourceFingerprint = before;
+        });
         if (anchor) await this.emitForThread(current,{type:"agent.warning",nativeThreadId:current.nativeThreadId,payload:{code:"HISTORY_CURSOR_UNRESOLVED",detail:"原生历史中未找到之前的同步位置；已保留已有记录，未重复导入。"}});
         break;
       }
+      // These are scheduling budgets, not truncation: the committed cursor resumes next pass.
+      if (bytes >= 8 * 1024 * 1024 || Date.now() - started >= 2000) break;
     }
     return imported;
   }
 
   private async syncNativeUsage(thread: ManagedThread, snapshot: ThreadHistorySnapshot): Promise<void> {
     if (threadProvider(thread.nativeThreadId) !== "codex" || snapshot.nativeThreadId !== thread.nativeThreadId || this.imageMaintenanceSessions.has(thread.logicalSessionId ?? "")) return;
-    const nativeUsage = this.store.snapshot().projectContentPolicies[thread.projectId]?.syncContent === false ? undefined : await readNativeUsage(this.support.codexProfile?.codexHome, snapshot.rolloutPath, thread.nativeThreadId);
+    const nativeUsage = !this.store.syncsProjectContent(thread.projectId) ? undefined : await readNativeUsage(this.support.codexProfile?.codexHome, snapshot.rolloutPath, thread.nativeThreadId);
     if (nativeUsage && thread.logicalSessionId && thread.executionSegmentId && (!thread.usageObservedAt || nativeUsage.occurredAt >= thread.usageObservedAt)) {
       const digest = sha256(canonicalJson(nativeUsage));
-      if (this.store.snapshot().managedThreads[thread.nativeThreadId]?.nativeUsageDigest !== digest) {
+      if (this.store.managedThread(thread.nativeThreadId)?.nativeUsageDigest !== digest) {
         await this.emitForThread(thread, { type: "thread.usage", nativeThreadId: thread.nativeThreadId,
           occurredAt: nativeUsage.occurredAt, payload: { usage: nativeUsage.usage, synchronizedFromHost: true } });
         await this.store.updateManagedThread(thread.nativeThreadId, candidate => { candidate.nativeUsageDigest = digest; candidate.usageObservedAt = nativeUsage.occurredAt; });
@@ -1429,14 +1698,26 @@ export class AgentRuntime {
   ): Promise<number> {
     if (snapshot.nativeThreadId !== thread.nativeThreadId) return 0;
     await this.syncNativeUsage(thread, snapshot);
-    if (snapshot.paged && this.appServer?.readHistoryPage) return this.syncPagedHistory(thread,importExisting);
-    const current = this.store.snapshot().managedThreads[thread.nativeThreadId];
+    if (snapshot.paged && this.appServer?.readHistoryPage) return this.syncPagedHistory(thread,importExisting,snapshot);
+    const current = this.store.managedThread(thread.nativeThreadId);
     if (!current) return 0;
     const { logicalSessionId, executionSegmentId } = current;
     if (!logicalSessionId || !executionSegmentId) throw new AgentError("SESSION_BINDING_UNKNOWN", "History target lacks a session binding");
     let startIndex = snapshot.items.length;
     if (current.historyCursor) {
-      const cursorIndex = snapshot.items.findIndex((entry) => entry.nativeItemId === current.historyCursor);
+      let cursorIndex = snapshot.items.findIndex((entry) => entry.nativeItemId === current.historyCursor);
+      const anchor = current.historyReplyAnchor;
+      if (cursorIndex < 0 && anchor && anchor.itemId === current.historyCursor && snapshot.historyMode === "legacy") {
+        // Codex legacy replay assigns positional IDs even to replies with a live message ID.
+        // Only resume after a unique, complete reply from the same native turn.
+        for (const [index, entry] of snapshot.items.entries()) {
+          if (entry.nativeTurnId !== anchor.turnId || !/^item-\d+$/.test(entry.nativeItemId)) continue;
+          const item = entry.item;
+          if (item?.type !== "agentMessage" || item.truncated || typeof item.text !== "string" || sha256(item.text) !== anchor.textHash) continue;
+          if (cursorIndex >= 0) { cursorIndex = -1; break; }
+          cursorIndex = index;
+        }
+      }
       if (cursorIndex >= 0) {
         startIndex = cursorIndex + 1;
       } else if (snapshot.items.length > 0 && snapshot.itemIdStability !== "snapshot") {
@@ -1448,7 +1729,7 @@ export class AgentRuntime {
           nativeThreadId: current.nativeThreadId,
           payload: {
             code: "HISTORY_CURSOR_REBASED",
-            detail: "宿主机历史发生压缩或重写；已重新建立同步游标，旧内容不会重复导入",
+            detail: "在宿主机历史中未找到上次同步的位置，已从当前历史末尾继续同步。",
           },
         });
       }
@@ -1494,6 +1775,45 @@ export class AgentRuntime {
     return imported;
   }
 
+  private nextBackgroundRead = 0;
+
+  private async reconcileBackgroundCommands(threads:ManagedThread[], force = false): Promise<void> {
+    if (this.backgroundPollRunning) return;
+    if (!threads.some(thread=>thread.backgroundCommands?.length)) return;
+    if (!force && Date.now()<(this.nextBackgroundRead ?? 0)) return;
+    this.backgroundPollRunning = true;
+    try {
+      for (const thread of threads) {
+        const pending = thread.backgroundCommands?.filter(entry=>entry.logicalSessionId===thread.logicalSessionId && entry.executionSegmentId===thread.executionSegmentId && entry.contentEpoch===thread.contentEpoch);
+        if (!pending?.length || thread.archived) continue;
+        const native = decodeProviderThread(thread.nativeThreadId);
+        if (native?.provider!=="antigravity") continue;
+        const results = await readBackgroundResults(native.nativeId,pending);
+        const inputs:EventInput[]=[];
+        for (const entry of pending) {
+          const result=results.get(entry.itemId);
+          if(result)inputs.push({type:"item.completed", machineId:this.pairing.machineId, producerEpoch:this.producerEpoch,
+            appServerEpoch:thread.appServerEpoch, projectId:thread.projectId, logicalSessionId:entry.logicalSessionId, executionSegmentId:entry.executionSegmentId,
+            contentEpoch:entry.contentEpoch,nativeThreadId:thread.nativeThreadId,nativeTurnId:entry.turnId,nativeItemId:entry.itemId,
+            payload:{backgroundResultReceipt:true,item:{id:entry.itemId,type:"commandExecution",...result}}});
+        }
+        if(inputs.length){
+          const events=await this.store.appendThreadEvents(thread.nativeThreadId,inputs,thread.appServerEpoch).catch(error=>{
+            if(error instanceof AgentError && ["THREAD_EPOCH_CHANGED","PRECONDITION_INVALID","SESSION_BINDING_UNKNOWN"].includes(error.code))return [];
+            throw error;
+          });
+          if(events.length){
+            this.callbacks.onOutboxChanged();
+            this.maybeScheduleIdleReleaseAfterBg(thread.nativeThreadId);
+          }
+        }
+      }
+    } finally {
+      this.backgroundPollRunning = false;
+      this.nextBackgroundRead = Date.now() + 1_500;
+    }
+  }
+
   private async reconcileExistingThreads(indexOnly = false): Promise<void> {
     const server = this.appServer;
     if (!server || this.discoveryRunning) return;
@@ -1505,8 +1825,9 @@ export class AgentRuntime {
     let changed = false;
     try {
       try {
+        const { background, metadataRevisions } = this.store.discoveryTargets();
+        await this.reconcileBackgroundCommands(background);
         const threads = [];
-        const metadataRevisions = Object.fromEntries(Object.values(this.store.snapshot().managedThreads).map(thread => [thread.nativeThreadId, thread.metadataRevision ?? 0]));
         if (this.discoveryCursor === null) {
           this.discoveryIndexOnly = indexOnly;
           this.discoveryScanId = randomUUID();
@@ -1532,16 +1853,14 @@ export class AgentRuntime {
         }
         const complete = this.discoveryCursor === null;
         this.discoveryStatus.scannedCount += threads.length;
-        const knownProjects = [...this.store.snapshot().projects];
+        const knownProjects = this.store.projectRecords();
         const discoveredProjects = new Map<string, ProjectRecord>();
         const observed: Array<Omit<DiscoveredThread, "firstSeenAt" | "lastSeenAt" | "lastReconciledAt">> = [];
         for (const thread of threads) {
           this.discoverySeen.add(thread.nativeThreadId);
           try {
-            const currentState = this.store.snapshot();
-            const priorThread = currentState.managedThreads[thread.nativeThreadId] ?? currentState.discoveredThreads[thread.nativeThreadId];
             const sessionCwd = (threadProvider(thread.nativeThreadId) !== "codex" ? undefined : await readNativeSessionCwd(this.support.codexProfile?.codexHome, thread.rolloutPath, thread.nativeThreadId))
-              ?? priorThread?.sessionCwd
+              ?? this.store.previousSessionCwd(thread.nativeThreadId)
               ?? thread.cwd;
             const project = await discoverProjectFromCwd(
               sessionCwd,
@@ -1549,9 +1868,10 @@ export class AgentRuntime {
               threadProvider(thread.nativeThreadId),
             );
             discoveredProjects.set(`${project.provider ?? "codex"}:${project.root}`, project);
-            const priorUsage = this.store.snapshot().managedThreads[thread.nativeThreadId]?.nativeUsage ?? this.store.snapshot().discoveredThreads[thread.nativeThreadId]?.nativeUsage;
-            const nativeUsage = this.store.snapshot().projectContentPolicies[project.id]?.syncContent === false
-              ? undefined : (threadProvider(thread.nativeThreadId) !== "codex" ? undefined : await readNativeUsage(this.support.codexProfile?.codexHome, thread.rolloutPath, thread.nativeThreadId)) ?? priorUsage;
+            const usage = this.store.discoveryUsage(thread.nativeThreadId, project.id);
+            const nativeUsage = !usage.syncContent ? undefined :
+              (threadProvider(thread.nativeThreadId) !== "codex" ? undefined :
+                await readNativeUsage(this.support.codexProfile?.codexHome, thread.rolloutPath, thread.nativeThreadId)) ?? usage.prior;
             observed.push({
               ...(nativeUsage ? { nativeUsage } : {}),
               externalId: thread.nativeThreadId,
@@ -1573,16 +1893,31 @@ export class AgentRuntime {
             this.discoverySkippedCount += 1;
           }
         }
-        changed = await this.store.reconcileDiscoveredCatalog(
+        // A native workspace can exist before its first conversation. Register only
+        // the project, leaving session identity and execution state to native records.
+        if(complete&&server.listProjectDirectories){
+          try{
+            for(const row of await server.listProjectDirectories()){
+              try{
+                const project=await discoverProjectFromCwd(row.cwd,[...knownProjects,...discoveredProjects.values()],row.provider);
+                discoveredProjects.set(`${project.provider ?? "codex"}:${project.root}`,project);
+              }catch{this.discoverySkippedCount+=1;}
+            }
+          }catch{this.discoverySkippedCount+=1;}
+        }
+        const catalogChange = await this.store.reconcileDiscoveredCatalog(
           [...discoveredProjects.values()],
           observed,
           server.appServerEpoch,
           { complete, seenNativeThreadIds: [...this.discoverySeen], metadataRevisions },
         );
+        changed = catalogChange === "catalog";
+        if (catalogChange === "usage") this.scheduleUsageReport();
+        const history = this.store.historyWindow(this.historySyncOffset);
         this.discoveryStatus = {
           state: complete ? "ready" : "scanning",
           scannedCount: this.discoveryStatus.scannedCount,
-          discoveredCount: Object.keys(this.store.snapshot().discoveredThreads).length + Object.keys(this.store.snapshot().managedThreads).length,
+          discoveredCount: history.discoveredCount,
           ...(complete ? { lastSuccessfulAt: nowIso() } : this.discoveryStatus.lastSuccessfulAt ? { lastSuccessfulAt: this.discoveryStatus.lastSuccessfulAt } : {}),
         };
         if (complete) this.completedDiscovery = { epoch: server.appServerEpoch, scanId: this.discoveryScanId,
@@ -1591,13 +1926,11 @@ export class AgentRuntime {
           lastSuccessfulAt: this.discoveryStatus.lastSuccessfulAt! };
         settleMetadata();
         if (this.discoveryMetadata === metadata) this.discoveryMetadata = undefined;
-        const eligibleThreads = Object.values(this.store.snapshot().managedThreads)
-          .filter((thread) => thread.historySyncInitialized === true && !thread.realtimeSessionId && thread.activeTurnId === undefined && !this.store.snapshot().projectReservations[thread.projectId])
-          .sort((left, right) => left.nativeThreadId.localeCompare(right.nativeThreadId));
-        const offset = this.historySyncOffset % Math.max(eligibleThreads.length, 1);
-        const sharedThreads = [...eligibleThreads.slice(offset), ...eligibleThreads.slice(0, offset)].slice(0, 25);
-        this.historySyncOffset = (offset + sharedThreads.length) % Math.max(eligibleThreads.length, 1);
-        for (const thread of sharedThreads) {
+        const historyStarted = Date.now();
+        let visited = 0;
+        for (const thread of history.threads) {
+          if (visited && Date.now() - historyStarted >= 5000) break;
+          this.historySyncOffset = (history.start + ++visited) % history.total;
           try {
             const snapshot = await server.readThread(thread.nativeThreadId, true);
             const project = knownProjects.find((candidate) => candidate.id === thread.projectId);
@@ -1606,7 +1939,11 @@ export class AgentRuntime {
               if (thread.appServerEpoch === server.appServerEpoch) await this.syncNativeUsage(thread, snapshot);
               continue;
             }
-            if (this.store.snapshot().projectReservations[thread.projectId] || this.store.snapshot().managedThreads[thread.nativeThreadId]?.activeTurnId || this.store.snapshot().managedThreads[thread.nativeThreadId]?.realtimeSessionId) continue;
+            const idle = this.store.idleHistoryThread(thread.nativeThreadId);
+            if (!idle || idle.projectId !== thread.projectId || idle.executionSegmentId !== thread.executionSegmentId ||
+                idle.contentEpoch !== thread.contentEpoch || idle.logicalSessionId !== thread.logicalSessionId) continue;
+            if (this.idleWriterTimers?.has(thread.nativeThreadId)) continue;
+            if (idle.backgroundCommands?.some(entry=>entry.contentEpoch===thread.contentEpoch && entry.executionSegmentId===thread.executionSegmentId)) continue;
             if (thread.subscribed && thread.appServerEpoch === server.appServerEpoch) {
               await server.unsubscribeThread(thread.nativeThreadId);
             }
@@ -1617,7 +1954,7 @@ export class AgentRuntime {
                 candidate.subscribed = false;
               });
             }
-            const refreshed = this.store.snapshot().managedThreads[thread.nativeThreadId];
+            const refreshed = this.store.idleHistoryThread(thread.nativeThreadId);
             if (refreshed && (refreshed.metadataRevision ?? 0) === (thread.metadataRevision ?? 0)) await this.syncManagedHistory(refreshed, snapshot, false);
           } catch {
             // A single unreadable managed thread must not disable global discovery.
@@ -1658,7 +1995,7 @@ export class AgentRuntime {
     this.completedDiscovery = undefined;
     this.discoveryStatus = { ...this.discoveryStatus, state: "scanning" };
     const server = this.appServerFactory({
-      findManagedThread: (threadId) => this.store.snapshot().managedThreads[threadId],
+      findManagedThread: (threadId) => this.store.managedThread(threadId),
       getExtraSkillRoots: () => this.store.snapshot().extraSkillRoots ?? [],
       cursorWorkerPersistence: {
         read: () => this.store.snapshot().releasedCursorWorkers ?? [],
@@ -1671,9 +2008,13 @@ export class AgentRuntime {
       onVolatile: (event, epoch) => this.handleVolatile(event, epoch),
       onVoiceWriter: (id,pid,settings) => this.store.updateManagedThread(id,t=>{t.policyVerified=true;delete t.realtimeSettings;if(settings){t.realtimeSettings=settings;t.observedSettings=settings;}t.realtimeWriterPid=pid;t.realtimeWriterEpoch=this.getAppServerEpoch()!;t.realtimeProducerEpoch=this.producerEpoch;}).then(()=>undefined),
       onApproval: (approval) => this.handleApproval(approval),
-      onApprovalResolved: (requestId, epoch) => this.handleApprovalResolved(requestId, epoch),
+      onApprovalResolved: (requestId, epoch, resolution) => this.handleApprovalResolved(requestId, epoch, resolution),
       onExit: (epoch, detail) => this.handleAppExit(epoch, detail),
       onThreadExit: (id, epoch, detail) => this.handleThreadExit(id, epoch, detail),
+      // Account quotas and provider discovery status are already sent on every heartbeat.
+      onModelsChanged: epoch => {
+        if (epoch === this.appServer?.appServerEpoch && !this.shuttingDown) this.notifyRegistryChanged();
+      },
       onCatalogChanged: epoch => {
         if (epoch === this.appServer?.appServerEpoch && !this.shuttingDown) this.catalogSync.request("index");
       },
@@ -1846,6 +2187,7 @@ export class AgentRuntime {
         if (command.precondition.projectLeaseVersion !== project.identityVersion) throw new AgentError("PROJECT_VERSION_CONFLICT", "Project changed");
         if (Object.values(this.store.snapshot().approvals).some((a) => a.nativeThreadId === boundThread.nativeThreadId && a.state === "pending")) throw new AgentError("THREAD_BUSY", "Resolve pending requests first");
         if (!server.threadAction) throw new AgentError("PRECONDITION_INVALID", "Runtime does not support native session operations");
+        this.clearIdleWriterTimer(boundThread.nativeThreadId);
         const action = command.type.slice(7) as "rename" | "archive" | "unarchive" | "fork";
         const name = action === "rename" ? requireString(command.payload.name, "name", { maxLength: 200 }).trim() : undefined;
         if (action === "rename" && !name) throw new AgentError("PRECONDITION_INVALID", "Name must not be empty");
@@ -1857,7 +2199,7 @@ export class AgentRuntime {
           // and verify the original thread after that writer has exited.
           thread.subscribed = false;
           thread.policyVerified = false;
-          if (name) { thread.title = name; thread.titleSource = "name"; }
+          if (name) { thread.title = name; thread.titleSource = "name"; thread.nativeTitleSynced = true; }
           if (action === "archive" || action === "unarchive") { thread.archived = action === "archive"; thread.subscribed = false; }
         });
         await this.emitForThread(updated, { type: "thread.updated", nativeThreadId: updated.nativeThreadId, payload: { commandId: command.commandId, operation: action, ...result } });
@@ -1945,7 +2287,7 @@ export class AgentRuntime {
             managementRevision: thread.managementRevision,
             codexProfileId: thread.codexProfileId,
             sessionCwd,
-            ...(project.provider==="cursor"?{effectivePolicy:resumed.rawSummary}:{}),
+            ...(["cursor","devin","antigravity"].includes(project.provider??"")?{effectivePolicy:resumed.rawSummary}:{}),
           },
         });
         let importedItems: number;
@@ -1983,6 +2325,7 @@ export class AgentRuntime {
         }
         // Always confirm writer release; persisted subscription state is not
         // evidence that Codex released its OS-level writer lock.
+        this.clearIdleWriterTimer(nativeThreadId);
         await server.unsubscribeThread(nativeThreadId);
         const response = await this.store.releaseManagedThread(nativeThreadId, {
           type: "thread.released",
@@ -2009,6 +2352,7 @@ export class AgentRuntime {
       case "turn.review":
       case "turn.queue": {
         if (boundThread?.archived) throw new AgentError("PRECONDITION_INVALID", "Restore the archived thread before starting a turn");
+        if (boundThread) this.clearIdleWriterTimer(boundThread.nativeThreadId);
         if (command.type !== "turn.queue" && command.precondition.expectedActiveTurnId !== null) {
           throw new AgentError("PRECONDITION_INVALID", "turn.start requires expectedActiveTurnId=null");
         }
@@ -2019,6 +2363,7 @@ export class AgentRuntime {
         if (nativeAction && (!boundThread || !server.startNativeTurn || Object.keys(command.payload).some(key => command.type !== "turn.review" || key !== "target"))) throw new AgentError("PRECONDITION_INVALID", "Native turn requires an existing thread and an empty payload");
         const images = parseImages(command.payload.images);
         const rawAttachments = parseAttachments(command.payload.attachments);
+        const fileReferences = parseFileReferences(command.payload.fileReferences);
         const plugins = parsePlugins(command.payload.plugins);
         const pluginSkills = parsePluginSkills(command.payload.pluginSkills);
         let outputSchema: Record<string, unknown> | undefined;
@@ -2027,10 +2372,11 @@ export class AgentRuntime {
         const catalog = server.getCodexCatalog?.();
         if (plugins.some(selected => !catalog?.plugins?.some(plugin => plugin.pluginId === selected.pluginId && plugin.pluginName === selected.pluginName))) throw new AgentError("PLUGIN_UNAVAILABLE", "所选插件已变化，请刷新后重选");
         if (pluginSkills.some(selected => !catalog?.pluginSkills?.some(skill => skill.pluginId === selected.pluginId && skill.name === selected.name && skill.path === selected.path))) throw new AgentError("PLUGIN_SKILL_UNAVAILABLE", "所选插件技能已变化，请刷新后重选");
-        const prompt = nativeAction ? "" : requireString(command.payload.prompt, "payload.prompt", { allowEmpty: images.length > 0 || rawAttachments.length > 0 || plugins.length > 0 || pluginSkills.length > 0, maxLength: 200_000 });
+        const prompt = nativeAction ? "" : requireString(command.payload.prompt, "payload.prompt", { allowEmpty: images.length > 0 || rawAttachments.length > 0 || fileReferences.length > 0 || plugins.length > 0 || pluginSkills.length > 0, maxLength: 200_000 });
         const grokTurn=project.provider==="grok"?parseGrokSettings(command.payload.settings):undefined;
         if(project.provider==="grok"&&command.payload.settings!==undefined&&!grokTurn)throw new AgentError("AGENT_INPUT_UNSUPPORTED","Only text with native settings is supported");
-        const settings = isClaudeProject(project) ? parseClaudeSettings(command.payload.settings) : project.provider==="grok" ? grokTurn : project.provider==="cursor" ? parseCursorSettings(command.payload.settings) : isAcpProvider(project.provider) ? undefined : validateSettings(command.payload.settings, server.getCodexCatalog?.());
+        const antigravityTurn = project.provider === "antigravity" ? parseAntigravitySettings(command.payload.settings) : undefined;
+        const settings = isClaudeProject(project) ? parseClaudeSettings(command.payload.settings) : project.provider==="grok" ? grokTurn : project.provider==="devin" ? parseDevinSettings(command.payload.settings) : project.provider==="antigravity" ? antigravityTurn : project.provider==="cursor" ? parseCursorSettings(command.payload.settings) : isAcpProvider(project.provider) ? undefined : validateSettings(command.payload.settings, server.getCodexCatalog?.());
         const profile = permissionProfile(command.payload.permissionProfile);
         if (command.precondition.executionSegmentId !== command.executionSegmentId) {
           throw new AgentError("PRECONDITION_INVALID", "execution segment precondition does not match the command");
@@ -2057,7 +2403,7 @@ export class AgentRuntime {
         );
         if (!thread) {
           const name = command.payload.sessionTitle === undefined ? undefined : requireString(command.payload.sessionTitle, "sessionTitle", { maxLength: 200 });
-          const created = await server.createThread(project, profile, name, grokTurn);
+          const created = await server.createThread(project, profile, name, grokTurn ?? antigravityTurn);
           thread = {
             nativeThreadId: created.nativeThreadId,
             projectId: project.id,
@@ -2107,8 +2453,15 @@ export class AgentRuntime {
           await server.unsubscribeThread(thread.nativeThreadId);
           thread = await this.store.updateManagedThread(thread.nativeThreadId, candidate => { candidate.subscribed = false; });
         }
-        if (thread.appServerEpoch !== server.appServerEpoch || !thread.policyVerified || (!thread.subscribed && !thread.realtimeSessionId)) {
-          const resumed = await server.resumeThread(thread.nativeThreadId, project, thread.sessionCwd ?? project.root, profile);
+        const codex = threadProvider(thread.nativeThreadId) === "codex";
+        const needsResume = !thread.realtimeSessionId && (!thread.subscribed || (codex && server.needsThreadResume?.(thread.nativeThreadId)));
+        if (thread.appServerEpoch !== server.appServerEpoch || !thread.policyVerified || needsResume) {
+          const resumed = await server.resumeThread(thread.nativeThreadId, project, thread.sessionCwd ?? project.root, profile).catch(error => {
+            if (codex && error instanceof AgentError && error.code === "APP_SERVER_TIMEOUT") {
+              throw new AgentError("TURN_RESUME_TIMEOUT", "恢复 Codex 会话超时，本次任务未启动。请重试发送。");
+            }
+            throw error;
+          });
           if (!resumed.policyVerified) {
             throw new AgentError("POLICY_NOT_PROVEN", resumed.policyFailure ?? "effective thread policy could not be proven");
           }
@@ -2120,12 +2473,14 @@ export class AgentRuntime {
             candidate.historyMode = resumed.history.historyMode;
             if (resumed.observedSettings) candidate.observedSettings = resumed.observedSettings;
           });
-          await this.syncManagedHistory(thread, resumed.history, false);
+          // Native resume already restored model context. The idle catalog pass
+          // imports paged history after the writer is released.
+          if (!codex || !resumed.history.paged) await this.syncManagedHistory(thread, resumed.history, false);
         }
         if (thread.activeTurnId !== undefined) throw new AgentError("THREAD_BUSY", "thread still has an active turn");
         const turnSettings = isClaudeProject(project) || isAcpProvider(project.provider) || nativeAction ? settings : resolveTurnMode(settings as CodexSettings, thread.observedSettings, thread.acceptedSettings, command.payload.resolvedMode, server.getCodexCatalog?.());
         const clientUserMessageId = optionalString(command.payload.clientUserMessageId, "payload.clientUserMessageId");
-        const materialized = nativeAction ? [] : await materializeAttachments(project, command.commandId, rawAttachments);
+        const materialized = nativeAction ? [] : await materializeAttachments(project, command.commandId, rawAttachments, fileReferences, {pairing:this.store.snapshot().pairing ?? this.pairing, identity:this.identity, commandId:command.commandId,signal:this.fileDownloadAbort.signal}).catch(error => { throw new AgentError("ATTACHMENT_PREPARATION_FAILED", `附件准备失败，本次消息尚未发送：${errorMessage(error)}`); });
         const referenced = referenceInputs(prompt, materialized);
         const materializedSkills = nativeAction ? [] : await materializePluginSkills(project, command.commandId, pluginSkills, server);
         const materializedPlugins = nativeAction ? [] : await materializePlugins(project, command.commandId, plugins, server);
@@ -2194,13 +2549,14 @@ export class AgentRuntime {
         const turnId = requireString(command.precondition.nativeTurnId, "precondition.nativeTurnId", { maxLength: 256 });
         const images = parseImages(command.payload.images);
         const rawAttachments = parseAttachments(command.payload.attachments);
+        const fileReferences = parseFileReferences(command.payload.fileReferences);
         const plugins = parsePlugins(command.payload.plugins);
         const pluginSkills = parsePluginSkills(command.payload.pluginSkills);
         const goal = command.payload.goal === undefined ? undefined : requireString(command.payload.goal, "payload.goal", { maxLength: 2_000 });
         const catalog = server.getCodexCatalog?.();
         if (plugins.some(selected => !catalog?.plugins?.some(plugin => plugin.pluginId === selected.pluginId && plugin.pluginName === selected.pluginName))) throw new AgentError("PLUGIN_UNAVAILABLE", "所选插件已变化，请刷新后重选");
         if (pluginSkills.some(selected => !catalog?.pluginSkills?.some(skill => skill.pluginId === selected.pluginId && skill.name === selected.name && skill.path === selected.path))) throw new AgentError("PLUGIN_SKILL_UNAVAILABLE", "所选插件技能已变化，请刷新后重选");
-        const prompt = requireString(command.payload.prompt, "payload.prompt", { allowEmpty: images.length > 0 || rawAttachments.length > 0 || plugins.length > 0 || pluginSkills.length > 0, maxLength: 200_000 });
+        const prompt = requireString(command.payload.prompt, "payload.prompt", { allowEmpty: images.length > 0 || rawAttachments.length > 0 || fileReferences.length > 0 || plugins.length > 0 || pluginSkills.length > 0, maxLength: 200_000 });
         const thread = Object.values(this.store.snapshot().managedThreads).find(
           (candidate) => candidate.logicalSessionId === command.logicalSessionId,
         );
@@ -2217,7 +2573,7 @@ export class AgentRuntime {
           throw new AgentError("PRECONDITION_INVALID", "steer requires turnControlVersion");
         }
         const clientUserMessageId = optionalString(command.payload.clientUserMessageId, "payload.clientUserMessageId");
-        const materialized = await materializeAttachments(project, command.commandId, rawAttachments);
+        const materialized = await materializeAttachments(project, command.commandId, rawAttachments, fileReferences, {pairing:this.store.snapshot().pairing ?? this.pairing, identity:this.identity, commandId:command.commandId,signal:this.fileDownloadAbort.signal}).catch(error => { throw new AgentError("ATTACHMENT_PREPARATION_FAILED", `附件准备失败，本次消息尚未发送：${errorMessage(error)}`); });
         const referenced = referenceInputs(prompt, materialized);
         const materializedSkills = await materializePluginSkills(project, command.commandId, pluginSkills, server);
         const materializedPlugins = await materializePlugins(project, command.commandId, plugins, server);
@@ -2261,9 +2617,11 @@ export class AgentRuntime {
         const decided = await this.store.decideApproval(approvalId, decision);
         try {
           if (answers) await server.respondInput!(decided, answers);
-          else await server.respondApproval(decided, decision);
+          else await server.respondApproval(decided, decision, command.payload.assistedAuto===true);
         } catch (error) {
-          await this.store.setApprovalState(approvalId, "delivery_unknown");
+          const cancelled = error instanceof AgentError &&
+            (error.code === "ANTIGRAVITY_EDIT_TARGET_CHANGED" || error.code === "ANTIGRAVITY_READ_TARGET_CHANGED");
+          await this.store.setApprovalState(approvalId, cancelled ? "invalidated" : "delivery_unknown");
           throw error;
         }
         await this.emitForThread(
@@ -2286,6 +2644,7 @@ export class AgentRuntime {
               operation: command.type,
               approvalId,
               decision: fleetDecision,
+              ...(command.payload.assistedAuto===true?{assistedAuto:true}:{}),
               delivered: true,
               scope: "once",
               actionHash: approval.actionHash,
@@ -2295,6 +2654,13 @@ export class AgentRuntime {
         return { approvalId, decision: fleetDecision, delivered: true, scope: "once" };
       }
     }
+  }
+
+  async readAccountVoice(): Promise<{ voice: string }> {
+    if (!this.canRead() || !usesAccountVoiceSettings(this.support.codexVersion) || !this.appServer?.readAccountVoice) {
+      throw new AgentError("VOICE_ACCOUNT_UNSUPPORTED", "此 Codex 版本没有账号音色接口");
+    }
+    return this.appServer.readAccountVoice();
   }
 
   private voiceLane: Promise<unknown> = Promise.resolve();
@@ -2430,7 +2796,17 @@ export class AgentRuntime {
       const appended = lastId
         ? await this.store.appendThreadEvents(nativeThreadId, inputs, epoch, { cursor: lastId, count: completed.length })
         : await this.store.appendThreadEvents(nativeThreadId, inputs, epoch);
-      if (appended.length) this.callbacks.onOutboxChanged();
+      if (appended.length) {
+        this.callbacks.onOutboxChanged();
+        if (threadProvider(nativeThreadId) === "antigravity") {
+          if (events.some(e => e.payload.backgroundResultReceipt === true)) {
+            this.maybeScheduleIdleReleaseAfterBg(nativeThreadId);
+          }
+          if (events.some(e => e.payload.backgroundResultPending === true)) {
+            this.scheduleBackgroundCommandPoll();
+          }
+        }
+      }
     } catch (error) {
       if (error instanceof AgentError && error.code === "THREAD_EPOCH_CHANGED") return;
       throw error;
@@ -2444,6 +2820,16 @@ export class AgentRuntime {
     if(event.nativeTurnId && event.type.startsWith("turn.") && this.store.snapshot().recoveredTurns?.[recoveredTurnKey(thread.nativeThreadId,epoch,event.nativeTurnId)])return;
     if (event.type === "thread.usage") {
       await this.store.updateManagedThread(thread.nativeThreadId, candidate => { candidate.usageObservedAt = nowIso(); if (isClaudeThread(thread.nativeThreadId) && isRecord(event.payload.usage)) candidate.nativeUsage={usage:event.payload.usage,occurredAt:candidate.usageObservedAt}; });
+    }
+    if (event.type === "thread.updated" && typeof event.payload.title === "string" && event.payload.title.trim()) {
+      const isPreview = event.payload.titleSource === "preview";
+      if (thread.titleSource === "name" || (isPreview && thread.title)) return;
+      const nextTitle = event.payload.title.trim().slice(0, 200);
+      await this.store.updateManagedThread(thread.nativeThreadId, candidate => {
+        candidate.title = nextTitle;
+        if (isPreview && !candidate.titleSource) candidate.titleSource = "preview";
+      });
+      this.notifyRegistryChanged();
     }
     if(event.type==="turn.started" && thread.realtimeSessionId && event.nativeTurnId && event.payload.voiceSessionId===thread.realtimeSessionId) {
       await this.store.updateManagedThread(thread.nativeThreadId,t=>{ t.activeTurnId=event.nativeTurnId!; t.activeTurnSettings={nativeTurnId:event.nativeTurnId!,changedAt:nowIso(),source:"native_voice",...(t.realtimeSettings ? {model:t.realtimeSettings.model,effort:t.realtimeSettings.effort} : {})}; });
@@ -2482,34 +2868,52 @@ export class AgentRuntime {
     // the next queued turn). Failed release preserves the execution connection.
     if (["turn.completed", "turn.failed", "turn.interrupted"].includes(mappedEvent.type)) {
       const server = this.appServer;
-      if (server?.appServerEpoch === epoch && !this.store.managedThread(thread.nativeThreadId)?.realtimeSessionId) {
-        try {
-          await server.unsubscribeThread(thread.nativeThreadId);
-          await this.store.updateManagedThread(thread.nativeThreadId, (candidate) => { candidate.subscribed = false; });
-        } catch (error) {
-          await this.emitForThread(thread, { type: "agent.warning", appServerEpoch: epoch, nativeThreadId: thread.nativeThreadId,
-            payload: { code: "THREAD_RELEASE_PENDING", detail: publicError(error).message } });
+      const current=this.store.managedThread(thread.nativeThreadId);
+      if (server?.appServerEpoch === epoch && !current?.realtimeSessionId && !current?.backgroundCommands?.some(entry=>entry.contentEpoch===current.contentEpoch && entry.executionSegmentId===current.executionSegmentId && !(mappedEvent.type==="turn.interrupted" && entry.itemId.startsWith(mappedEvent.nativeTurnId+":subagent:")))) {
+        if (threadProvider(thread.nativeThreadId) === "antigravity" && mappedEvent.type === "turn.completed") {
+          this.scheduleIdleWriterRelease(thread.nativeThreadId, epoch, 90_000);
+        } else {
+          try {
+            await server.unsubscribeThread(thread.nativeThreadId);
+            await this.store.updateManagedThread(thread.nativeThreadId, (candidate) => { candidate.subscribed = false; });
+          } catch (error) {
+            await this.emitForThread(thread, { type: "agent.warning", appServerEpoch: epoch, nativeThreadId: thread.nativeThreadId,
+              payload: { code: "THREAD_RELEASE_PENDING", detail: publicError(error).message } });
+          }
         }
       }
     }
     if (mappedEvent.type === "item.completed" || mappedEvent.type === "item.started") await this.persistItemEvents([mappedEvent], epoch);
     else await this.emitForThread(thread, { ...mappedEvent, appServerEpoch: epoch });
-    if (event.type === "turn.started") this.notifyRegistryChanged();
+    // The command response publishes accepted settings and the binding once.
+    // A matching native notification is already projected from the durable
+    // stream; sending another full registry would pause unrelated sessions.
+    if (event.type === "turn.started") {
+      const submitted = event.nativeTurnId && !thread.realtimeSessionId && (
+        thread.activeTurnId === event.nativeTurnId ||
+        [...this.executingCommands].some(command => command.logicalSessionId === thread.logicalSessionId &&
+          ["turn.start", "turn.queue", "turn.compact", "turn.review"].includes(command.type))
+      );
+      if (!submitted) this.notifyRegistryChanged();
+    }
     if (["turn.completed", "turn.failed", "turn.interrupted"].includes(mappedEvent.type)) {
-      this.notifyRegistryChanged();
+      // Voice / live settings, out-of-order notifications and unusual native
+      // terminal frames still need the full authoritative snapshot.
+      if (!event.nativeTurnId || event.type !== "turn.completed" || thread.activeTurnId !== event.nativeTurnId ||
+          thread.realtimeSessionId || thread.activeTurnSettings) this.notifyRegistryChanged();
+      else if (thread.nativeUsage) this.scheduleUsageReport();
     }
     // Awaiting a resolved SQLite write does not let timers or sockets run.
     await yieldToIO();
   }
 
   private handleVolatile(event: VolatileAppEvent, epoch: string): void {
+    const thread = this.store.volatileBinding(event.nativeThreadId);
     if(event.type==="voice.event") {
-      const thread=this.store.snapshot().managedThreads[event.nativeThreadId];
       if(thread?.appServerEpoch!==epoch || thread.realtimeSessionId!==event.nativeTurnId) return;
       this.callbacks.onVolatile({type:"voice.event",voiceId:event.nativeTurnId,producerEpoch:this.producerEpoch,appServerEpoch:epoch,...event.payload});
       return;
     }
-    const thread = this.store.snapshot().managedThreads[event.nativeThreadId];
     if (!thread || thread.appServerEpoch !== epoch) return;
     this.callbacks.onVolatile({
       type: "volatile",
@@ -2548,7 +2952,7 @@ export class AgentRuntime {
     });
   }
 
-  private async handleApprovalResolved(nativeRequestId: string | number, epoch: string): Promise<void> {
+  private async handleApprovalResolved(nativeRequestId: string | number, epoch: string, resolution?: "expired"): Promise<void> {
     const approval = Object.values(this.store.snapshot().approvals).find(
       (entry) => entry.nativeRequestId === nativeRequestId && entry.appServerEpoch === epoch,
     );
@@ -2561,7 +2965,7 @@ export class AgentRuntime {
       nativeThreadId: approval.nativeThreadId,
       ...(approval.nativeTurnId === undefined ? {} : { nativeTurnId: approval.nativeTurnId }),
       ...(approval.nativeItemId === undefined ? {} : { nativeItemId: approval.nativeItemId }),
-      payload: { approvalId: approval.approvalId, actionHash: approval.actionHash },
+      payload: { approvalId: approval.approvalId, actionHash: approval.actionHash, ...(resolution ? {resolution} : {}) },
     });
   }
 

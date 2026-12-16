@@ -1,5 +1,6 @@
-export interface CodexSettings { model: string; effort?: string; mode?: "default" | "plan"; serviceTier?: string | null; disabledPluginIds?: string[]; summary?: "auto" | "concise" | "detailed" | "none"; multiAgentMode?: "explicitRequestOnly" | "proactive"; personality?: "none" | "friendly" | "pragmatic" }
+export interface CodexSettings { model: string; approvalsReviewer?: "user" | "auto_review"; effort?: string; mode?: "default" | "plan"; serviceTier?: string | null; disabledPluginIds?: string[]; summary?: "auto" | "concise" | "detailed" | "none"; multiAgentMode?: "explicitRequestOnly" | "proactive"; personality?: "none" | "friendly" | "pragmatic" }
 export interface CodexCatalog {
+  nativeSettingsV2?: boolean;
   imageInput?: boolean;
   fileInput?: boolean;
   plugins?: Array<{ pluginId: string; pluginName: string }>;
@@ -13,6 +14,7 @@ export interface CodexCatalog {
 export type SettingsScope = "workspace" | "machine" | "project" | "session";
 export type FieldOverrides = Partial<Record<Exclude<keyof CodexSettings, "disabledPluginIds">, string | null>> & { disabledPluginIds?: string[] | "__native__" };
 export interface CodexPreferences {
+  machineId?: string;
   catalogs?: { machineId: string; catalog: CodexCatalog | null }[];
   sources?: Partial<Record<keyof CodexSettings, SettingsScope | "codex">>;
   effective?: FieldOverrides;

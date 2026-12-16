@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { WebSocketServer } from "ws";
+import { once } from "node:events";
 import { mkdtemp, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +45,7 @@ class FakeSocket {
 
 class FakeRuntime {
   quotaReads = 0;
+  async closeAllVoice(): Promise<void> {}
   async refreshQuota(): Promise<void> { this.quotaReads++; }
   readonly producerEpoch = "producer-current";
   readonly commandCalls: Array<{ command: Record<string, unknown>; generation: number }> = [];
@@ -87,7 +90,6 @@ interface RelayAccess {
   socket: WebSocket | undefined;
   generation: number | undefined;
   inboundTail: Promise<void>;
-  commandTail: Promise<void>;
   acknowledgementTask: Promise<void> | undefined;
   reconciliationReady: boolean;
   beginHelloCycle(): void;
@@ -148,7 +150,7 @@ function offer(dispatchAttemptId: string, overrides: Record<string, unknown> = {
   };
 }
 
-async function setup(): Promise<{
+async function setup(initializing = false): Promise<{
   store: StateStore;
   runtime: FakeRuntime;
   socket: FakeSocket;
@@ -171,7 +173,7 @@ async function setup(): Promise<{
   await store.addProject(project);
   const runtime = new FakeRuntime();
   const relay = new RelayConnection({
-    runtime: runtime as unknown as AgentRuntime,
+    ...(initializing ? {} : { runtime: runtime as unknown as AgentRuntime }),
     store,
     identity,
     pairing,
@@ -331,13 +333,14 @@ test("registry changes during reconciliation collapse into one delayed follow-up
   assert.equal(socket.sent.filter((message) => message.type === "hello").length, 2);
 });
 
-test("commands remain serial while history acknowledgements can pass an unfinished command", async () => {
+test("same-directory commands remain serial while history acknowledgements can pass an unfinished command", async () => {
   const { runtime, socket, access, store } = await setup();
   access.reconciliationReady = true;
   const firstStarted = deferred<void>();
   const releaseFirst = deferred<void>();
+  const secondStarted = deferred<void>();
   runtime.handleCommandHook = async (command) => {
-    if (command.attemptId !== "attempt-1") return;
+    if (command.attemptId !== "attempt-1") return secondStarted.resolve();
     firstStarted.resolve();
     await releaseFirst.promise;
   };
@@ -352,7 +355,7 @@ test("commands remain serial while history acknowledgements can pass an unfinish
   assert.equal(store.snapshot().outbox.length, 0, "history can drain before the command completes");
   releaseFirst.resolve();
   await access.inboundTail;
-  await access.commandTail;
+  await secondStarted.promise;
   assert.deepEqual(runtime.commandCalls.map((call) => call.command.attemptId), ["attempt-1", "attempt-2"]);
   store.close();
 });
@@ -404,8 +407,8 @@ test("retained old streams are stable and overflow fails closed instead of slici
   const directory = await mkdtemp(join(tmpdir(), "agentfleet-relay-stream-limit-"));
   const store = new StateStore(directory);
   await store.initialize();
-  for (let index = 31; index >= 0; index -= 1) {
-    const producerEpoch = `old-${String(index).padStart(2, "0")}`;
+  for (let index = 127; index >= 0; index -= 1) {
+    const producerEpoch = `old-${String(index).padStart(3, "0")}`;
     await store.beginProducerEpoch(producerEpoch);
     await store.appendEvent({
       machineId: "machine-1",
@@ -418,15 +421,15 @@ test("retained old streams are stable and overflow fails closed instead of slici
 
   assert.throws(
     () => captureReconciliationStreams(store),
-    /durable outbox spans 32 old producer epochs/,
+    /durable outbox spans 128 old producer epochs/,
   );
-  await store.acknowledge("old-31", 1);
+  await store.acknowledge("old-127", 1);
   const selected = selectDurableStreams(store.snapshot(), "producer-current");
-  assert.equal(selected.reconciliationStreams.length, 32);
+  assert.equal(selected.reconciliationStreams.length, 128);
   assert.equal(selected.reconciliationStreams[0]?.producerEpoch, "producer-current");
   assert.deepEqual(
     selected.resumeStreams.map((stream) => stream.producerEpoch),
-    Array.from({ length: 31 }, (_, index) => `old-${String(index).padStart(2, "0")}`),
+    Array.from({ length: 127 }, (_, index) => `old-${String(index).padStart(3, "0")}`),
   );
   assert.deepEqual(captureReconciliationStreams(store), selected.reconciliationStreams);
   store.close();
@@ -487,4 +490,171 @@ test('an uncertain result report emits a nonfatal receipt instead of closing voi
   assert.ok(!socket.sent.some(event=>event.event==='error'));assert.equal(socket.readyState,WebSocket.OPEN);
   assert.ok(!JSON.stringify(socket.sent).includes('secret'));
  }finally{store.close();}
+});
+
+test("startup publishes one complete hello only after the catalog is ready", async () => {
+  const { relay, socket, runtime, store } = await setup(true);
+  try {
+    assert.equal(relay.isReady(), false);
+    assert.equal(runtime.callbacks, undefined);
+    assert.equal(socket.sent.length, 0);
+    relay.attachRuntime(runtime as unknown as AgentRuntime);
+    assert.deepEqual(socket.sent.map(message => message.type), ["hello"]);
+    assert.equal(relay.isReady(), false);
+    assert.throws(() => relay.attachRuntime(runtime as unknown as AgentRuntime));
+  } finally { store.close(); }
+});
+
+test("the startup transport retries without publishing partial projects or accepting work", {timeout: 8000}, async t => {
+  const { store, runtime } = await setup(true);
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = "http://127.0.0.1:" + address.port;
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  t.mock.method(globalThis, "fetch", async (url: URL) => Response.json(
+    url.pathname.endsWith("challenge") ? { challengeId: "challenge", message: "proof", expiresAt }
+      : { ticket: "local-test", expiresAt }));
+  const relay = new RelayConnection({
+    store, pairing: { ...pairing, controlPlaneUrl: origin }, identity, requestedUrl: origin,
+    logger: { info() {}, warn() {} },
+  });
+  const abort = new AbortController();
+  const frames: string[] = [];
+  const second = deferred<void>();
+  const hello = deferred<void>();
+  let connections = 0;
+  server.on("connection", socket => {
+    socket.on("message", raw => {
+      const frame = JSON.parse(raw.toString());
+      frames.push(frame.type);
+      if (frame.type === "hello") hello.resolve();
+    });
+    if (++connections === 1) { socket.close(); return; }
+    socket.send(JSON.stringify(offer("too-early")));
+    socket.ping();
+    socket.once("pong", () => second.resolve());
+  });
+  const task = relay.run(abort.signal);
+  t.after(async () => {
+    abort.abort();
+    await task;
+    for (const client of server.clients) client.terminate();
+    server.close();
+    store.close();
+  });
+  await second.promise;
+  assert.deepEqual([...frames], []);
+  assert.equal(relay.isReady(), false);
+  relay.attachRuntime(runtime as unknown as AgentRuntime);
+  await hello.promise;
+  assert.deepEqual(frames, ["hello"]);
+  assert.equal(runtime.commandCalls.length, 0);
+  assert.equal(relay.isReady(), false);
+});
+
+test("relay admits two independent directories, serializes aliases and respects global barriers", { timeout: 4000 }, async t => {
+  const { runtime, socket, access, store } = await setup();
+  t.after(() => store.close());
+  access.reconciliationReady = true;
+  await store.update(state => {
+    const project = state.projects[0]!;
+    state.projects.push({ ...project, id: "alias", provider: "claude" },
+      { ...project, id: "other", inode: "2", root: project.root + "/other" },
+      { ...project, id: "third", inode: "3", root: project.root + "/third" });
+  });
+  const first = deferred<void>(), second = deferred<void>(), barrier = deferred<void>();
+  const thirdEntered = deferred<void>(), barrierEntered = deferred<void>(), lastEntered = deferred<void>();
+  runtime.handleCommandHook = async command => {
+    switch (command.attemptId) {
+      case "a": return first.promise;
+      case "b": return second.promise;
+      case "c": return thirdEntered.resolve();
+      case "global": barrierEntered.resolve(); return barrier.promise;
+      case "after": return lastEntered.resolve();
+    }
+  };
+  const submit = (id: string, projectExternalId: string, type = "turn.start") =>
+    enqueue(access, socket, offer(id, { command: { type, projectExternalId, commandId: id } }));
+  const calls = () => runtime.commandCalls.map(call => call.command.attemptId);
+  await submit("a", "project-local");
+  await submit("alias", "alias");
+  await submit("b", "other");
+  await submit("c", "third");
+  await submit("global", "project-local", "codex.manage");
+  await submit("after", "other");
+  assert.deepEqual(calls(), ["a", "b"]);
+  second.resolve();
+  await thirdEntered.promise;
+  assert.deepEqual(calls(), ["a", "b", "c"]);
+  first.resolve();
+  await barrierEntered.promise;
+  assert.deepEqual(calls(), ["a", "b", "c", "alias", "global"]);
+  barrier.resolve();
+  await lastEntered.promise;
+  assert.equal(calls().at(-1), "after");
+  await wait(0);
+  assert.equal(socket.closeCode, undefined);
+});
+
+test("hello applies policies and epochs together before sending content, volatile policy changes take effect immediately", async t => {
+  const { runtime, socket, access, store } = await setup();
+  t.after(() => store.close());
+  await store.appendEvent({ machineId: "machine-1", producerEpoch: "producer-current", type: "item.completed",
+    projectId: "project-local", payload: { body: "private content" } });
+  const apply = t.mock.method(store, "applyContentBindings");
+  Object.assign(runtime, { applyContentBindings: store.applyContentBindings.bind(store) });
+  access.beginHelloCycle();
+  await enqueue(access, socket, { type: "hello.ack", reconciliationId: "sync",
+    projects: { "project-local": "project-server" },
+    projectContentPolicies: { "project-local": { syncContent: false, retentionDays: 1 } },
+    sessionContentEpochs: { logical: 4 } });
+  assert.equal(apply.mock.callCount(), 1);
+  assert.equal(apply.mock.calls[0]!.arguments[1].get("logical"), 4);
+  assert.equal(socket.sent.some(f => f.type === "event.append"), true);
+  assert.doesNotMatch(JSON.stringify(socket.sent), /private content/);
+  access.reconciliationReady = true;
+  const frame = { type: "volatile", projectId: "project-local", logicalSessionId: "logical", executionSegmentId: "segment",
+    nativeThreadId: "native", nativeTurnId: "turn", eventType: "agent_message.delta", producerEpoch: "producer-current",
+    appServerEpoch: "app-current", payload: { delta: "text" } };
+  const snapshots = t.mock.method(store, "snapshot");
+  runtime.callbacks!.onVolatile(frame);
+  assert.equal(socket.sent.filter(f => f.type === "volatile").length, 0);
+  await store.setProjectContentPolicy("project-local", true, 1);
+  runtime.callbacks!.onVolatile(frame);
+  assert.equal(socket.sent.filter(f => f.type === "volatile").length, 1);
+  assert.equal(snapshots.mock.callCount(), 0);
+});
+
+test("a queued command is discarded when its transport generation changes", async t => {
+  const { runtime, socket, access, store } = await setup();
+  t.after(() => store.close());
+  access.reconciliationReady = true;
+  const blocked = deferred<void>();
+  runtime.handleCommandHook = async command => {
+    if (command.attemptId === "first") await blocked.promise;
+  };
+  await enqueue(access, socket, offer("first"));
+  await enqueue(access, socket, offer("stale"));
+  access.generation = 8;
+  blocked.resolve();
+  await wait(0);
+  assert.deepEqual(runtime.commandCalls.map(call => call.command.attemptId), ["first"]);
+});
+
+test("a rejected hello policy cannot open the outbox or command gate", async t => {
+  const { runtime, socket, access, store } = await setup();
+  t.after(() => store.close());
+  await store.appendEvent({ machineId: "machine-1", producerEpoch: "producer-current", type: "item.completed",
+    projectId: "project-local", payload: { body: "pending" } });
+  Object.assign(runtime, { applyContentBindings: async () => { throw new Error("write failed"); } });
+  access.beginHelloCycle();
+  await enqueue(access, socket, { type: "hello.ack", reconciliationId: "sync",
+    projects: { "project-local": "project-server" },
+    projectContentPolicies: { "project-local": { syncContent: false, retentionDays: 1 } } });
+  assert.equal(socket.closeCode, 4011);
+  assert.equal(access.reconciliationReady, false);
+  assert.equal(socket.sent.some(f => f.type === "event.append"), false);
+  assert.equal(store.pendingOutbox().length, 1);
 });

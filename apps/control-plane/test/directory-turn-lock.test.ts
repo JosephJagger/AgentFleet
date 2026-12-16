@@ -14,7 +14,7 @@ function fixture() {
   const principal=new AuthService(db,config).servicePrincipal('directory-lock');
   const at=new Date().toISOString();
   db.run(`INSERT INTO machines(machine_id,workspace_id,public_key_spki,public_key_fingerprint,name,platform,platform_release,architecture,agent_version,reachability,compatibility,command_types_json,last_heartbeat_at,created_at,updated_at) VALUES('m',?,'key','fingerprint','Mac','linux','24','x64','0.30.97','online','compatible','["turn.start","turn.queue"]',?,?,?)`,workspaceId,at,at,at);
-  db.run('UPDATE machines SET discovery_json=?', JSON.stringify({agentRuntimes:{claude:{installed:true}}}));
+  db.run('UPDATE machines SET discovery_json=?', JSON.stringify({agentRuntimes:{claude:{installed:true},antigravity:{installed:true,state:'ready',capabilities:{create:true,prompt:true}}}}));
   const registry=new RegistryService(db,config), coordination=new CoordinationService(db,config);
   const add=(id:string,root:string,provider='codex')=>{
     db.run('INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,created_at,last_reported_at,provider) VALUES(?,?,\'m\',?,?,?,?,?,?,?)',id,workspaceId,id,id,root,id,at,at,provider);
@@ -25,7 +25,7 @@ function fixture() {
     const lease=coordination.acquireLease(principal,session.logicalSessionId);
     return coordination.createCommand(principal,session.logicalSessionId,{type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:id,payload:{prompt:'Inspect the project'},precondition:{executionSegmentId:session.executionSegmentId,threadControlVersion:session.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:session.projectLeaseVersion}});
   };
-  return {db,principal,coordination,codex,claude,worktree,start};
+  return {db,principal,coordination,codex,claude,worktree,start,add};
 }
 
 test('ordinary commands serialize Codex and Claude in the same physical directory, but allow other worktrees',t=>{
@@ -91,12 +91,44 @@ test('reclaim availability and command acceptance ignore missing external histor
   }));
 });
 
-test('unreachable sessions still block when active or managed uncertainty remains',t=>{
+test('unreachable sessions still block other providers when active',t=>{
   const f=fixture();t.after(()=>f.db.close());
-  for(const [managed,state,turn] of [[0,'unknown','active'],[1,'unknown',null],[0,'running',null],[0,'awaiting_approval',null]] as const) {
+  for(const [managed,state,turn] of [[0,'unknown','active'],[1,'unknown','active'],[0,'running',null],[0,'awaiting_approval',null]] as const) {
     f.db.run("UPDATE logical_sessions SET managed=?,execution_state=?,active_turn_id=?,reachability='unreachable' WHERE logical_session_id=?",managed,state,turn,f.claude.logicalSessionId);
     assert.ok(directoryTurnConflict(f.db,'codex',f.codex.logicalSessionId));
   }
+});
+
+test('old managed Claude sessions without work no longer block Antigravity or Codex', t => {
+  const f=fixture(); t.after(()=>f.db.close());
+  const antigravity=f.add('antigravity','/fixture','antigravity');
+  const secondClaude=f.add('claude-peer','/fixture','claude');
+  f.db.run("UPDATE logical_sessions SET execution_state='unknown',reachability='live' WHERE project_id IN ('claude','claude-peer')");
+  const read=prefetchDirectoryTurnConflicts(f.db,f.principal.workspaceId,['antigravity','codex','claude']);
+  for (const target of [f.codex,antigravity]) {
+    assert.equal(read(target.projectId,target.logicalSessionId).start,undefined);
+    assert.equal(sessionActions(f.db,target.logicalSessionId,f.principal.clientSessionId).start.allowed,true);
+    assert.equal(sessionActions(f.db,target.logicalSessionId,f.principal.clientSessionId,read).start.allowed,true);
+  }
+  assert.equal(read('claude',f.claude.logicalSessionId).start?.logical_session_id,secondClaude.logicalSessionId);
+  assert.ok(directoryTurnConflict(f.db,'codex',''),'worktree maintenance still sees directory uncertainty');
+  f.start(antigravity,'start-with-old-claude-history');
+});
+
+test('managed uncertainty blocks other providers when a turn command still needs recovery', t => {
+  const f=fixture(); t.after(()=>f.db.close());
+  f.start(f.claude,'claude-pending');
+  f.db.run("DELETE FROM project_turn_reservations WHERE project_id='claude'");
+  f.db.run("UPDATE logical_sessions SET execution_state='unknown' WHERE project_id='claude'");
+  f.db.run("UPDATE command_projection SET state='unknown'");
+  const read=prefetchDirectoryTurnConflicts(f.db,f.principal.workspaceId,['codex']);
+  assert.equal(read('codex',f.codex.logicalSessionId).start?.logical_session_id,f.claude.logicalSessionId);
+  assert.throws(()=>f.start(f.codex,'blocked-by-unsettled'),{code:'PROJECT_TURN_RESERVED'});
+  f.db.run("UPDATE command_projection SET state='applied'");
+  f.db.run(`INSERT INTO approvals(approval_id,logical_session_id,execution_segment_id,action_hash,app_server_epoch,version,context_json,state,created_at)
+    VALUES('pending-claude',?,?,'hash','epoch',1,'{}','pending',?)`,
+    f.claude.logicalSessionId,f.claude.executionSegmentId,new Date().toISOString());
+  assert.equal(directoryTurnConflict(f.db,'codex',f.codex.logicalSessionId)?.logical_session_id,f.claude.logicalSessionId);
 });
 
 test('Windows drive/UNC aliases compare equally without merging sibling paths or Linux case',t=>{
@@ -148,8 +180,8 @@ test('page directory snapshots preserve live verdicts across providers, paths, u
     const read=prefetchDirectoryTurnConflicts(f.db,f.principal.workspaceId,['codex','claude','worktree']);
     for(const session of sessions) {
       const project=session.projectId, id=session.logicalSessionId;
-      assert.equal(Boolean(read(project,id).start),Boolean(directoryTurnConflict(f.db,project,id,true)));
-      assert.equal(Boolean(read(project,id).directory),Boolean(directoryTurnConflict(f.db,project,id,false)));
+      assert.equal(read(project,id).start?.logical_session_id,directoryTurnConflict(f.db,project,id,true)?.logical_session_id);
+      assert.equal(read(project,id).directory?.logical_session_id,directoryTurnConflict(f.db,project,id,false)?.logical_session_id);
       assert.deepEqual(sessionActions(f.db,id,f.principal.clientSessionId,read),sessionActions(f.db,id,f.principal.clientSessionId));
     }
     return read;

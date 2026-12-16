@@ -177,3 +177,29 @@ test("session cwd may be a project subdirectory while writable roots stay confin
   assert.equal(verifyEffectiveThreadPolicy(response, root, cwd).ok, true);
   assert.equal(verifyEffectiveThreadPolicy({ ...response, cwd: "/work/other" }, root, "/work/other").ok, false);
 });
+
+test("Guardian changes the reviewer without changing turn permissions and rejects an unreviewed writer", async () => {
+  const root = process.cwd();
+  const project = { id: "project", root } as ProjectRecord;
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const server = new CodexAppServer({} as AppServerCallbacks, "epoch");
+  const internal = server as unknown as { initialized: boolean; child: unknown; nativeSettingsV2: boolean; request(method: string, params: Record<string, unknown>): Promise<unknown> };
+  internal.initialized = true; internal.child = {};
+  internal.request = async (method, params) => { calls.push({ method, params }); return { turn: { id: "turn", status: "inProgress" } }; };
+  const thread = { nativeThreadId: "thread", projectId: "project", appServerEpoch: "epoch", policyVerified: true, permissionProfile: "project" } as ManagedThread;
+  const settings = { model: "model-a", approvalsReviewer: "auto_review" as const, multiAgentMode: "proactive" as const, personality: "friendly" as const };
+  await assert.rejects(server.startTurn(thread, project, "test", undefined, settings), { code: "CODEX_SETTINGS_INVALID" });
+  assert.equal(calls.length, 0);
+  internal.nativeSettingsV2 = true;
+  for (const profile of ["project", "network", "full"] as const) {
+    await server.startTurn({ ...thread, permissionProfile: profile }, project, "test", undefined, settings);
+    const call = calls.at(-1)!;
+    assert.equal(call.method, "turn/start");
+    assert.equal(call.params.approvalsReviewer, "auto_review");
+    assert.equal(call.params.approvalPolicy, profile === "full" ? "never" : "on-request");
+    assert.deepEqual(call.params.sandboxPolicy, turnPermissionPolicy(root, profile));
+    assert.equal(call.params.multiAgentMode, undefined); assert.equal(call.params.personality, undefined);
+  }
+  await server.startTurn(thread, project, "manual default");
+  assert.equal(calls.at(-1)!.params.approvalsReviewer, "user");
+});

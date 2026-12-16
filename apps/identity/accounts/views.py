@@ -9,6 +9,7 @@ from functools import wraps
 from contextlib import contextmanager
 
 from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import connection, transaction
@@ -91,6 +92,9 @@ def rate_limit(rules):
 def request_code(body):
     email = body.get("email")
     ip = body.get("clientIp")
+    purpose = body.get("purpose", "login")
+    if purpose not in ("login", "register"):
+        return error(400, "INVALID_INPUT", "Invalid verification purpose")
     if not isinstance(email, str) or not isinstance(ip, str) or not 1 <= len(ip) <= 100:
         return error(400, "INVALID_INPUT", "Invalid email address")
     email = email.strip().lower()
@@ -115,23 +119,22 @@ def request_code(body):
         challenge_id = uuid.uuid4()
         code = f"{secrets.randbelow(1_000_000):06d}"
         challenge = EmailChallenge.objects.create(
-            id=challenge_id, email=email, code_digest=code_digest(challenge_id, email, code),
+            id=challenge_id, email=email, purpose=purpose, code_digest=code_digest(challenge_id, email, code),
             expires_at=now + timedelta(seconds=settings.OTP_TTL_SECONDS))
     try:
-        send_code(email, code, challenge.id, body.get("locale", "en"))
+        send_code(email, code, challenge.id, body.get("locale", "en"), purpose=purpose)
     except DeliveryError:
         EmailChallenge.objects.filter(pk=challenge.id).update(consumed=True)
         return error(503, "EMAIL_DELIVERY_UNAVAILABLE", "Email delivery is temporarily unavailable")
     with identity_transaction():
         # A newer send invalidates every older code for this email.
-        EmailChallenge.objects.filter(email=email, created_at__lt=challenge.created_at).update(consumed=True)
+        EmailChallenge.objects.filter(email=email, purpose=purpose, created_at__lt=challenge.created_at).update(consumed=True)
         EmailChallenge.objects.filter(pk=challenge.id).update(sent=True)
     return JsonResponse({"challengeId": str(challenge.id), "expiresIn": settings.OTP_TTL_SECONDS,
                          "resendAfter": settings.OTP_RESEND_SECONDS})
 
 
-@internal
-def verify_code(body):
+def verify_email_code(body, purpose, redeem):
     try:
         challenge_id = uuid.UUID(body.get("challengeId", ""))
     except (ValueError, TypeError, AttributeError):
@@ -146,24 +149,100 @@ def verify_code(body):
             return limited
         challenge = EmailChallenge.objects.select_for_update().filter(pk=challenge_id).first()
         if (not challenge or not challenge.sent or challenge.consumed
+                or challenge.purpose != purpose
                 or challenge.expires_at <= timezone.now() or challenge.attempts >= settings.OTP_MAX_ATTEMPTS):
             return invalid
         challenge.attempts += 1
         if not constant_time_compare(challenge.code_digest, code_digest(challenge.id, challenge.email, code)):
             challenge.save(update_fields=["attempts"])
             return invalid
-        challenge.consumed = True
-        challenge.save(update_fields=["attempts", "consumed"])
-        user = User.objects.filter(email=challenge.email).first()
+        result = redeem(challenge.email)
+        if result.status_code != 409:
+            challenge.consumed = True
+            challenge.save(update_fields=["attempts", "consumed"])
+        return result
+
+
+def user_response(user):
+    return JsonResponse({"user": {"id": str(user.id), "email": user.email}})
+
+
+def email_login(email):
+    user = User.objects.filter(email=email).first()
+    if user is None:
+        user = User(email=email, username=str(uuid.uuid4()))
+        user.set_unusable_password()
+    if not user.is_active:
+        return error(401, "INVALID_OR_EXPIRED_CODE", "The code is invalid or expired")
+    user.last_login = timezone.now()
+    user.save()
+    return user_response(user)
+
+
+@internal
+def verify_code(body):
+    return verify_email_code(body, "login", email_login)
+
+
+def normalized_login_name(value):
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}", value):
+        return value.lower()
+    return None
+
+
+@internal
+def register(body):
+    name = normalized_login_name(body.get("username"))
+    password = body.get("password")
+    if not name or not isinstance(password, str) or not 12 <= len(password) <= 128:
+        return error(400, "INVALID_REGISTRATION", "Use a 3–32 character username and a 12–128 character password")
+
+    def set_credentials(email):
+        user = User.objects.filter(email=email).first()
+        if user and (not user.is_active or user.is_staff or user.is_superuser):
+            return error(401, "INVALID_OR_EXPIRED_CODE", "The code is invalid or expired")
+        if user and user.login_name:
+            return error(409, "PASSWORD_ACCOUNT_EXISTS", "This email already has a password account")
+        if User.objects.filter(login_name=name).exists():
+            return error(409, "USERNAME_UNAVAILABLE", "This username is already taken")
         if user is None:
-            user = User(email=challenge.email, username=str(uuid.uuid4()))
-            user.set_unusable_password()
-            user.save()
-        if not user.is_active:
-            return invalid
+            user = User(email=email, username=str(uuid.uuid4()))
+        user.login_name = name
+        user.set_password(password)
         user.last_login = timezone.now()
-        user.save(update_fields=["last_login"])
-        return JsonResponse({"user": {"id": str(user.id), "email": user.email}})
+        user.save()
+        return user_response(user)
+
+    return verify_email_code(body, "register", set_credentials)
+
+
+# A real hash verification also runs for unknown identities to avoid a cheap
+# account-enumeration timing signal.
+DUMMY_PASSWORD = make_password("agentfleets-password-verification-placeholder")
+
+
+@internal
+def password_login(body):
+    name, password, ip = normalized_login_name(body.get("username")), body.get("password"), body.get("clientIp")
+    invalid = error(401, "INVALID_CREDENTIALS", "Username or password is incorrect")
+    if not name or not isinstance(password, str) or not 1 <= len(password) <= 128 or not isinstance(ip, str) or not 1 <= len(ip) <= 100:
+        return invalid
+    with identity_transaction():
+        limited = rate_limit([("password-ip", ip, 30, 300), ("password-pair", f"{name}:{ip}", 8, 300),
+                              ("password-account", name, 50, 300),
+                              ("password-global", "all", 600, 60)])
+        if limited is not None:
+            return limited
+    user = User.objects.filter(login_name=name, is_active=True, is_staff=False, is_superuser=False).first()
+    usable = bool(user and user.has_usable_password())
+    if not check_password(password, user.password if usable else DUMMY_PASSWORD) or not usable:
+        return invalid
+    # Do not issue an identity disabled or changed during password verification.
+    with identity_transaction():
+        if not User.objects.filter(pk=user.pk, password=user.password, is_active=True, is_staff=False,
+                                   is_superuser=False).update(last_login=timezone.now()):
+            return invalid
+    return user_response(user)
 
 
 def health(request):

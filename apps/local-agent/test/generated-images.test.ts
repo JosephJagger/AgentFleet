@@ -71,8 +71,10 @@ test("live generated-image completion persists before turn completion and surviv
     : { data: [{ turnId: "turn", item }], nextCursor: null };
   const legacy = await server.readThread("thread-1");
   const paginated = await server.readHistoryPage("thread-1", null);
-  assert.deepEqual(legacy.items[0]!.item, events[0]!.payload.item);
-  assert.deepEqual(paginated.items[0]!.item, events[0]!.payload.item);
+  assert.equal(legacy.items[0]!.item?.imageState, "streamed");
+  assert.deepEqual(paginated.items[0]!.item, legacy.items[0]!.item);
+  assert.ok(JSON.stringify(paginated).length < 500);
+  assert.deepEqual(await (await import("node:fs/promises")).readFile(f.path), Buffer.from(png,"base64"), "native original is unchanged");
 });
 
 test("large originals use small metadata and bounded streaming without a file-size ceiling", async t => {

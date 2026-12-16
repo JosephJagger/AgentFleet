@@ -1,4 +1,4 @@
-# Grok video output on B52H
+# Grok video output on DEMO-03
 
 Grok Build supports user-managed S3 output with ZDR enabled. Native settings live under
 `tools.zdr_video_output_s3`, with `bucket`, `endpoint`, `region`, `key_prefix`,
@@ -16,7 +16,7 @@ This does not enable data-sharing/training opt-in.
 
 ## Deployment
 
-B52H uses Garage v2.4.1, pinned image digest
+DEMO-03 uses Garage v2.4.1, pinned image digest
 `sha256:9c96caa2612d3411acc5b0e6701fb238dbfba33e533a6d7d3d811a4b12d0d020`.
 The isolated `agentfleet-video-storage` container listens on host loopback port 3900;
 RPC and admin ports are not published. Memory is capped at 512 MiB, CPU at one core.
@@ -45,7 +45,7 @@ the control-plane database binds exactly one workspace and prefix to this bucket
 
 ```json
 {
-  "workspaceId": "<authorized workspace>", "label": "B52H",
+  "workspaceId": "<authorized workspace>", "label": "DEMO-03",
   "endpoint": "https://panel.example.com", "region": "garage",
   "bucket": "agentfleet-grok-videos", "prefix": "grok-videos/",
   "quotaBytes": 5000000000,

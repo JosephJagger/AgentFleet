@@ -155,3 +155,33 @@ test("running a target without its health receipt is pending verification, not s
   await recordUpdateProgress(dir, "restarting", AGENT_VERSION);
   assert.equal((await agentUpdateDiagnostics(dir)).agentUpdateState, "verification_pending");
 });
+
+test("a rolled-back install's stale drain can be recovered without clearing unrelated maintenance", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "rollback-drain-")); t.after(() => rm(dir, { recursive: true, force: true }));
+  const script = `
+    import assert from 'node:assert/strict';
+    import os from 'node:os';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { mkdir, symlink, writeFile } from 'node:fs/promises';
+    import { join } from 'node:path';
+    os.homedir = () => process.argv[1]; syncBuiltinESMExports();
+    const { StateStore } = await import(${JSON.stringify(new URL("../src/store.js", import.meta.url).href)});
+    const { installationStep } = await import(${JSON.stringify(new URL("../src/installation.js", import.meta.url).href)});
+    const { writeUpdateTransaction, readUpdateTransaction } = await import(${JSON.stringify(new URL("../src/supervisor.js", import.meta.url).href)});
+    if(process.platform !== 'win32') {
+      await mkdir(join(os.homedir(),'.local/bin'),{recursive:true});
+      await symlink(join(os.homedir(),'.local/share/agentfleet/bin/0.30.170/agentfleet'),join(os.homedir(),'.local/bin/agentfleet'));
+    }
+    for(const id of ['installer-update-0.30.171','unrelated-maintenance']) {
+      const dataDir=join(os.homedir(),id); const store=new StateStore(dataDir); await store.initialize();
+      if(process.platform==='win32'){await mkdir(join(dataDir,'bin'),{recursive:true});await writeFile(join(dataDir,'bin/current.txt'),'0.30.170');}
+      await store.setMaintenanceDrain(id);
+      const tx={updateId:id,phase:'preparing',previousVersion:'0.30.170',targetVersion:'0.30.171',backupDir:join(dataDir,'updates/backup'),launcher:'unused',previousTarget:'unused',profilePresent:false,codexPresent:false,startedAt:new Date().toISOString()};
+      await writeUpdateTransaction(dataDir,tx); await writeUpdateTransaction(dataDir,{...tx,phase:'rolled_back'});
+      if(id==='unrelated-maintenance') await assert.rejects(installationStep(dataDir,'prepare'),{code:'MAINTENANCE_BUSY'});
+      else {await installationStep(dataDir,'prepare');assert.equal((await readUpdateTransaction(dataDir)).phase,'preparing');}
+      store.close();
+    }
+  `;
+  await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, dir]);
+});

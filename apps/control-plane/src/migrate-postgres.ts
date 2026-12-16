@@ -1,3 +1,5 @@
+import { SEED_CONCLUSION_BACKFILL } from "./session-conclusions.js";
+import { PANEL_ARCHIVE_TABLES } from "./panel-archive-schema.js";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -25,9 +27,21 @@ export async function migrateSqliteToPostgres(input: { snapshot: string; url: st
     if (sqlite.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new Error("Snapshot integrity check failed");
     if (sqlite.prepare("PRAGMA foreign_key_check").get()) throw new Error("Snapshot contains foreign-key violations");
     // SQLite 73 only added an index over the 72 baseline; the table inventory below still has to match exactly.
-    if (![baseline.sqliteVersion, 73].includes(Number(sqlite.prepare("PRAGMA user_version").get()?.user_version))) throw new Error("Snapshot schema version differs from the PostgreSQL baseline; upgrade a separate copy first");
-    const names = (sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as {name:string}[]).map(r => r.name);
-    if (JSON.stringify(names) !== JSON.stringify(baseline.tables)) throw new Error("Snapshot table inventory differs from the baseline");
+    const sourceVersion = Number(sqlite.prepare("PRAGMA user_version").get()?.user_version);
+    if (![baseline.sqliteVersion, 73, 75, 76].includes(sourceVersion)) throw new Error("Snapshot schema version differs from the PostgreSQL baseline; upgrade a separate copy first");
+    const inventory = (sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as {name:string}[]).map(r => r.name);
+    const required = [...baseline.tables, ...(sourceVersion >= 75 ? PANEL_ARCHIVE_TABLES : [])].sort();
+    // Copy whole known feature groups after their parent tables.
+    const featureTables = [
+      ["directory_reminder_preferences"], ["cloud_image_quotas"], ["project_image_policies"],
+      ["file_transfers", "file_transfer_commands"], ["antigravity_preferences", "antigravity_native_options"],
+      ["devin_preferences", "devin_native_options"], ["session_conclusions", "conclusion_backfill"],
+      ["account_deletion_requests"],
+    ];
+    const names = sourceVersion < 75 ? required : required.concat(
+      featureTables.filter(group => group.some(table => inventory.includes(table))).flat(),
+    );
+    if (JSON.stringify(inventory) !== JSON.stringify([...names].sort())) throw new Error("Snapshot table inventory differs from the baseline");
     const sourceSha256 = await fileHash(input.snapshot);
     const sourceProof: TableProof[] = [];
     if (input.apply) {
@@ -63,7 +77,7 @@ export async function migrateSqliteToPostgres(input: { snapshot: string; url: st
       const canonical = (row: Record<string, unknown>) => columns.map(c => {
         const value = row[c.name];
         if (value == null) return null;
-        if (c.type === "INTEGER") return String(value);
+        if (c.type === "INTEGER" || c.type === "BIGINT") return String(value);
         if (value instanceof Uint8Array) {
           try { return decoder.decode(value); }
           catch { throw new Error(`Snapshot contains invalid UTF-8 text: ${table}`); }
@@ -113,9 +127,10 @@ export async function migrateSqliteToPostgres(input: { snapshot: string; url: st
       }
       await client.query("SET CONSTRAINTS ALL IMMEDIATE");
       for (const table of ["panel_voice_calls", "voice_sessions"]) await client.query(`ALTER TABLE ${table} ENABLE TRIGGER ${table}_deployment_guard`);
+      if (!names.includes("conclusion_backfill")) await client.query(SEED_CONCLUSION_BACKFILL);
       await client.query("COMMIT");
     }
-    return { applied: input.apply, sourceSha256, sqliteVersion: baseline.sqliteVersion, postgresVersion: baseline.version, schema: input.schema, tables: sourceProof };
+    return { applied: input.apply, sourceSha256, sqliteVersion: sourceVersion, postgresVersion: baseline.version, schema: input.schema, tables: sourceProof };
   } catch (error) {
     if (connected) await client.query("ROLLBACK").catch(() => undefined);
     throw error;

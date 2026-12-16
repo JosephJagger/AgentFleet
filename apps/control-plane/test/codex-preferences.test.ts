@@ -129,3 +129,30 @@ test("disabled plugins inherit and can be cleared without uninstalling", t => {
  assert.deepEqual(service.read(principal,"s2").desired?.disabledPluginIds,["plugin@market"]);
  assert.throws(()=>parseFieldOverrides({disabledPluginIds:"plugin@market"}));
 });
+
+test("preferences expose only the authorized target host for model retry",t=>{
+ const {service,principal}=fixture(t);
+ assert.equal(service.readTarget(principal,"session","s1").machineId,"m");
+ assert.equal(service.readTarget(principal,"project","p").machineId,"m");
+ assert.equal(service.readTarget(principal,"machine","m").machineId,"m");
+ assert.equal(service.readTarget(principal,"workspace").machineId,undefined);
+ assert.throws(()=>service.readTarget({...principal,workspaceId:"other"},"session","s1"),/not found/);
+});
+
+test("Guardian preferences inherit, preserve revisions and never alter permission defaults", t => {
+  const { db, service, principal } = fixture(t);
+  const permissions = new PermissionPreferencesService(db);
+  service.writeTarget(principal, "workspace", principal.workspaceId, { overrides: { model: "a", approvalsReviewer: "auto_review" }, revision: 0 });
+  const read = service.read(principal, "s1");
+  assert.equal(read.desired?.approvalsReviewer, "auto_review");
+  assert.match(read.compatibilityIssue!, /自动审核/);
+  const machine = db.get<{ codex_catalog_json: string }>("SELECT codex_catalog_json FROM machines WHERE machine_id='m'")!;
+  db.run("UPDATE machines SET codex_catalog_json=? WHERE machine_id='m'", JSON.stringify({ ...JSON.parse(machine.codex_catalog_json), nativeSettingsV2: true }));
+  assert.equal(service.read(principal, "s1").compatibilityIssue, undefined);
+  assert.equal(permissions.read(principal, "sessions", "s1").profile, "project");
+  service.write(principal, "s1", { scope: "session", overrides: { approvalsReviewer: "user" }, revision: 0 });
+  assert.equal(service.read(principal, "s1").desired?.approvalsReviewer, "user");
+  assert.equal(service.read(principal, "s2").desired?.approvalsReviewer, "auto_review");
+  assert.throws(() => service.write(principal, "s1", { scope: "session", overrides: { approvalsReviewer: "auto_review" }, revision: 0 }), /changed/);
+  assert.throws(() => parseFieldOverrides({ approvalsReviewer: "never" }));
+});

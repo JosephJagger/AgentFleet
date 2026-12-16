@@ -52,7 +52,7 @@ function validateXlsx(name: string, bytes: Buffer): void {
   if (offset !== directoryOffset + directorySize || [...XLSX_REQUIRED].some(entry => !found.has(entry))) invalidFormat(name);
 }
 
-function validateAttachment(name:string,bytes:Buffer):void {
+export function validateAttachment(name:string,bytes:Buffer):void {
   const lower=name.toLowerCase();const extension=lower.includes(".")?lower.split(".").at(-1)!:"";
   if (extension === "pdf") { validatePdf(name, bytes); return; }
   if (extension === "xlsx") { validateXlsx(name, bytes); return; }

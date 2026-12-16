@@ -1,24 +1,14 @@
 import { displayName } from "../lib/display-name";
 import { NativeExperimentsPanel } from "./NativeExperimentsPanel";
 import { useEffect, useRef, useState } from "react";
-import { api } from "../lib/api";
+import { useNativeOperations } from "./useNativeOperations";
 import { t, systemText } from "../i18n";
-import type { HostOperation, Machine } from "../lib/types";
+import type { Machine } from "../lib/types";
 import { useCodexOperation } from "./useCodexOperation";
 
 export function NativeConfigPanel({ machine }: { machine: Machine }) {
-  const [operations, setOperations] = useState<HostOperation[]>([]);
-  const [refresh, setRefresh] = useState(0);
-  const [loadError, setLoadError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
-    const load = async () => {
-      try { const next = await api.hostOperations(machine.id, controller.signal); if (!controller.signal.aborted) { setOperations(next); setLoadError(""); } }
-      catch (e) { if (!controller.signal.aborted) setLoadError((e as Error).message); }
-      finally { if (!controller.signal.aborted) timer = setTimeout(load, 3000); }
-    }; void load(); return () => { controller.abort(); clearTimeout(timer); };
-  }, [machine.id, refresh]);
-  const op = useCodexOperation({ machine, hostOperations: operations, onChanged: () => setRefresh(n => n + 1) });
+  const { operations, error: loadError, reload } = useNativeOperations(machine.id, 3_000);
+  const op = useCodexOperation({ machine, hostOperations: operations, onChanged: reload });
   const [version, setVersion] = useState("");
   const [summary, setSummary] = useState("auto");
   const [verbosity, setVerbosity] = useState("medium");
@@ -39,6 +29,6 @@ export function NativeConfigPanel({ machine }: { machine: Machine }) {
     <label className="checkbox-row"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />{t("保存到此主机的原生用户配置；重新连接后生效")}</label>
     <button type="button" className="button button--primary" disabled={op.pending || !op.allowed || !version || !confirmed} onClick={() => void op.run("config.save", { version, summary, verbosity, confirmed: true })}>{t("保存原生配置")}</button>
     {(op.error || loadError) && <p role="alert">{systemText(op.error || loadError)}</p>}{op.result?.status === "savedRequiresReconnect" && <p role="status">{t("已保存，重新连接 Codex 后生效。运行中任务不会被中断。")}</p>}
-    <NativeExperimentsPanel machine={machine} hostOperations={operations} onChanged={() => setRefresh(n => n + 1)}/>
+    <NativeExperimentsPanel machine={machine} hostOperations={operations} onChanged={reload}/>
   </section>;
 }

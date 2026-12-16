@@ -1,12 +1,26 @@
+import { useEffect, useState } from "react";
 import { Clock3, Laptop, LockKeyhole, Monitor, Server, ShieldCheck } from "lucide-react";
 import { t, useLocale } from "../i18n";
 import type { Dashboard } from "../lib/types";
 import { EmailLoginForm } from "./EmailLoginForm";
+import { PasswordLoginForm } from "./PasswordLoginForm";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 import { ThemeEmblem, ThemeSwitcher } from "./ThemeSwitcher";
 
-export function LoginPage({ onLogin }: { onLogin: (dashboard: Dashboard) => void }) {
+export function LoginPage({ onLogin, appleWeb: knownAppleWeb }: { onLogin: (dashboard: Dashboard) => void; appleWeb?: boolean }) {
   useLocale();
+  const [appleWeb, setAppleWeb] = useState(false);
+  const appleFailed = new URLSearchParams(window.location.search).get("appleLogin") === "failed";
+  useEffect(() => {
+    if (knownAppleWeb !== undefined) return;
+    const controller = new AbortController();
+    void fetch("/api/auth/options", { signal: controller.signal, credentials: "same-origin" })
+      .then(response => response.ok ? response.json() : null)
+      .then(options => setAppleWeb(options?.appleWeb === true))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [knownAppleWeb]);
+  const [method, setMethod] = useState<"email" | "password" | "register">("email");
   return <main className="login-page">
     <header className="login-header">
       <div className="login-brand">
@@ -27,14 +41,20 @@ export function LoginPage({ onLogin }: { onLogin: (dashboard: Dashboard) => void
       </section>
 
       <section className="login-card" aria-labelledby="login-title">
-        <div className="login-card__heading">
-          <span className="login-card__icon" aria-hidden="true"><LockKeyhole size={19} /></span>
-          <h2 id="login-title">{t("登录你的工作区")}</h2>
-          <p>{t("我们会向你的邮箱发送验证码。")}</p>
+        <h2 id="login-title">{t(method === "register" ? "创建账号" : "登录你的工作区")}</h2>
+        {method !== "register" && <div className="login-methods" role="group" aria-label={t("登录方式")}>
+          <button type="button" aria-pressed={method === "email"} onClick={() => setMethod("email")}>{t("邮箱验证码")}</button>
+          <button type="button" aria-pressed={method === "password"} onClick={() => setMethod("password")}>{t("密码")}</button>
+        </div>}
+        {appleFailed && <p role="alert" className="form-error">{t("Apple 登录未完成，请重试。")}</p>}
+        {method === "password" ? <PasswordLoginForm onLogin={onLogin} />
+          : <EmailLoginForm key={method} onLogin={onLogin} register={method === "register"} />}
+        {(knownAppleWeb ?? appleWeb) && method !== "register" && <a className="button login-apple" href="/api/auth/apple/web/start">{t("通过 Apple 登录")}</a>}
+        <div className="login-account-action">
+          {method === "register"
+            ? <button type="button" className="login-link" onClick={() => setMethod("email")}>{t("登录你的工作区")}</button>
+            : <button type="button" className="login-link" onClick={() => setMethod("register")}>{t("创建账号")}</button>}
         </div>
-        <EmailLoginForm onLogin={onLogin} />
-        <p className="login-create-note">{t("首次登录将创建你的工作区。")}</p>
-        <div className="login-card__foot"><ShieldCheck size={15} aria-hidden="true" /><span>{t("登录后可随时撤销浏览器会话。")}</span></div>
       </section>
 
       <div className="login-connections">

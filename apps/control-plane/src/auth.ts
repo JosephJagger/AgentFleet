@@ -14,7 +14,10 @@ export interface Principal {
   expiresAt: string;
 }
 
+const LAST_SEEN_INTERVAL_MS = 60_000;
+
 interface SessionRow {
+  last_seen_at: string;
   user_id: string;
   workspace_id: string;
   client_session_id: string;
@@ -55,6 +58,8 @@ export class AuthService {
   loginVerifiedIdentity(identity: { id: string; email: string }, ip: string, userAgent: string): SessionCredentials {
     const email = identity.email.trim().toLowerCase();
     const user = this.db.transaction(() => {
+      invariant(!this.db.get("SELECT 1 FROM account_deletion_requests WHERE identity_id=?", identity.id),
+        409, "ACCOUNT_DELETION_PENDING", "This account has a pending deletion request");
       const linked = this.db.get<{ user_id: string; workspace_id: string; email: string }>(
         "SELECT user_id,workspace_id,email FROM users WHERE identity_id=?", identity.id,
       );
@@ -172,12 +177,18 @@ export class AuthService {
   authenticateToken(token: string | undefined): Principal {
     invariant(token, 401, "AUTH_REQUIRED", "Authentication is required");
     const row = this.db.get<SessionRow>(
-      `SELECT s.user_id,s.workspace_id,s.client_session_id,u.email,u.disabled_at,s.csrf_hash,s.expires_at,s.revoked_at
+      `SELECT s.user_id,s.workspace_id,s.client_session_id,u.email,u.disabled_at,s.csrf_hash,s.expires_at,s.revoked_at,s.last_seen_at
        FROM client_sessions s JOIN users u ON u.user_id=s.user_id WHERE s.token_hash=?`,
       sha256(token),
     );
-    invariant(row && !row.disabled_at && !row.revoked_at && row.expires_at > nowIso(), 401, "SESSION_INVALID", "Session is expired or revoked");
-    this.db.run("UPDATE client_sessions SET last_seen_at=? WHERE client_session_id=?", nowIso(), row.client_session_id);
+    const now = nowIso();
+    invariant(row && !row.disabled_at && !row.revoked_at && row.expires_at > now, 401, "SESSION_INVALID", "Session is expired or revoked");
+    // Only coarsen the display timestamp. Every request still checks live credentials.
+    // Skip the write entirely so hot reads never acquire the PostgreSQL write lock.
+    const age = Date.parse(now) - Date.parse(row.last_seen_at);
+    if (!Number.isFinite(age) || age < 0 || age >= LAST_SEEN_INTERVAL_MS) {
+      this.db.run("UPDATE client_sessions SET last_seen_at=? WHERE client_session_id=? AND last_seen_at=?", now, row.client_session_id, row.last_seen_at);
+    }
     return {
       userId: row.user_id,
       workspaceId: row.workspace_id,

@@ -1,8 +1,7 @@
-import { ChevronDown, Mountain, Box, Check, Radio, Snowflake, SunMoon, Wand2, Orbit, Flower2, Leaf, Gamepad2, Zap, Cloud, Shield, TreePine, Heart } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, LoaderCircle, Mountain, Box, Check, Radio, Snowflake, SunMoon, Wand2, Orbit, Flower2, Leaf, Gamepad2, Zap, Cloud, Shield, TreePine, Heart } from "lucide-react";
 import { t } from "../i18n";
-import { setTheme, useTheme, type Theme } from "../lib/theme";
-import { useEffect, useState } from "react";
-import { SettingsPagination } from "./SettingsPagination";
+import { setTheme, theme, useTheme, type Theme } from "../lib/theme";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 
 export function ThemeEmblem() {
   const selected = useTheme();
@@ -10,33 +9,42 @@ export function ThemeEmblem() {
   return <Icon size={18} aria-hidden="true" />;
 }
 
-export function ThemeSwitcher({ onChange, nameOnly = false }: { onChange?: () => void; nameOnly?: boolean } = {}) {
+// Keep the applied theme checked while its replacement's stylesheet loads.
+function useThemeSelection(onChange?: () => void) {
   const selected = useTheme();
+  const [pending, setPending] = useState<Theme>();
+  const [failed, setFailed] = useState(false);
+  const latest = useRef(0);
+
+  async function choose(value: Theme) {
+    const request = ++latest.current;
+    setFailed(false);
+    try {
+      const loading = setTheme(value);
+      setPending(loading ? value : undefined);
+      if (loading) await loading;
+    } catch {
+      if (request === latest.current) setFailed(true);
+      return;
+    } finally {
+      if (request === latest.current) setPending(undefined);
+    }
+    if (request === latest.current && theme() === value) onChange?.();
+  }
+
+  return { selected, choose, pending, failed };
+}
+
+export function ThemeSwitcher({ onChange, nameOnly = false }: { onChange?: () => void; nameOnly?: boolean } = {}) {
+  const { selected, choose, pending, failed } = useThemeSelection(onChange);
   return (
     <label className={`theme-switcher${nameOnly ? " theme-switcher--name" : ""}`}>
-      <SunMoon size={15} aria-hidden="true" />
+      {pending ? <LoaderCircle className="spin" size={15} aria-hidden="true" /> : <SunMoon size={15} aria-hidden="true" />}
       {nameOnly && <span className="theme-switcher__value" aria-hidden="true"><span>{t(themeOptions.find(option => option.value === selected)!.label)}</span><ChevronDown size={14} /></span>}
-      <select aria-label={t("界面主题")} value={selected} onChange={event => { setTheme(event.target.value as Theme); onChange?.(); }}>
-        <option value="official">{t("澄蓝")}</option>
-        <option value="cyber">{t("赛博朋克")}</option>
-        <option value="daylight">{t("天空之城")}</option>
-        <option value="midnight">{t("黑暗骑士")}</option>
-        <option value="forest">{t("龙猫森林")}</option>
-        <option value="eyecare">{t("彼得兔园")}</option>
-        <option value="matrix">{t("骇客帝国")}</option>
-        <option value="frozen">{t("冰雪奇缘")}</option>
-        <option value="wizard">{t("哈利波特")}</option>
-        <option value="starwars">{t("星球大战")}</option>
-        <option value="spirited">{t("千与千寻")}</option>
-        <option value="rivendell">{t("指环王")}</option>
-        <option value="mario">{t("超级马里奥")}</option>
-        <option value="wukong">{t("大闹天宫")}</option>
-        <option value="nezha">{t("哪吒闹海")}</option>
-        <option value="whitesnake">{t("白蛇传说")}</option>
-        <option value="qingming">{t("清明上河")}</option>
-        <option value="jiangshan">{t("千里江山")}</option>
-        <option value="buzhoushan">{t("不周山")}{!nameOnly && <> · {t("仅限桌面直播")}</>}</option>
+      <select aria-label={t("界面主题")} aria-busy={!!pending} value={selected} onChange={event => void choose(event.target.value as Theme)}>
+        {themeOptions.map(({ value, label }) => <option key={value} value={value}>{t(label)}{value === "buzhoushan" && !nameOnly && <> · {t("仅限桌面直播")}</>}</option>)}
       </select>
+      {failed && <span className="theme-switcher__error" role="alert">{t("操作未完成，请重试")}</span>}
     </label>
   );
 }
@@ -65,32 +73,94 @@ const themeOptions: { value: Theme; label: string; description: string }[] = [
 const illustrated = (value: Theme) => value !== "matrix" && value !== "official" && value !== "buzhoushan";
 const sceneAsset = (value: Theme) => value === "eyecare" ? "rabbit" : value;
 
+const pageSize = 6;
+const pages = Math.ceil(themeOptions.length / pageSize);
+
 export function ThemeSettings({ paginated = false }: { paginated?: boolean }) {
-  const selected = useTheme();
-  const selectedPage = Math.floor(themeOptions.findIndex(option => option.value === selected) / 6);
+  const { selected, choose, pending, failed } = useThemeSelection();
+  const selectedIndex = themeOptions.findIndex(option => option.value === selected);
+  const selectedPage = Math.floor(selectedIndex / pageSize);
   const [page, setPage] = useState(selectedPage);
+  const group = useRef<HTMLDivElement>(null);
+  const nextFocus = useRef<number | undefined>(undefined);
   useEffect(() => setPage(selectedPage), [selectedPage]);
-  const options = paginated ? themeOptions.slice(page * 6, page * 6 + 6) : themeOptions;
+  const start = paginated ? page * pageSize : 0;
+  const options = paginated ? themeOptions.slice(start, start + pageSize) : themeOptions;
+  const tabStop = Math.max(0, options.findIndex(option => option.value === (pending ?? selected)));
+
+  // A single tab stop for the entire group, including themes on other pages.
+  useLayoutEffect(() => {
+    if (nextFocus.current === undefined) return;
+    group.current?.querySelectorAll("button")[nextFocus.current]?.focus();
+    nextFocus.current = undefined;
+  }, [page]);
+
+  function navigate(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    const count = themeOptions.length;
+    let target: number;
+    switch (event.key) {
+      case "Home": target = 0; break;
+      case "End": target = count - 1; break;
+      case "ArrowLeft":
+      case "ArrowUp": target = (index + count - 1) % count; break;
+      case "ArrowRight":
+      case "ArrowDown": target = (index + 1) % count; break;
+      default: return;
+    }
+    event.preventDefault();
+    const targetPage = Math.floor(target / pageSize);
+    if (paginated && targetPage !== page) {
+      nextFocus.current = target % pageSize;
+      setPage(targetPage);
+    } else {
+      group.current?.querySelectorAll("button")[target - start]?.focus();
+    }
+    void choose(themeOptions[target].value);
+  }
+
   return (
     <>
-    <div className="theme-options" role="radiogroup" aria-label={t("界面主题")}>
-      {options.map(option => (
-        <button
-          className={`theme-option theme-option--${option.value}`}
-          type="button"
-          role="radio"
-          aria-checked={selected === option.value}
-          key={option.value}
-          onClick={() => setTheme(option.value)}
-        >
-          <span className="theme-option__preview" aria-hidden="true">{illustrated(option.value) ? <img src={`/themes/${sceneAsset(option.value)}.svg`} alt="" /> : <><i /><i /><i /></>}</span>
-          <span className="theme-option__copy"><strong>{t(option.label)}</strong><small>{t(option.description)}</small></span>
-          <span className="theme-option__check" aria-hidden="true">{selected === option.value && <Check size={14} />}</span>
-        </button>
-      ))}
-    </div>
-    {paginated && <SettingsPagination page={page} pages={Math.ceil(themeOptions.length / 6)} onChange={setPage} label={t("主题分页")} />}
-    {illustrated(selected) && <div className={`theme-scene theme-scene--${selected}`} aria-hidden="true"><img src={`/themes/${sceneAsset(selected)}.svg`} alt="" /></div>}
+      {paginated && <div className="theme-picker-bar">
+        <div className="theme-current" role="status">
+          {illustrated(selected)
+            ? <span className={`theme-scene theme-scene--${selected}`} aria-hidden="true"><img src={`/themes/${sceneAsset(selected)}.svg`} alt="" /></span>
+            : <ThemeEmblem />}
+          <span><small>{t("已选择")}</small><strong>{t(themeOptions[selectedIndex].label)}</strong></span>
+        </div>
+        <nav className="theme-pages" aria-label={t("主题分页")}>
+          <button type="button" disabled={page === 0} aria-label={t("上一页")} onClick={() => setPage(page - 1)}><ChevronLeft size={18} /></button>
+          <span aria-live="polite" aria-label={t("第 {0} / {1} 页", page + 1, pages)}>{page + 1} / {pages}</span>
+          <button type="button" disabled={page === pages - 1} aria-label={t("下一页")} onClick={() => setPage(page + 1)}><ChevronRight size={18} /></button>
+        </nav>
+      </div>}
+      {failed && <p className="form-error" role="alert">{t("操作未完成，请重试")}</p>}
+      <div className="theme-options" ref={group} role="radiogroup" aria-label={t("界面主题")}>
+        {options.map((option, index) => (
+          <button
+            className={`theme-option theme-option--${option.value}`}
+            type="button"
+            role="radio"
+            aria-checked={selected === option.value}
+            aria-busy={pending === option.value}
+            aria-posinset={start + index + 1}
+            aria-setsize={themeOptions.length}
+            key={option.value}
+            tabIndex={index === tabStop ? 0 : -1}
+            onKeyDown={event => navigate(event, start + index)}
+            onClick={() => void choose(option.value)}
+          >
+            <span className="theme-option__preview" aria-hidden="true">
+              {illustrated(option.value) ? <img src={`/themes/${sceneAsset(option.value)}.svg`} alt="" /> : <><i /><i /><i /></>}
+            </span>
+            <span className="theme-option__copy"><strong>{t(option.label)}</strong><small>{t(option.description)}</small></span>
+            <span className="theme-option__check" aria-hidden="true">
+              {pending === option.value ? <LoaderCircle className="spin" size={14} /> : selected === option.value && <Check size={14} />}
+            </span>
+          </button>
+        ))}
+      </div>
+      {!paginated && illustrated(selected) && <div className={`theme-scene theme-scene--${selected}`} aria-hidden="true"><img src={`/themes/${sceneAsset(selected)}.svg`} alt="" /></div>}
     </>
   );
 }

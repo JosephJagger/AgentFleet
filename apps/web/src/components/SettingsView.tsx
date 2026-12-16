@@ -1,10 +1,13 @@
+import { ProjectImageSettings } from "./ProjectImagePolicy";
+import { DirectoryReminderSettings } from "./DirectoryReminders";
+import { ArchiveCenter, TotpSettings } from "./PanelArchiveSettings";
 import { VideoStoragePanel } from "./VideoStoragePanel";
 import { TakeoverPolicyCard } from "./TakeoverPolicyCard";
 import { UpdateCenter } from "./UpdateCenter";
 import { displayName } from "../lib/display-name";
 import {LongTermPreferencesPanel} from './LongTermPreferencesPanel';
 import { SettingsSections } from "./SettingsSections";
-import { Settings2, MessageSquare, Palette, Database } from "lucide-react";
+import { Archive, Cloud, Film, Keyboard, MessageSquare, Palette, RefreshCw, Settings2, SlidersHorizontal } from "lucide-react";
 import { wordSpace, count, t, locale } from "../i18n";
 import { useEffect, useState } from "react";
 import { Laptop, LoaderCircle, ShieldCheck, SunMoon } from "lucide-react";
@@ -35,17 +38,18 @@ function HistoryPolicy({ project, onSaved, onToast }: { project: Project; onSave
     } catch (error) { onToast("danger", errorText(error)); }
     finally { setBusy(false); }
   }
-  return <form className="history-policy-form" onSubmit={event => { event.preventDefault(); void save(); }}>
+  return <><ProjectImageSettings key={project.id} projectId={project.id}/><form className="history-policy-form" onSubmit={event => { event.preventDefault(); void save(); }}>
     <label className="history-policy-toggle"><input type="checkbox" checked={sync} disabled={busy} onChange={event => setSync(event.target.checked)} /><span>{t("保存会话内容到云端")}</span></label>
     <p className="subtle">{sync ? t("在面板查看消息、回复和执行输出。") : t("关闭后不再同步新正文，消息排队也会停用。")}</p>
     <label className="settings-field"><span>{t("保存时长")}</span><select aria-label={t("历史保存时长")} value={days} disabled={busy || !sync} onChange={event => setDays(Number(event.target.value) as Project["retentionDays"])}>{[1, 3, 7, 14, 30].map(value => <option key={value} value={value}>{count(value, "天")} </option>)}</select></label>
     <button className="button button--primary" type="submit" disabled={busy || !changed}>{busy ? t("正在保存…") : t("保存设置")}</button>
-  </form>;
+  </form></>;
 }
 
-export function SettingsView({ dashboard, onUpdated, onToast, initialMachineId }: { initialMachineId?: string; dashboard: Dashboard; onUpdated: () => Promise<void>; onToast: Notice }) {
-  const [category, setCategory] = useState<"memory" | "codex" | "writing" | "appearance" | "history" | "security" | "updates" | "videos">("codex");
+export function SettingsView({ dashboard, onUpdated, onToast, initialMachineId, initialSection, onSectionChange }: { onSectionChange?: (section?: "security" | "archives") => void; initialSection?: "security" | "archives"; initialMachineId?: string; dashboard: Dashboard; onUpdated: () => Promise<void>; onToast: Notice }) {
+  const [category, setCategory] = useState<"memory" | "codex" | "writing" | "appearance" | "history" | "security" | "updates" | "videos" | "archives">(initialSection ?? "codex");
   useEffect(() => { if (initialMachineId) setCategory("codex"); }, [initialMachineId]);
+  useEffect(() => { if (initialSection) setCategory(initialSection); }, [initialSection]);
   const [sessions, setSessions] = useState<ClientSessionInfo[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [sessionError, setSessionError] = useState("");
@@ -100,18 +104,21 @@ export function SettingsView({ dashboard, onUpdated, onToast, initialMachineId }
     finally { setRevoking(undefined); }
   }
   return <section className="wide-view settings-view">
-    <div className="wide-view__heading"><div><h1>{t("设置")}</h1></div><ShieldCheck size={30} /></div>
-    <SettingsSections label={t("设置分类")} value={category} onChange={setCategory} items={[
-      {id:"updates",label:t("更新中心"),icon:<Settings2 size={19}/>,description:t("版本、进度与恢复")},
-      {id:"codex",label:t("Codex 配置"),icon:<Settings2 size={19}/>,description:t("模型、语音与权限")},
+    <div className="wide-view__heading"><div><h1>{t("设置")}</h1></div><Settings2 size={28} aria-hidden="true" /></div>
+    <SettingsSections topLevel label={t("设置分类")} value={category} onChange={value=>{setCategory(value);onSectionChange?.(value==="security"||value==="archives"?value:undefined);}} items={[
+      {id:"updates",label:t("更新中心"),icon:<RefreshCw size={19}/>,description:t("版本、进度与恢复")},
+      {id:"codex",label:t("Codex 配置"),icon:<SlidersHorizontal size={19}/>,description:t("模型、语音与权限")},
       {id:"memory",label:t("长期偏好"),icon:<MessageSquare size={19}/>,description:t("语音规则与跨通话恢复")},
-      {id:"writing",label:t("输入辅助"),icon:<MessageSquare size={19}/>,description:t("补全与提示词优化")},
+      {id:"writing",label:t("输入辅助"),icon:<Keyboard size={19}/>,description:t("补全与提示词优化")},
       {id:"appearance",label:t("界面外观"),icon:<Palette size={19}/>,description:t("主题与阅读体验")},
-      {id:"videos",label:t("视频存储"),icon:<Database size={19}/>,description:t("查看、下载与删除视频")},
-      {id:"history",label:t("云端历史"),icon:<Database size={19}/>,description:t("内容同步与保留时长")},
+      {id:"videos",label:t("视频存储"),icon:<Film size={19}/>,description:t("查看、下载与删除视频")},
+      {id:"history",label:t("云端历史"),icon:<Cloud size={19}/>,description:t("内容同步与保留时长")},
+      {id:"archives",label:t("归档中心"),icon:<Archive size={19}/>,description:t("所有 Agent 的归档与恢复")},
       {id:"security",label:t("登录安全"),icon:<ShieldCheck size={19}/>,description:t("管理已登录浏览器")},
     ]}/>
     <div className="settings-layout settings-layout--grouped">
+      {category==="archives"&&<ArchiveCenter refreshKey={dashboard.serverTime} machines={dashboard.machines}/>}
+      {category==="security"&&<TotpSettings/>}
       {category==="videos"&&<VideoStoragePanel/>}
       {category==="updates"&&<UpdateCenter dashboard={dashboard}/>}
       {category==="memory"&&<LongTermPreferencesPanel key={dashboard.user.id}/>}
@@ -129,6 +136,7 @@ export function SettingsView({ dashboard, onUpdated, onToast, initialMachineId }
           <label className="settings-field"><span>{t("主机")}</span><select aria-label={t("历史设置主机")} value={machineId} onChange={event => setSelectedMachineId(event.target.value)}>{machines.map(machine => <option key={machine.id} value={machine.id}>{displayName(machine.name)}</option>)}</select></label>
           <label className="settings-field"><span>{t("项目")}</span><select aria-label={t("历史设置项目")} value={selected?.id ?? ""} disabled={loadingProjects || !projects.length} onChange={event => setProjectId(event.target.value)}>{!selected && <option value="">{loadingProjects ? t("正在读取项目…") : t("暂无项目")}</option>}{projects.filter(project => project.machineId === machineId).map(project => <option key={project.id} value={project.id}>{displayName(project.alias)} · {displayName(project.pathHint)}</option>)}</select></label>
           {projectError && <p className="catalog-error" role="alert">{projectError} <button type="button" className="button button--quiet" onClick={() => setReloadProjects(value => value + 1)}>{t("重试")}</button></p>}
+          {category === "history" && selected && <DirectoryReminderSettings key={`reminders:${selected.id}`} projectId={selected.id} />}
           {selected && <HistoryPolicy key={selected.id} project={selected} onToast={onToast} onSaved={project => { setProjects(items => items.map(item => item.id === project.id ? project : item)); void onUpdated().catch(() => undefined); }} />}
         </>}
       </section>

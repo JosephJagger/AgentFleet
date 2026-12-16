@@ -3,15 +3,44 @@ import boot from "../public/theme-init.js?raw";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ThemeSettings, ThemeSwitcher } from "./components/ThemeSwitcher";
-import { setTheme, type Theme } from "./lib/theme";
+import { registerThemeStyles, setTheme, type Theme } from "./lib/theme";
 
 afterEach(() => {
   cleanup();
+  registerThemeStyles(undefined);
   setTheme("cyber");
   localStorage.clear();
 });
 
 describe("theme switching", () => {
+  it("keeps one tab stop and follows keyboard selection across pages", () => {
+    setTheme("eyecare");
+    render(<ThemeSettings paginated />);
+    const rabbit = screen.getByRole("radio", { checked: true });
+    expect(screen.getAllByRole("radio").filter(item => item.tabIndex === 0)).toEqual([rabbit]);
+    rabbit.focus();
+    fireEvent.keyDown(rabbit, { key: "ArrowRight" });
+    const matrix = screen.getByRole("radio", { name: /骇客帝国/, checked: true });
+    expect(document.activeElement).toBe(matrix);
+    fireEvent.keyDown(matrix, { key: "End" });
+    expect(document.activeElement).toBe(screen.getByRole("radio", { name: /不周山/, checked: true }));
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(screen.getByRole("radio", { name: /澄蓝/, checked: true }));
+  });
+  it("keeps the applied palette selected on a stylesheet failure and supports retry", async () => {
+    setTheme("eyecare");
+    registerThemeStyles(() => Promise.reject(new Error("STYLESHEET_UNAVAILABLE")));
+    render(<ThemeSettings paginated />);
+    const next = screen.getByRole("radio", { name: /澄蓝/ });
+    fireEvent.click(next);
+    expect(next.getAttribute("aria-busy")).toBe("true");
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: /彼得兔园/, checked: true })).toBeTruthy();
+    registerThemeStyles(undefined);
+    fireEvent.click(next);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(next.getAttribute("aria-checked")).toBe("true");
+  });
   it("paginates settings themes and starts on the saved theme page", () => {
     setTheme("jiangshan");
     render(<ThemeSettings paginated />);

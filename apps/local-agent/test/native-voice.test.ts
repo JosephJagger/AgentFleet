@@ -72,12 +72,50 @@ test("selected voice reaches the native realtime request and invalid voices neve
   assert.equal(requests[0]?.params.voice,"coral");
 });
 
-import { supportsNativeVoice } from "../src/voice-options.js";
+test("account voice is read once and the native call omits any workspace voice override", async () => {
+  const server = new CodexAppServer({} as AppServerCallbacks);
+  const requests: { method: string; params: Record<string, unknown> | null }[] = [];
+  const internal = server as unknown as {
+    accountVoiceSettings: boolean;
+    request(method: string, params: Record<string, unknown> | null): Promise<unknown>;
+  };
+  internal.request = async (method, params) => {
+    requests.push({ method, params });
+    return method === "account/voiceSettings/read" ? { selected: "spruce", voices: [], unrelated: "not returned" } : {};
+  };
+  await assert.rejects(server.readAccountVoice(), /没有账号音色接口/);
+  internal.accountVoiceSettings = true;
+  assert.deepEqual(await server.readAccountVoice(), { voice: "spruce" });
+  const thread = { nativeThreadId: "voice-account", realtimeSessionId: "voice_account" } as ManagedThread;
+  await server.startVoice(thread, "fixture-sdp", "sol");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], { method: "account/voiceSettings/read", params: null });
+  assert.equal(requests[1]?.method, "thread/realtime/start");
+  assert.equal(requests[1]?.params?.version, "v3");
+  assert.ok(!Object.hasOwn(requests[1]?.params ?? {}, "voice"));
+});
+
+import { supportsNativeVoice, usesAccountVoiceSettings } from "../src/voice-options.js";
 test("reviewed releases retain native voice while unknown versions remain gated",()=>{
  assert.equal(supportsNativeVoice("0.162.1"),true);
  assert.equal(supportsNativeVoice("0.162.2"),false);
  assert.equal(supportsNativeVoice("0.163.0"),true);
  assert.equal(supportsNativeVoice("0.164.0"),true);
+ assert.equal(supportsNativeVoice("0.167.0"),true);
+  assert.equal(supportsNativeVoice("0.169.0"), true);
+  assert.equal(supportsNativeVoice("0.169.1"), true);
+  assert.equal(supportsNativeVoice("0.171.0"), true);
+  assert.equal(supportsNativeVoice("0.172.0"), true);
+  assert.equal(supportsNativeVoice("0.173.0"), true);
+  assert.equal(supportsNativeVoice("0.177.1"), true);
+  assert.equal(supportsNativeVoice("0.177.4"), true);
+  assert.equal(usesAccountVoiceSettings("0.177.4"), true);
+  assert.equal(usesAccountVoiceSettings("0.177.4-alpha.1"), false);
+  assert.equal(supportsNativeVoice("0.177.3"), false);
+  assert.equal(supportsNativeVoice("0.177.1-alpha.1"), false);
+  assert.equal(supportsNativeVoice("0.173.0-alpha.5"), false);
+  assert.equal(supportsNativeVoice("0.167.2"), true);
+ assert.equal(supportsNativeVoice("0.167.1"),false);
  assert.equal(supportsNativeVoice("0.166.0"),true);
  assert.equal(supportsNativeVoice("0.166.1"),false);
  assert.equal(supportsNativeVoice("0.165.0"),true);

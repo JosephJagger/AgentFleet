@@ -13,6 +13,8 @@ const exec=promisify(execFile);
 const detectionProcesses=new Map<AcpProviderId,Set<number>>();
 /** `aliases` are legacy binary names; `identify` guards generic names such as Cursor's `agent`; `dirs` are default install locations outside PATH. */
 export const ACP_COMMANDS:Record<AcpProviderId,{command:string;args:string[];npm:string[];aliases?:string[];identify?:RegExp;dirs?:string[][]}>={
+  devin:{command:'devin',args:['acp','--process-model','in-process'],npm:[],dirs:[['AppData','Local','devin','cli','bin'],['AppData','Local','devin','bin']]},
+  antigravity:{command:'agy',args:['acp'],npm:[]},
   qwen:{command:'qwen',args:['--acp'],npm:['@qwen-code/qwen-code']},
   kimi:{command:'kimi',args:['acp'],npm:['@moonshot-ai/kimi-code']},
   cursor:{command:'agent',args:['acp'],npm:[],aliases:['cursor-agent'],identify:/cursor/i},
@@ -35,7 +37,7 @@ export async function detectAcp(provider:AcpProviderId):Promise<AcpExecutable|nu
     if(pid){let roots=detectionProcesses.get(provider);if(!roots){roots=new Set();detectionProcesses.set(provider,roots);}roots.add(pid);pending.child.once('close',()=>roots!.delete(pid));}
     return pending;
   };
-  const dirs=[...new Set([...(process.env.PATH??'').split(delimiter).filter(isAbsolute),...COMMON_HOME_DIRS.map(d=>join(homedir(),...d)),...(config.dirs??[]).map(d=>join(homedir(),...d)),...(process.platform==='win32'?[join(homedir(),'AppData','Roaming','npm'),join(homedir(),'.grok','bin')]:['/usr/local/bin','/opt/homebrew/bin',...await nvmDirs()])])];
+  const dirs=[...new Set([...(process.env.PATH??'').split(delimiter).filter(isAbsolute),...COMMON_HOME_DIRS.map(d=>join(homedir(),...d)),...(config.dirs??[]).map(d=>join(homedir(),...d)),...(provider==='devin'&&process.platform==='win32'&&process.env.LOCALAPPDATA&&isAbsolute(process.env.LOCALAPPDATA)?[join(process.env.LOCALAPPDATA,'devin','cli','bin'),join(process.env.LOCALAPPDATA,'devin','bin')]:[]),...(process.platform==='win32'?[join(homedir(),'AppData','Roaming','npm'),join(homedir(),'.grok','bin')]:['/usr/local/bin','/opt/homebrew/bin',...await nvmDirs()])])];
   let nodeExecutable:string|undefined=isSea()?undefined:process.execPath;
   if(process.platform==='win32'&&!nodeExecutable)for(const dir of dirs){
     try {const candidate=join(dir,'node.exe');const result=await exec(candidate,['--version'],{timeout:5000,maxBuffer:1024,windowsHide:true});if(/^v\d+\.\d+\.\d+\s*$/.test(result.stdout)){nodeExecutable=candidate;break;}}catch{/* An npm CLI requires a real Node executable, not the AgentFleet SEA binary. */}
@@ -143,7 +145,7 @@ export async function assertAcpUnoccupied(provider:AcpProviderId,owned:Set<numbe
   const probesAtScan=new Set(detectionProcesses.get(provider));
   const rows=await inspection.rows();
   const probes=ownedProcessTree(rows,new Set([...probesAtScan,...(detectionProcesses.get(provider)??[])]));
-  const ownedTree=provider==='cursor'?ownedProcessTree(rows,new Set([...ownedAtScan,...owned,...probes])):new Set([...owned,...probes]);
+  const ownedTree=(provider==='cursor'||provider==='devin'||provider==='antigravity')?ownedProcessTree(rows,new Set([...ownedAtScan,...owned,...probes])):new Set([...owned,...probes]);
   const retained=provider==='cursor'?cursorWorkers(owned):undefined;
   if(retained)for(const [pid,record] of retained){
     const row=rows.find(r=>r.pid===pid);

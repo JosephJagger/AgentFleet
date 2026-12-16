@@ -1,4 +1,7 @@
+import { assertUniqueTitle } from "./session-title.js";
+import { rpcEnvelope } from "./rpc-envelope.js";
 import { recoverCodexAccountReads } from "./codex-account-read.js";
+import type { AntigravitySettings } from "./antigravity-settings.js";
 import type {CursorSettings} from "./cursor-settings.js";
 import { sshAccess } from "./ssh-access.js";
 import {preferenceInstructions} from './voice-preference-rules.js';
@@ -7,7 +10,7 @@ import {discoverCodexDaemon, CodexDaemonTransport} from './daemon-transport.js';
 import { serializePanelToolResult } from "./panel-voice-tools.js";
 import { readConversation, type ConversationPage } from "./conversation-history.js";
 import { WorkspaceTerminals } from "./workspace-terminals.js";
-import { parseRealtimeVoice } from "./voice-options.js";
+import { parseRealtimeVoice, usesAccountVoiceSettings } from "./voice-options.js";
 import { PANEL_VOICE_TOOL, PANEL_VOICE_INSTRUCTIONS, PANEL_REALTIME_PROMPT } from "./panel-voice-tools.js";
 import { voiceErrorCode } from "./voice-errors.js";
 import { projectWorkspaceFiles } from "./project-workspace-files.js";
@@ -41,7 +44,7 @@ import { resolveCodexExecutable } from "./service.js";
 import { codexNetworkEnvironment } from "./system-proxy.js";
 import { verifySessionCwd } from "./projects.js";
 import { requestedPermissions, threadPermissionParams, turnPermissionPolicy, type PermissionProfile } from "./permissions.js";
-import { parseModels, readObservedSettings, turnSettingsParams, type CodexCatalog, type CodexSettings, type CodexObservedSettings } from "./codex-settings.js";
+import { parseModels, readObservedSettings, supportsNativeSettingsV2, turnSettingsParams, type CodexCatalog, type CodexSettings, type CodexObservedSettings } from "./codex-settings.js";
 import type { GrokSettings } from "./acp-updates.js";
 import {
   canonicalJson,
@@ -56,9 +59,10 @@ import {
 } from "./util.js";
 
 const APP_SERVER_METHODS = new Set([
+  "modelProvider/list", "modelProvider/default/set", "modelProvider/config/write",
   "account/bedrock/discover", "account/bedrock/setup",
   "externalAgentConfig/detect", "externalAgentConfig/import", "externalAgentConfig/import/readHistories", "windowsSandbox/setupStart",
-  "thread/realtime/listVoices", "plugin/search", "account/gatewayOAuth/read", "remoteControl/status/read", "thread/realtime/start", "thread/realtime/stop", "thread/realtime/appendText",
+  "account/voiceSettings/read", "thread/realtime/listVoices", "plugin/search", "account/gatewayOAuth/read", "remoteControl/status/read", "thread/realtime/start", "thread/realtime/stop", "thread/realtime/appendText",
   "initialize",
   "model/list",
   "collaborationMode/list",
@@ -140,11 +144,13 @@ export interface AppServerCallbacks {
   onEvents?(events: AppEvent[], appServerEpoch: string): Promise<void>;
   onVolatile(event: VolatileAppEvent, appServerEpoch: string): void;
   onApproval(approval: ApprovalRecord): Promise<void>;
-  onApprovalResolved(nativeRequestId: JsonId, appServerEpoch: string): Promise<void>;
+  onApprovalResolved(nativeRequestId: JsonId, appServerEpoch: string, resolution?: "expired"): Promise<void>;
   onExit(appServerEpoch: string, detail: string): Promise<void>;
+  onWriterReleased?(): void;
   onThreadExit?(threadId: string, appServerEpoch: string, detail: string): Promise<void>;
   onCatalogChanged?(appServerEpoch: string): void;
   onQuotaChanged?(): void;
+  onModelsChanged?(appServerEpoch: string): void;
   onVoiceWriter?(threadId:string,pid:number,settings?: CodexObservedSettings): Promise<void>;
 }
 
@@ -184,7 +190,7 @@ export interface ThreadHistoryItem {
   item: Record<string, unknown> | null;
 }
 
-export interface ThreadHistoryPage { items: ThreadHistoryItem[]; nextCursor: string | null; order?: Array<{itemId:string;index:number;occurredAt?:string}>; }
+export interface ThreadHistoryPage { bytesRead?: number; pageSize?: number; items: ThreadHistoryItem[]; nextCursor: string | null; order?: Array<{itemId:string;index:number;occurredAt?:string}>; }
 
 export interface ThreadHistorySnapshot {
   rolloutPath?: string;
@@ -206,17 +212,22 @@ export interface ThreadResumeResult extends ThreadStartResult {
 /** The small, allow-listed App Server surface used by the runtime. */
 export interface AppServerClient {
   getProcessId?(): number | undefined;
+  readAccountVoice?(): Promise<{ voice: string }>;
   startVoice?(thread: ManagedThread, sdp: string, voice?: string, preferences?: string): Promise<void>;
   updateVoicePreferences?(threadId:string,preferences:string,requestId:string):Promise<void>;
   stopVoice?(threadId: string): Promise<void>;
   manageHostCodex?(request: unknown, mutationId: string): Promise<CodexOperationResult>;
   manageGrok?(thread: ManagedThread, project: ProjectRecord, request: unknown): Promise<import("./grok-operations.js").GrokOperationResult>;
   manageCodex?(thread: ManagedThread, request: unknown, mutationId: string): Promise<CodexOperationResult>;
+  withAntigravityUpdate?(work:()=>Promise<Record<string,unknown>>):Promise<Record<string,unknown>>;
   refreshManagedGrok?(): Promise<void>;
   refreshManagedClaude?(): Promise<void>;
   getAgentRuntimes?(): Record<string, unknown>;
+  hasActiveNativeWork?(): boolean;
   refreshQuota?(): Promise<void>;
-  refreshCodexCatalog?(): Promise<void>;
+  refreshCodexCatalog?(modelsOnly?: boolean): Promise<void>;
+  refreshProviderModels?(provider:'cursor'|'antigravity'):Promise<string>;
+  retryAdditionalDiscovery?():Promise<void>;
   getQuotaSnapshot?(): Record<string, unknown> | undefined;
   previewDeletion?(thread:ManagedThread,project:ProjectRecord):Promise<DeletionPreview>;
   deleteThread?(thread:ManagedThread,project:ProjectRecord,preview:DeletionPreview):Promise<void>;
@@ -228,16 +239,18 @@ export interface AppServerClient {
   readonly appServerEpoch: string;
   start(): Promise<void>;
   stop(): Promise<void>;
-  createThread(project: ProjectRecord, profile?: PermissionProfile, name?: string, settings?:import("./acp-updates.js").GrokSettings): Promise<ThreadStartResult>;
+  createThread(project: ProjectRecord, profile?: PermissionProfile, name?: string, settings?: GrokSettings | AntigravitySettings): Promise<ThreadStartResult>;
+  listProjectDirectories?(): Promise<Array<{provider: import("./provider-catalog.js").ProviderId; cwd: string}>>;
   listThreads(): Promise<DiscoveredThreadSummary[]>;
   listThreadPage?(cursor: string | null, options?: { useStateDbOnly: boolean }): Promise<ThreadListPage>;
   readThread(threadId: string, metadataOnly?: boolean): Promise<ThreadHistorySnapshot>;
   readConversation?(threadId:string,cursor:string|null):Promise<ConversationPage>;
   readNativeSubagents?(threadId: string, project: ProjectRecord, cwd: string, childId?: string, cursor?: string | null): Promise<NativeSubagentsPage>;
-  readHistoryPage?(threadId: string, cursor: string | null): Promise<ThreadHistoryPage>;
+  readHistoryPage?(threadId: string, cursor: string | null, pageSize?: number): Promise<ThreadHistoryPage>;
   readTurnOutcome?(threadId: string, turnId: string): Promise<{ cwd: string; status: string } | null>;
   resumeThread(threadId: string, project: ProjectRecord, sessionCwd?: string, profile?: PermissionProfile, metadataOnly?: boolean, realtime?: boolean): Promise<ThreadResumeResult>;
   unsubscribeThread(threadId: string): Promise<void>;
+  needsThreadResume?(threadId: string): boolean;
   releaseWriter?(): Promise<void>;
   releaseIdleWriters?(): Promise<void>;
   startTurn(
@@ -245,7 +258,7 @@ export interface AppServerClient {
     project: ProjectRecord,
     prompt: string,
     clientUserMessageId?: string,
-    settings?: CodexSettings | GrokSettings | CursorSettings,
+    settings?: CodexSettings | GrokSettings | CursorSettings | AntigravitySettings,
     images?: string[],
     extras?: TurnExtras,
   ): Promise<TurnStartResult>;
@@ -259,7 +272,7 @@ export interface AppServerClient {
   ): Promise<TurnStartResult>;
   interruptTurn(threadId: string, turnId: string): Promise<Record<string, unknown>>;
   stopBackgroundTerminals?(thread: ManagedThread, project: ProjectRecord): Promise<void>;
-  respondApproval(approval: ApprovalRecord, decision: "accept" | "decline" | "cancel"): Promise<void>;
+  respondApproval(approval: ApprovalRecord, decision: "accept" | "decline" | "cancel", assistedAuto?: boolean): Promise<void>;
   respondInput?(request: ApprovalRecord, answers: InputAnswers): Promise<void>;
 }
 
@@ -457,11 +470,25 @@ export class CodexAppServer implements AppServerClient {
   private daemonRequests: Array<{line:string;turnId:string}> = [];
   private nextRequestId = 1;
   private initialized = false;
+  private nativeSettingsV2 = false;
+  private accountVoiceSettings = false;
   private codexCatalog: CodexCatalog = { models: [], modes: [], fetchedAt: nowIso(), error: "尚未读取模型列表" };
-  getCodexCatalog(): CodexCatalog { return { ...structuredClone(this.codexCatalog), imageInput: true, fileInput: true }; }
+  getCodexCatalog(): CodexCatalog { return { ...structuredClone(this.codexCatalog), imageInput: true, fileInput: true, ...(this.nativeSettingsV2 ? { nativeSettingsV2: true } : {}) }; }
   private stopping = false;
   private readonly workspaceTerminals = new WorkspaceTerminals();
   private pending = new Map<JsonId, PendingRpc>();
+  private oversizedHistoryRetryAt = new Map<string, number>();
+  private historyPageSizes = new Map<string, number>();
+  private historyResponseBytes = new WeakMap<object, number>();
+  private historyTraffic = { requests: 0, bytes: 0, oversized: 0, loggedAt: 0 };
+  private recordHistoryTraffic(bytes: number, oversized: boolean): void {
+    this.historyTraffic.requests++; this.historyTraffic.bytes += bytes;
+    if (oversized) this.historyTraffic.oversized++;
+    if (Date.now() - this.historyTraffic.loggedAt >= 60_000) {
+      console.info("native_history_read", JSON.stringify({ ...this.historyTraffic, loggedAt: undefined }));
+      this.historyTraffic.loggedAt = Date.now();
+    }
+  }
   private approvalTimers = new Map<string, NodeJS.Timeout>();
   private inputRegistrations = new Map<JsonId, Promise<void>>();
   private requestApprovals = new Map<JsonId, string>();
@@ -481,6 +508,7 @@ export class CodexAppServer implements AppServerClient {
   }
 
   getProcessId() { return this.child?.pid; }
+  needsThreadResume() { return this.stopping || this.exitHandled; }
 
   private quota: Record<string, unknown> | undefined;
   private quotaPending = false;
@@ -505,7 +533,7 @@ export class CodexAppServer implements AppServerClient {
       const endpoint=await discoverCodexDaemon(this.connectionOptions.daemonThreadId,this.environment);
       if(!endpoint)throw new AgentError("THREAD_WRITER_BUSY","未找到可安全连接的同账户 Codex 后台；未发送任务，原生会话保持不变");
       this.daemon=await CodexDaemonTransport.connect(endpoint,{
-        onMessage:line=>{void this.handleLine(line).catch(()=>this.daemon?.close());},
+        onMessage:line=>this.receiveLine(line),
         onClose:()=>this.handleExit("native daemon connection closed"),
       });
     } else {
@@ -520,7 +548,7 @@ export class CodexAppServer implements AppServerClient {
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    lines.on("line", (line) => void this.handleLine(line));
+    lines.on("line", (line) => this.receiveLine(line));
     // stderr can contain user or tool content. Drain it, but never relay or persist it.
     child.stderr.on("data", () => undefined);
     child.once("error", (error) => this.handleExit(`spawn failed: ${error.message}`));
@@ -548,6 +576,9 @@ export class CodexAppServer implements AppServerClient {
         `app-server platform ${String(initialized.platformOs)} does not match host ${expectedPlatform}`,
       );
     }
+    this.nativeSettingsV2 = supportsNativeSettingsV2(initialized.userAgent);
+    this.accountVoiceSettings = typeof initialized.userAgent === "string" &&
+      initialized.userAgent.split(/[\s/;)]+/).some(usesAccountVoiceSettings);
     await this.writeLine({ method: "initialized" });
     this.initialized = true;
     const extraRoots = this.callbacks.getExtraSkillRoots?.() ?? [];
@@ -555,7 +586,7 @@ export class CodexAppServer implements AppServerClient {
     await this.refreshCodexCatalog();
   }
 
-  async refreshCodexCatalog(): Promise<void> {
+  async refreshCodexCatalog(modelsOnly = false): Promise<void> {
     try {
       const models = new Map<string, CodexCatalog["models"][number]>();
       let cursor: string | null = null;
@@ -567,11 +598,16 @@ export class CodexAppServer implements AppServerClient {
         if (cursor && (seen.has(cursor) || seen.size >= 5 || models.size > 500)) throw new AgentError("CODEX_CATALOG_INVALID", "Model pagination exceeded its safety bound");
         if (cursor) seen.add(cursor);
       } while (cursor);
+      if (!models.size) throw new AgentError("CODEX_CATALOG_EMPTY", "Host returned an empty model list");
       let modes: string[] = [];
       try {
         const raw = resultObject(await this.request("collaborationMode/list", {}), "collaborationMode/list");
         if (Array.isArray(raw.data)) modes = [...new Set(raw.data.filter(isRecord).map((item) => item.mode).filter((mode): mode is string => mode === "default" || mode === "plan"))];
       } catch { /* Experimental mode support is independently optional. */ }
+      if (modelsOnly) {
+        this.codexCatalog = { models: [...models.values()], modes, plugins: this.codexCatalog.plugins ?? [], pluginSkills: this.codexCatalog.pluginSkills ?? [], fetchedAt: nowIso() };
+        return;
+      }
       const plugins: NonNullable<CodexCatalog["plugins"]> = [];
       const pluginSkills: NonNullable<CodexCatalog["pluginSkills"]> = [];
       try {
@@ -643,13 +679,21 @@ export class CodexAppServer implements AppServerClient {
     return raw.contents;
   }
 
+  private managedThreadConfig(project: ProjectRecord, profile: PermissionProfile) {
+    const policy = threadPermissionParams(project.root, profile);
+    return {
+      ...policy,
+      config: { ...policy.config, ...(this.nativeSettingsV2 ? { "features.default_mode_request_user_input": true } : {}) },
+    };
+  }
+
   async createThread(project: ProjectRecord, profile: PermissionProfile = "project", name?: string): Promise<ThreadStartResult> {
     this.assertInitialized();
     const fleetHosts = await sshAccess.instructions();
     const raw = resultObject(
       await this.request("thread/start", {
         cwd: project.root,
-        ...threadPermissionParams(project.root, profile),
+        ...this.managedThreadConfig(project, profile),
         serviceName: "agentfleet",
         ephemeral: false,
         threadSource: "agentfleet",
@@ -725,8 +769,10 @@ export class CodexAppServer implements AppServerClient {
     if (before.executionState !== "idle") throw new AgentError("THREAD_BUSY", "Native thread must be idle");
     const threadId = thread.nativeThreadId;
     if (action === "rename") {
+      if (!name) throw new AgentError("INVALID_THREAD_NAME", "请输入新标题");
       const nativeName = safeText(resultObject(metadata.thread, "thread").name, 200)?.text?.trim();
       if (expectedTitle !== undefined && nativeName && nativeName !== expectedTitle) throw new AgentError("THREAD_NAME_CONFLICT", "宿主机标题已经改变，请刷新会话后重试；本次没有覆盖新标题");
+      assertUniqueTitle(await this.listThreads(), threadId, name);
       await this.request("thread/name/set", { threadId, name });
       return { title: name };
     }
@@ -774,14 +820,14 @@ export class CodexAppServer implements AppServerClient {
     this.assertInitialized();
     const request = parseHostCodexOperation(value);
     const result = await executeCodexOperation(request, "", mutationId, (method, params) => this.request(method, params), async () => { await this.refreshQuota(); this.callbacks.onQuotaChanged?.(); });
-    if (/^(plugin\.|marketplace\.)/.test(request.operation)) this.callbacks.onCatalogChanged?.(this.appServerEpoch);
+    if (/^(plugin\.|marketplace\.)/.test(request.operation) || ["providers.default", "providers.save"].includes(request.operation)) this.callbacks.onCatalogChanged?.(this.appServerEpoch);
     return result;
   }
 
   async manageCodex(thread: ManagedThread, value: unknown, mutationId: string): Promise<CodexOperationResult> {
     this.assertInitialized();
     const request = parseCodexOperation(value);
-    if ((request.operation.startsWith("skills.roots.") || request.operation.startsWith("migration.") || request.operation.startsWith("bedrock.") || request.operation.startsWith("experiments.") || request.operation === "windows.setup")) throw new AgentError("HOST_OPERATION_REQUIRED", "请在主机或设置页面管理此主机能力");
+    if ((request.operation.startsWith("providers.") || request.operation.startsWith("skills.roots.") || request.operation.startsWith("migration.") || request.operation.startsWith("bedrock.") || request.operation.startsWith("experiments.") || request.operation === "windows.setup")) throw new AgentError("HOST_OPERATION_REQUIRED", "请在主机或设置页面管理此主机能力");
     if (request.operation === "turn.settings" && ["model", "effort", "serviceTier"].some(key => key in request.arguments)) {
       const modelId = request.arguments.model ?? thread.observedSettings?.model ?? thread.acceptedSettings?.model;
       const model = this.codexCatalog.models.find(item => item.model === modelId);
@@ -895,10 +941,22 @@ export class CodexAppServer implements AppServerClient {
 
   async readThread(threadId: string, metadataOnly = false): Promise<ThreadHistorySnapshot> {
     this.assertInitialized();
-    const raw = resultObject(
-      await this.request("thread/read", { threadId, includeTurns: !metadataOnly }),
-      "thread/read",
-    );
+    if (!metadataOnly && (this.oversizedHistoryRetryAt.get(threadId) ?? 0) > Date.now()) {
+      throw new AgentError("APP_SERVER_RESPONSE_TOO_LARGE", "该会话完整历史过大，稍后重试；主机连接和原生任务不受影响");
+    }
+    let raw: Record<string, unknown>;
+    try {
+      raw = resultObject(await this.request("thread/read", { threadId, includeTurns: !metadataOnly }), "thread/read");
+      if (!metadataOnly) this.oversizedHistoryRetryAt.delete(threadId);
+    } catch (error) {
+      if (!metadataOnly && error instanceof AgentError && error.code === "APP_SERVER_RESPONSE_TOO_LARGE") {
+        console.warn(`Codex legacy history exceeds the response limit; deferring thread ${threadId}`);
+        // Avoid repeatedly downloading the same giant legacy history during background discovery.
+        if (this.oversizedHistoryRetryAt.size >= 1000) this.oversizedHistoryRetryAt.delete(this.oversizedHistoryRetryAt.keys().next().value!);
+        this.oversizedHistoryRetryAt.set(threadId, Date.now() + 5 * 60_000);
+      }
+      throw error;
+    }
     const snapshot = historySnapshot(raw.thread, "thread/read");
     if (snapshot.nativeThreadId !== threadId) {
       throw new AgentError("THREAD_ID_MISMATCH", "thread/read returned a different thread id");
@@ -909,7 +967,7 @@ export class CodexAppServer implements AppServerClient {
         for (const value of turn.items) {
           if (!isRecord(value) || value.type !== "imageGeneration") continue;
           const entry = snapshot.items.find(item => item.nativeTurnId === turn.id && item.nativeItemId === value.id);
-          if (entry) entry.item = await resolveGeneratedImage(value, threadId, this.environment);
+          if (entry) entry.item = await resolveGeneratedImage(value, threadId, this.environment, true);
         }
       }
     }
@@ -935,17 +993,44 @@ export class CodexAppServer implements AppServerClient {
     return readCodexSubagents((method, params) => this.request(method, params), threadId, cwd, childId, cursor);
   }
 
-  async readHistoryPage(threadId: string, cursor: string | null): Promise<ThreadHistoryPage> {
+  async readHistoryPage(threadId: string, cursor: string | null, pageSize?: number): Promise<ThreadHistoryPage> {
     this.assertInitialized();
-    const raw = resultObject(await this.request("thread/items/list", {threadId,cursor,limit:100,sortDirection:"asc"}),"thread/items/list");
+    let limit = this.historyPageSizes.get(threadId) ?? (Number.isInteger(pageSize) && pageSize! >= 1 && pageSize! <= 100 ? pageSize! : 100);
+    let raw: Record<string, unknown>;
+    for (;;) {
+      try {
+        raw = resultObject(await this.request("thread/items/list", {threadId,cursor,limit,sortDirection:"asc"}),"thread/items/list");
+        break;
+      } catch (error) {
+        if (!(error instanceof AgentError) || error.code !== "APP_SERVER_RESPONSE_TOO_LARGE" || limit === 1) throw error;
+        limit = Math.max(1, Math.floor(limit / 5));
+        if (this.historyPageSizes.size >= 1000) this.historyPageSizes.delete(this.historyPageSizes.keys().next().value!);
+        this.historyPageSizes.set(threadId, limit);
+      }
+    }
     if (!Array.isArray(raw.data) || raw.data.length > 100 || (raw.nextCursor != null && (typeof raw.nextCursor !== "string" || !raw.nextCursor || raw.nextCursor.length > 8192))) throw new AgentError("HISTORY_PAGE_INVALID","Invalid native history page");
     const items: ThreadHistoryItem[] = [];
     for (const entry of raw.data) {
       if (!isRecord(entry) || !isRecord(entry.item)) throw new AgentError("HISTORY_PAGE_INVALID","Invalid native history item");
-      items.push({nativeTurnId:requireString(entry.turnId,"turnId",{maxLength:256}),nativeItemId:requireString(entry.item.id,"item.id",{maxLength:256}),item:entry.item.type === "imageGeneration" ? await resolveGeneratedImage(entry.item, threadId, this.environment) : sanitizeThreadItem(entry.item)});
+      items.push({nativeTurnId:requireString(entry.turnId,"turnId",{maxLength:256}),nativeItemId:requireString(entry.item.id,"item.id",{maxLength:256}),item:entry.item.type === "imageGeneration" ? await resolveGeneratedImage(entry.item, threadId, this.environment, true) : sanitizeThreadItem(entry.item)});
     }
     if (raw.nextCursor && (raw.nextCursor === cursor || items.length === 0)) throw new AgentError("HISTORY_CURSOR_STALLED","Native history cursor did not advance");
-    return {items,nextCursor:typeof raw.nextCursor === "string" ? raw.nextCursor : null};
+    const bytesRead = this.historyResponseBytes.get(raw) ?? Buffer.byteLength(JSON.stringify(raw));
+    // Learn a smaller next page before hitting the hard transport ceiling.
+    if (bytesRead > 8 * 1024 * 1024 && limit > 1) limit = Math.max(1, Math.floor(limit * (4 * 1024 * 1024) / bytesRead));
+    this.historyPageSizes.set(threadId, limit);
+    if (this.historyPageSizes.size > 1000) this.historyPageSizes.delete(this.historyPageSizes.keys().next().value!);
+    return {items,nextCursor:typeof raw.nextCursor === "string" ? raw.nextCursor : null,bytesRead,pageSize:limit};
+  }
+
+  async readAccountVoice(): Promise<{ voice: string }> {
+    if (!this.accountVoiceSettings) throw new AgentError("VOICE_ACCOUNT_UNSUPPORTED", "此 Codex 版本没有账号音色接口");
+    const response = resultObject(await this.request("account/voiceSettings/read", null), "account voice settings");
+    const voice = response.selected;
+    if (typeof voice !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(voice)) {
+      throw new AgentError("VOICE_ACCOUNT_UNAVAILABLE", "暂时无法确认账号音色");
+    }
+    return { voice };
   }
 
   private panelThreadId?: string;
@@ -976,11 +1061,11 @@ export class CodexAppServer implements AppServerClient {
   }
   async reportPanelVoice(threadId:string,text:string) {if(threadId!==this.panelThreadId)throw new AgentError("VOICE_FENCED","Wrong coordinator");await this.request("thread/realtime/appendText",{threadId,text:text.slice(0,10000)});}
   async startVoice(thread: ManagedThread, sdp: string, voice?: string, preferences?:string): Promise<void> {
-    const selectedVoice = parseRealtimeVoice(voice);
+    const voiceParams = this.accountVoiceSettings ? {} : { voice: parseRealtimeVoice(voice) };
     if (!thread.realtimeSessionId || this.voiceIds.has(thread.nativeThreadId)) throw new AgentError("VOICE_BUSY", "Native voice is already active");
     this.voiceIds.set(thread.nativeThreadId, thread.realtimeSessionId);
     try {
-      await this.request("thread/realtime/start", { threadId:thread.nativeThreadId, outputModality:"audio", version:"v3", voice:selectedVoice, realtimeSessionId:thread.realtimeSessionId, prompt:(this.panelThreadId===thread.nativeThreadId ? PANEL_REALTIME_PROMPT : "You are the realtime voice interface for the current Codex project. For requests to inspect project status, read files, run commands, modify code, or perform any project task, use the native delegation mechanism to delegate to the client Codex agent. A verbal promise is not execution. Do not claim a task is running or completed until the backend reports that state. Relay backend results accurately, including failures. If the project or task is ambiguous, ask a short clarification. Keep conversation concise and use the user’s language. Manage saved preferences in Settings > Long-term preferences; never promise they are saved without a backend receipt.")+preferenceInstructions(preferences), includeStartupContext:false, flushTranscriptTailOnSessionEnd:false, transport:{type:"webrtc",sdp} });
+      await this.request("thread/realtime/start", { threadId:thread.nativeThreadId, outputModality:"audio", version:"v3", ...voiceParams, realtimeSessionId:thread.realtimeSessionId, prompt:(this.panelThreadId===thread.nativeThreadId ? PANEL_REALTIME_PROMPT : "You are the realtime voice interface for the current Codex project. For requests to inspect project status, read files, run commands, modify code, or perform any project task, use the native delegation mechanism to delegate to the client Codex agent. A verbal promise is not execution. Do not claim a task is running or completed until the backend reports that state. Relay backend results accurately, including failures. If the project or task is ambiguous, ask a short clarification. Keep conversation concise and use the user’s language. Manage saved preferences in Settings > Long-term preferences; never promise they are saved without a backend receipt.")+preferenceInstructions(preferences), includeStartupContext:false, flushTranscriptTailOnSessionEnd:false, transport:{type:"webrtc",sdp} });
     } catch (error) { await this.stopVoice(thread.nativeThreadId); throw error; }
   }
   private preferenceReceipts=new Map<string,string>();
@@ -1015,13 +1100,18 @@ export class CodexAppServer implements AppServerClient {
     if (before.executionState !== "idle") {
       throw new AgentError("THREAD_BUSY", "thread is active or its runtime state cannot be proven idle");
     }
+    const policy = metadataOnly || realtime ? threadPermissionParams(project.root, profile) : this.managedThreadConfig(project, profile);
     const raw = resultObject(
       await this.request("thread/resume", {
         threadId,
         excludeTurns: true,
         cwd,
-        ...threadPermissionParams(project.root, profile),
-        ...(metadataOnly || realtime ? { config: { ...threadPermissionParams(project.root,profile).config, ...(metadataOnly ? { "features.goals": false } : {}), ...(realtime ? { "features.realtime_conversation": true } : {}) } } : {}),
+        ...policy,
+        config: {
+          ...policy.config,
+          ...(metadataOnly ? { "features.goals": false } : {}),
+          ...(realtime ? { "features.realtime_conversation": true } : {}),
+        },
       }),
       "thread/resume",
     );
@@ -1126,6 +1216,7 @@ export class CodexAppServer implements AppServerClient {
     if (thread.appServerEpoch !== this.appServerEpoch || !thread.policyVerified) {
       throw new AgentError("THREAD_READ_ONLY", "thread policy or app-server ownership cannot be proven");
     }
+    if (settings?.approvalsReviewer !== undefined && !this.nativeSettingsV2) throw new AgentError("CODEX_SETTINGS_INVALID", "当前执行连接尚未验证自动审核设置，请刷新主机配置");
     const cwd = await verifySessionCwd(project, thread.sessionCwd ?? project.root);
     if(this.daemon){
       const current=await this.readThread(thread.nativeThreadId,true);
@@ -1141,15 +1232,15 @@ export class CodexAppServer implements AppServerClient {
         // Runtime validates settings against the long-lived catalog connection
         // before selecting this disposable writer. A writer-local model/list can
         // be temporarily unavailable even though turn/start accepts that model.
-        ...turnSettingsParams(settings),
-        ...nativeCollaborationContext(),
+        ...turnSettingsParams(settings, this.nativeSettingsV2),
+        ...nativeCollaborationContext(this.nativeSettingsV2),
         threadId: thread.nativeThreadId,
         ...(clientUserMessageId === undefined ? {} : { clientUserMessageId }),
         input: this.imageInputs(prompt, images, settings?.model ?? thread.observedSettings?.model, extras),
         ...(extras?.outputSchema ? { outputSchema: extras.outputSchema } : {}),
         cwd,
         approvalPolicy: thread.permissionProfile === "full" ? "never" : "on-request",
-        approvalsReviewer: "user",
+        approvalsReviewer: settings?.approvalsReviewer ?? "user",
         sandboxPolicy: turnPermissionPolicy(project.root, thread.permissionProfile ?? "project"),
       }),
       "turn/start",
@@ -1188,7 +1279,7 @@ export class CodexAppServer implements AppServerClient {
       await this.request("turn/steer", {
         threadId: thread.nativeThreadId,
         expectedTurnId: turnId,
-        ...nativeCollaborationContext(),
+        ...nativeCollaborationContext(this.nativeSettingsV2),
         input: this.imageInputs(prompt, images, thread.acceptedSettings?.model ?? thread.observedSettings?.model, extras),
         clientUserMessageId: clientUserMessageId ?? null,
       }),
@@ -1263,7 +1354,7 @@ export class CodexAppServer implements AppServerClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new AgentError("APP_SERVER_TIMEOUT", `${method} did not respond in time`));
-      }, method === "command/exec" && params?.processId ? 130_000 : method === "mcpServer/oauth/login" ? 150_000 : method === "initialize" ? 15_000 : ["model/list", "collaborationMode/list"].includes(method) ? 5_000 : ["account/read", "account/rateLimits/read", "config/read", "skills/list", "hooks/list", "mcpServerStatus/list", "app/list", "plugin/list", "plugin/read", "plugin/skill/read", "permissionProfile/list", "experimentalFeature/list", "thread/goal/get", "thread/backgroundTerminals/list"].includes(method) ? 15_000 : 60_000);
+      }, method === "command/exec" && params?.processId ? 130_000 : method === "mcpServer/oauth/login" ? 150_000 : method === "initialize" ? 15_000 : method === "model/list" ? 20_000 : method === "collaborationMode/list" ? 5_000 : method === "account/voiceSettings/read" ? 8_000 : ["account/read", "account/rateLimits/read", "config/read", "skills/list", "hooks/list", "mcpServerStatus/list", "app/list", "plugin/list", "plugin/read", "plugin/skill/read", "permissionProfile/list", "experimentalFeature/list", "thread/goal/get", "thread/backgroundTerminals/list"].includes(method) ? 15_000 : 60_000);
       this.pending.set(id, { method, resolve, reject, timer });
     });
     try {
@@ -1289,8 +1380,33 @@ export class CodexAppServer implements AppServerClient {
     });
   }
 
+  private receiveLine(line: string): void {
+    // EventEmitter ignores returned promises. Never let a malformed response or
+    // callback failure terminate the whole host worker (including other providers).
+    void this.handleLine(line).catch(async () => {
+      console.warn("Codex app-server message handling failed; host connection retained");
+      try { await this.callbacks.onEvent({ type: "app_server.protocol_error", payload: { reason: "message_handler_failed" } }, this.appServerEpoch); } catch { /* Reporting must not become another unhandled rejection. */ }
+    });
+  }
+
   private async handleLine(line: string): Promise<void> {
-    if (Buffer.byteLength(line, "utf8") > 64 * 1024 * 1024) throw new AgentError("APP_SERVER_RESPONSE_TOO_LARGE", "会话历史超过读取上限，请减少单次历史范围");
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    if (lineBytes > 64 * 1024 * 1024) {
+      const envelope = rpcEnvelope(line);
+      if (envelope?.id !== undefined && envelope.method === undefined) {
+        const pending = this.pending.get(envelope.id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pending.delete(envelope.id);
+          console.warn(`Codex RPC response exceeds 64 MiB: ${pending.method}; bytes=${Buffer.byteLength(line, "utf8")}`);
+          if (["thread/items/list","thread/turns/list","thread/read"].includes(pending.method)) this.recordHistoryTraffic(lineBytes, true);
+          pending.reject(new AgentError("APP_SERVER_RESPONSE_TOO_LARGE", "会话历史超过读取上限，请减少单次历史范围"));
+        }
+      } else {
+        await this.callbacks.onEvent({ type: "app_server.protocol_error", payload: { reason: "message_too_large" } }, this.appServerEpoch);
+      }
+      return;
+    }
     let message: unknown;
     try {
       message = JSON.parse(line) as unknown;
@@ -1300,6 +1416,11 @@ export class CodexAppServer implements AppServerClient {
     }
     if (!isRecord(message)) return;
     if ((typeof message.id === "string" || typeof message.id === "number") && typeof message.method !== "string") {
+      const request = this.pending.get(message.id);
+      if (request && ["thread/items/list","thread/turns/list","thread/read"].includes(request.method)) {
+        this.recordHistoryTraffic(lineBytes, false);
+        if (isRecord(message.result)) this.historyResponseBytes.set(message.result, lineBytes);
+      }
       this.handleResponse(message);
       return;
     }
@@ -1744,6 +1865,7 @@ export class CodexAppServer implements AppServerClient {
     for (const timer of this.approvalTimers.values()) clearTimeout(timer);
     this.approvalTimers.clear();
     this.requestApprovals.clear();
-    if (!this.stopping) void summariesFlushed.then(() => this.callbacks.onExit(this.appServerEpoch, redact(errorMessage(detail))));
+    if (this.stopping) this.callbacks.onWriterReleased?.();
+    else void summariesFlushed.then(() => this.callbacks.onExit(this.appServerEpoch, redact(errorMessage(detail))));
   }
 }

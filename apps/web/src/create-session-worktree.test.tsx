@@ -7,7 +7,7 @@ import type { Machine, Project, WorktreeOverview } from "./lib/types";
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 it("new-session worktrees carry the entered branch, source and explicit setup choice; reopening resets the draft", async () => {
   const project = { id: "p", machineId: "m", alias: "repo", pathHint: "/repo", provider: "claude" } as Project;
-  const machine = { id: "m", name: "B52H", reachability: "live", compatibility: "compatible", identity: "paired", projects: [project] } as Machine;
+  const machine = { id: "m", name: "DEMO-03", reachability: "live", compatibility: "compatible", identity: "paired", projects: [project] } as Machine;
   vi.spyOn(api, "projects").mockResolvedValue({ items: [project], nextCursor: null } as never);
   vi.spyOn(api, "worktrees").mockResolvedValue({ branches: ["main", "develop"], current: "main", setupScript: true, customBranchNames: true } as WorktreeOverview);
   const create = vi.fn().mockResolvedValue(undefined);

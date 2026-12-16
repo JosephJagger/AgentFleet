@@ -58,7 +58,14 @@ export async function openGeneratedArtifact(threadId: string, itemId: string, en
 }
 
 /** Small images are cached for offline viewing. Larger originals are streamed on demand. */
-export async function resolveGeneratedImage(value: Record<string, unknown>, threadId: string, environment: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
+export async function resolveGeneratedImage(value: Record<string, unknown>, threadId: string, environment: NodeJS.ProcessEnv, preferReference = false): Promise<Record<string, unknown>> {
+  if (preferReference && value.status === "completed" && typeof value.id === "string") {
+    try {
+      const artifact = await openGeneratedArtifact(threadId, value.id, environment, value.savedPath);
+      try { return { type: "imageGeneration", id: value.id, status: "completed", imageState: "streamed", imageBytes: artifact.size, imageMime: artifact.mime, content: [] }; }
+      finally { await artifact.file.close(); }
+    } catch { /* Inline-only historical images retain the existing delivery path. */ }
+  }
   const item = generatedImageItem(value);
   if (item.imageState !== "unavailable" || typeof value.id !== "string") return item;
   try {

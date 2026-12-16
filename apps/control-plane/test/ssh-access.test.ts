@@ -111,17 +111,17 @@ test("broker only accepts replies from the socket it asked", async () => {
 test("minimal input derives a stable host alias; collisions get a suffix without changing existing aliases", () => {
   const { db, principal, service } = fixture();
   try {
-    db.run("UPDATE machines SET display_alias='B52H' WHERE machine_id IN ('a','b')");
+    db.run("UPDATE machines SET display_alias='DEMO-03' WHERE machine_id IN ('a','b')");
     db.run("UPDATE machines SET name='srv-chinese',display_alias='主机' WHERE machine_id='c'");
     const { privateKey } = keyPair();
     const first = service.save(principal, { machineId: "a", username: "deploy", privateKey });
-    assert.equal(first.alias, "af-b52h"); assert.equal(first.algorithm, "ed25519"); assert.equal(first.port, 22);
-    assert.equal(service.save(principal, { machineId: "b", username: "ops", privateKey }).alias, "af-b52h-2");
-    assert.equal(service.save(principal, { machineId: "a", username: "other", privateKey }).alias, "af-b52h-3");
+    assert.equal(first.alias, "af-demo-03"); assert.equal(first.algorithm, "ed25519"); assert.equal(first.port, 22);
+    assert.equal(service.save(principal, { machineId: "b", username: "ops", privateKey }).alias, "af-demo-03-2");
+    assert.equal(service.save(principal, { machineId: "a", username: "other", privateKey }).alias, "af-demo-03-3");
     assert.equal(service.save(principal, { machineId: "c", username: "ops", privateKey }).alias, "af-srv-chinese");
     db.run("UPDATE machines SET display_alias='Renamed' WHERE machine_id='a'");
     const edited = service.save(principal, { username: "deploy" }, first.id);
-    assert.equal(edited.alias, "af-b52h"); assert.equal(edited.publicKey, first.publicKey);
+    assert.equal(edited.alias, "af-demo-03"); assert.equal(edited.publicKey, first.publicKey);
     const replacement = keyPair("", "ecdsa");
     const rotated = service.save(principal, { username: "deploy", privateKey: replacement.privateKey }, first.id);
     assert.equal(rotated.algorithm, "ecdsa"); assert.equal(rotated.publicKey, parseSshPublicKey(replacement.publicKey).line);
@@ -261,7 +261,7 @@ test("upgrading a version 68 database adds routes and test results without touch
     db.close();
     for (const round of [1, 2]) {
       db = new ControlPlaneDatabase(path);
-      assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 73, `round ${round}`);
+      assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 76, `round ${round}`);
       assert.deepEqual({ ...db.get<Record<string, unknown>>("SELECT route,proxy_jump_machine_id FROM host_ssh_accounts WHERE account_id='ssh_old'") }, { route: "direct", proxy_jump_machine_id: null }, "existing accounts stay direct");
       assert.equal(db.get<{ n: number }>("SELECT count(*) AS n FROM host_ssh_link_tests")?.n, 0);
       assert.throws(() => db.run("UPDATE host_ssh_accounts SET route='bogus' WHERE account_id='ssh_old'"), /CHECK/);
@@ -335,7 +335,7 @@ test("upgrading a version 69 database adds the relay switch and stream records",
     db.close();
     for (const round of [1, 2]) {
       db = new ControlPlaneDatabase(path);
-      assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 73, `round ${round}`);
+      assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 76, `round ${round}`);
       assert.equal(db.get<{ n: number }>("SELECT count(*) AS n FROM host_ssh_settings")?.n, 0, "no workspace has the relay on by default");
       assert.equal(db.get<{ n: number }>("SELECT count(*) AS n FROM ssh_relay_streams")?.n, 0);
       assert.throws(() => db.run("INSERT INTO ssh_relay_streams(stream_id,workspace_id,account_id,source_machine_id,target_machine_id,state,started_at,last_active_at) VALUES('s','w','a','m','n','bogus','t','t')"), /CHECK/);

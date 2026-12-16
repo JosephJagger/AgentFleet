@@ -5,5 +5,7 @@
   {"id":"kimi","name":"Kimi Code","transport":"acp","command":"kimi","args":["acp"]},
   {"id":"cursor","name":"Cursor","transport":"acp","command":"agent","args":["acp"]},
   {"id":"codebuddy","name":"CodeBuddy Code","transport":"acp","command":"codebuddy","args":["--acp"]},
-  {"id":"grok","name":"Grok Build","transport":"acp","command":"grok","args":["--no-auto-update","agent","--no-leader","stdio"]}
+  {"id":"grok","name":"Grok Build","transport":"acp","command":"grok","args":["--no-auto-update","agent","--no-leader","stdio"]},
+  {"id":"antigravity","name":"Antigravity","transport":"acp","command":"agy","args":["acp"]},
+  {"id":"devin","name":"Devin CLI","transport":"acp","command":"devin","args":["acp","--process-model","in-process"]}
 ]

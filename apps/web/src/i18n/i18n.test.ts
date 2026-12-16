@@ -15,7 +15,7 @@ describe("application localization", () => {
     expect(resolveLocale(["unsupported"])).toBe("en");
   });
   it("keeps the newest selection while an earlier catalog is still loading", async () => {
-    setLocale("en");
+    await setLocale("en");
     const pending = setLocale("de");
     setLocale("zh-CN");
     await pending;
@@ -41,8 +41,8 @@ describe("application localization", () => {
     await expect(setLocale("invalid" as never)).rejects.toThrow("LOCALE_UNAVAILABLE");
     expect(locale()).toBe("en");
   });
-  it("persists language, updates document language, and refreshes static catalogs", () => {
-    setLocale("en");
+  it("persists language, updates document language, and refreshes static catalogs", async () => {
+    await setLocale("en");
     expect(locale()).toBe("en");
     expect(localStorage.getItem("agentfleet.locale")).toBe("en");
     expect(document.documentElement.lang).toBe("en");
@@ -53,8 +53,8 @@ describe("application localization", () => {
     expect(codexCommands.find(command => command.name === "model")?.label).toBe("模型与推理强度");
     expect(permissionNames.project).toBe("项目内开发");
   });
-  it("preserves parameters and unknown diagnostic text", () => {
-    setLocale("en");
+  it("preserves parameters and unknown diagnostic text", async () => {
+    await setLocale("en");
     expect(t("主机显示名称已改为 {0}", "发送 {1} <script> 主机")).toBe("Host display name changed to 发送 {1} <script> 主机");
     expect(t("__proto__")).toBe("__proto__");
     expect(systemText("constructor")).toBe("constructor");

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { CommandExecution } from "./components/CommandExecution";
 afterEach(cleanup);
@@ -32,12 +32,12 @@ it("标题、图标和空白切换完整日志与预览，换行按钮不触发�
  expect(title.getAttribute('aria-expanded')).toBe('false');
  expect(screen.getByRole('region',{name:'命令与输出内容'}).hidden).toBe(false);
 });
-it("支持空记录、单独输出、安全高亮及终端转义清理",()=>{
+it("支持空记录、单独输出、安全高亮及终端转义清理",async()=>{
  const {container,rerender}=render(<CommandExecution/>);expect(container.textContent).toBe('');
  rerender(<CommandExecution output="<script>literal</script>"/>);expect(container.querySelector('script')).toBeNull();
  const command='echo "hello" # 注释';rerender(<CommandExecution command={command} output={'\u001b[32mPASS\u001b[0m'}/>);
  expect(container.querySelector('.command-block code')?.textContent).toBe(command);
- expect(container.querySelector('.hljs-string')).not.toBeNull();
+ await waitFor(() => expect(container.querySelector('.hljs-string')).not.toBeNull());
  expect(container.querySelector('.output-block')?.textContent).toBe('PASS');
 });
 

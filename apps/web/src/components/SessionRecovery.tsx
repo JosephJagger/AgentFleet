@@ -16,10 +16,9 @@ export function SessionRecovery({ machineId, sessionId, online, onChanged, relat
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const operations = await api.hostOperations(machineId, controller.signal);
+        const current = await api.readHostOperation(operation.id, controller.signal);
         if (controller.signal.aborted) return;
-        const current = operations.find(item => item.id === operation.id);
-        if (current) {
+        if (current.id === operation.id) {
           setOperation(current);
           if (!["accepted", "running"].includes(current.state)) {
             setMessage(current.state === "succeeded" ? String(current.result?.reason ?? t("核验完成，正在同步会话状态；若仍冻结，请稍后刷新查看。")) : current.error?.message ?? t("核验暂未完成，可以稍后重新查询；原命令没有重发。"));

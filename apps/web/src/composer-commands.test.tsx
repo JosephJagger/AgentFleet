@@ -2,7 +2,7 @@
 import {useState} from 'react';
 import {act,cleanup,fireEvent,render,renderHook,screen,waitFor} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
-import {claudeComposerCommands,grokComposerCommands,cursorComposerCommands,type ComposerCommand} from './lib/composer-commands';
+import {antigravityComposerCommands,claudeComposerCommands,grokComposerCommands,type ComposerCommand} from './lib/composer-commands';
 import {CodexSettingsPanel} from './components/CodexSettingsPanel';
 import {useClaudePreferences} from './lib/claude-preferences';
 import {api} from './lib/api';
@@ -23,12 +23,6 @@ it('Grok shortcut preserves startup/search options, clears incompatible model op
  const cmds=grokComposerCommands({settings,models:[{id:'new',name:'New model',efforts:['low'],contextWindows:[256000]}],options:[{id:'model',name:'Model',current:'old',values:['old','new']}],ready:true,save});
  await cmds[0].apply!('new');expect(save).toHaveBeenCalledWith({...settings,model:'new',effort:undefined,contextWindow:undefined});
  expect(cmds.find(c=>c.name==='permissions')?.choices?.find(c=>c.value==='auto')?.confirmation).toBeTruthy();
-});
-it('Cursor only exposes native model-specific options and preserves task mode on model changes',async()=>{
- const save=vi.fn().mockResolvedValue(undefined);
- const cmds=cursorComposerCommands({settings:{options:{model:'new',mode:'plan',effort:'high'},permissionMode:'always'},options:[{id:'model',name:'Model',current:'old',values:[{value:'old',name:'Old'},{value:'new',name:'New'}]},{id:'effort',name:'Effort',values:[{value:'low',name:'Low'}]}],models:[{value:'new',name:'New',configOptions:[{id:'effort',name:'Effort',values:[{value:'high',name:'High'}]}]}],ready:true,supported:true,save});
- expect(cmds.find(c=>c.name==='effort')?.choices?.map(c=>c.value)).toEqual(['host','high']);
- await cmds.find(c=>c.name==='model')!.apply!('old');expect(save).toHaveBeenCalledWith({options:{model:'old',mode:'plan'},permissionMode:'always'});
 });
 const preferences:CodexPreferences={catalog:{models:[{model:'test-model',displayName:'Test model',efforts:['low','high'],defaultEffort:'low',serviceTiers:[{id:'fast',name:'Fast'}]}],modes:['default','plan'],fetchedAt:'2026-10-20'},preferences:{machine:{settings:null,revision:0},project:{settings:null,revision:0},session:{settings:null,overrides:{model:'test-model',effort:'low',summary:'concise',disabledPluginIds:['keep']},revision:7}},desired:{model:'test-model',effort:'low'},source:'session',effective:{model:'test-model',effort:'low'}};
 function CodexHarness(){const [value,setValue]=useState<{sessionId:string;commands:ComposerCommand[]}>();return <><CodexSettingsPanel sessionId="s" onCommands={setValue}/><button disabled={!value||!!value.commands.find(c=>c.name==='effort')?.unavailable} onClick={()=>void value?.commands.find(c=>c.name==='effort')?.apply?.('high')}>Quick high</button><output>{value?.commands.find(c=>c.name==='effort')?.unavailable}</output></>;}
@@ -57,7 +51,26 @@ it('a late Claude save from an old session cannot corrupt the new session revisi
  expect(api.saveClaudePreferences).toHaveBeenLastCalledWith('B',{settings:{model:'B-new'},revision:9});
 });
 
-it('Cursor reserved configuration commands stay blocked when native options are unavailable',()=>{
- const save=vi.fn();const commands=cursorComposerCommands({settings:{},options:[],models:[],ready:true,supported:true,save});
- for(const name of ['model','effort','plan','fast']){const command=commands.find(c=>c.name===name)!;expect(command.choices).toEqual([]);expect(command.unavailable).toBeTruthy();expect(command.apply).toBeUndefined();}
+it('Antigravity quick commands preserve mode, expose /model /effort /plan, and hide effort on Orchestrator variants',async()=>{
+ const save=vi.fn().mockResolvedValue(undefined);
+ const options=[
+  {id:'model',name:'Model',current:'gemini-4',values:[{value:'gemini-4',name:'Gemini 4'},{value:'gemini-pro-orchestrator-carbon',name:'Orchestrator (Carbon)'}]},
+  {id:'thought_level',category:'thought_level',name:'Thinking',current:'high',values:[{value:'low',name:'Low'},{value:'high',name:'High'}]},
+  {id:'mode',name:'Mode',current:'default',values:[{value:'default',name:'Default'},{value:'accept-edits',name:'Accept edits'},{value:'plan',name:'Plan'},{value:'auto',name:'Auto'}]},
+ ];
+ const cmds=antigravityComposerCommands({settings:{options:{model:'gemini-4',thought_level:'high',mode:'auto'}},options,ready:true,supported:true,save});
+ expect(cmds.map(c=>c.name)).toEqual(['model','effort','plan']);
+ expect(cmds.find(c=>c.name==='plan')?.choices?.map(c=>c.value)).toEqual(['host','default','accept-edits','plan']);
+ await cmds.find(c=>c.name==='plan')!.apply!('host');
+ expect(save).toHaveBeenLastCalledWith({options:{model:'gemini-4',thought_level:'high',mode:'auto'}});
+ await cmds.find(c=>c.name==='model')!.apply!('gemini-pro-orchestrator-carbon');
+ expect(save).toHaveBeenCalledWith({options:{model:'gemini-pro-orchestrator-carbon',mode:'auto'}});
+ const orchestratorCmds=antigravityComposerCommands({settings:{options:{model:'gemini-pro-orchestrator-carbon',mode:'auto'}},options,ready:true,supported:true,save});
+ expect(orchestratorCmds.map(c=>c.name)).toEqual(['model','plan']);
+ const unsandboxedCmds=antigravityComposerCommands({settings:{terminalSandbox:'off',toolPermission:'request-review',options:{model:'gemini-4',mode:'plan'}},options,ready:true,supported:true,save});
+ const planCmd=unsandboxedCmds.find(c=>c.name==='plan');
+ expect(planCmd?.choices?.map(c=>c.value)).toEqual(['host','default','accept-edits','plan']);
+ expect(planCmd?.choices?.find(c=>c.value==='plan')?.selected).toBe(true);
+ await planCmd!.apply!('accept-edits');
+ expect(save).toHaveBeenLastCalledWith({terminalSandbox:'off',toolPermission:'request-review',options:{model:'gemini-4',mode:'accept-edits'}});
 });

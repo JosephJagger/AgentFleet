@@ -1,20 +1,37 @@
 import type { ProviderId } from "../lib/provider-catalog";
 import { displayName } from "../lib/display-name";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { BarChart3, X } from "lucide-react";
 import { agentName } from "../lib/agent-provider";
 import { api } from "../lib/api";
 import {formatQuotaPercent} from "../lib/usage";
 import type { UsageSummary } from "../lib/usage";
+import { ApiError } from "../lib/types";
 import { locale, t } from "../i18n";
 const cacheRate=(input:number|null|undefined,cached:number|null|undefined)=>input&&cached!=null?cached/input*100:null;
-export function UsageButton({scope,id,onSession,provider="codex",compactQuota=false,includeWorktrees=false}:{includeWorktrees?:boolean;compactQuota?:boolean;provider?:ProviderId;scope:"session"|"project"|"machine";id:string;onSession?:(id:string)=>void}) {
-  const [data,setData]=useState<UsageSummary>();const [failed,setFailed]=useState(false);const [open,setOpen]=useState(false);
+export interface UsageCardState { data?: UsageSummary; failed?: boolean }
+export function UsageButton({scope,id,onSession,provider="codex",compactQuota=false,includeWorktrees=false,summary}:{
+  includeWorktrees?:boolean;compactQuota?:boolean;provider?:ProviderId;scope:"session"|"project"|"machine";id:string;
+  onSession?:(id:string)=>void;summary?:UsageCardState;
+}) {
+  const quotaStatusId = useId();
+  const target = JSON.stringify([scope,id,provider,includeWorktrees]);
+  const hostSummaries = useRef(new Map<string, {data:UsageSummary; receivedAt:number}>());
+  const [snapshot,setSnapshot]=useState<{target:string; data:UsageSummary; detailed:boolean}>();
+  const [failure,setFailure]=useState<string>();
+  const [openTarget,setOpenTarget]=useState<string>();
+  const [radarTarget,setRadarTarget]=useState<string>();
+  const open=openTarget===target, radarOpen=radarTarget===target;
+  const setOpen=(next:boolean)=>setOpenTarget(next?target:undefined);
+  const setRadarOpen=(next:boolean)=>setRadarTarget(next?target:undefined);
+  const detailed=open||radarOpen;
+  const current=snapshot?.target===target?snapshot:undefined;
+  const data=detailed ? (current?.detailed ? current.data : summary?.data??current?.data) : summary?.data??current?.data;
+  const failed=failure===target||(!detailed&&summary?.failed===true);
   const [refreshing,setRefreshing]=useState(false);const [refreshNotice,setRefreshNotice]=useState("");
   const dialog=useRef<HTMLDialogElement>(null);
   const [mobile,setMobile]=useState(()=>window.matchMedia?.("(max-width: 900px)").matches??false);
-  const [radarOpen,setRadarOpen]=useState(false);
   const [radarPage,setRadarPage]=useState(0);
   const timeline=data?.resetRadar?.timeline??[];
   const radarPages=Math.max(1,Math.ceil(timeline.length/5));
@@ -26,17 +43,58 @@ export function UsageButton({scope,id,onSession,provider="codex",compactQuota=fa
   const [expanded,setExpanded]=useState(false);
   useEffect(()=>{const media=window.matchMedia?.("(max-width: 900px)");if(!media)return;const update=()=>setMobile(media.matches);media.addEventListener?.("change",update);return()=>media.removeEventListener?.("change",update);},[]);
   useEffect(()=>{if(!open)setExpanded(false);},[open]);
-  const refreshUsage=useRef<()=>void>(()=>{});
+  const usesBatch=summary!==undefined;
   useEffect(()=>{
-    setData(undefined);setFailed(false);setOpen(false);setRadarOpen(false);setRefreshNotice("");
-    const controller=new AbortController();let busy=false;
-    const update=async()=>{if(busy||controller.signal.aborted)return;busy=true;try{const next=await (includeWorktrees ? api.usage(scope,id,controller.signal,provider,true) : api.usage(scope,id,controller.signal,provider));if(!next || next.coverage!=="observed-only" || !Array.isArray(next.accounts) || !Array.isArray(next.topSessions))throw new Error("Invalid usage response");if(!controller.signal.aborted){setData(next);setFailed(false);}}catch{if(!controller.signal.aborted)setFailed(true);}finally{busy=false;}};
-    refreshUsage.current=()=>{void update();};
-    if(!document.hidden)void update();
-    const onVisible=()=>{if(!document.hidden)void update();};document.addEventListener("visibilitychange",onVisible);
-    const timer=window.setInterval(()=>{if(!document.hidden)void update();},30_000);
-    return ()=>{controller.abort();window.clearInterval(timer);document.removeEventListener("visibilitychange",onVisible);};
-  },[scope,id,provider,includeWorktrees]);
+    setOpenTarget(undefined);setRadarTarget(undefined);setRefreshNotice("");
+    setSnapshot(undefined);setFailure(undefined);
+  },[target]);
+  useEffect(()=>{
+    if (usesBatch && !detailed) return;
+    const controller=new AbortController();
+    let busy=false;
+    let timer:number | undefined;
+    const schedule=()=>{
+      window.clearTimeout(timer);
+      if (!document.hidden && !controller.signal.aborted) timer=window.setTimeout(update,30_000);
+    };
+    const update=async()=>{
+      if (busy||controller.signal.aborted||document.hidden) return;
+      busy=true;
+      try {
+        const next=await (detailed
+          ? includeWorktrees ? api.usage(scope,id,controller.signal,provider,true) : api.usage(scope,id,controller.signal,provider)
+          : api.usage(scope,id,controller.signal,provider,includeWorktrees,true));
+        if (next?.coverage!=="observed-only"||!Array.isArray(next.accounts)||!Array.isArray(next.topSessions)) throw new Error("Invalid usage response");
+        if (!controller.signal.aborted) {
+          if (scope === "machine" && !detailed && !document.hidden) {
+            const cache = hostSummaries.current;
+            cache.delete(target);
+            if (cache.size >= 8) cache.delete(cache.keys().next().value!);
+            cache.set(target, { data:next, receivedAt:Date.now() });
+          }
+          setSnapshot({target,data:next,detailed});setFailure(undefined);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          hostSummaries.current.delete(target);
+          if (error instanceof ApiError && [401,403,404,410].includes(error.status)) setSnapshot(undefined);
+          setFailure(target);
+        }
+      } finally {busy=false;schedule();}
+    };
+    const recent = !detailed && scope === "machine" ? hostSummaries.current.get(target) : undefined;
+    if (recent && Date.now() - recent.receivedAt < 15_000 && !document.hidden) {
+      setSnapshot({target,data:recent.data,detailed:false});
+      schedule();
+    } else void update();
+    const visibilityChanged = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) hostSummaries.current.clear();
+      else void update();
+    };
+    document.addEventListener("visibilitychange",visibilityChanged);
+    return ()=>{controller.abort();window.clearTimeout(timer);document.removeEventListener("visibilitychange",visibilityChanged);};
+  },[scope,id,provider,includeWorktrees,target,detailed,usesBatch]);
   useEffect(()=>{const element=dialog.current;if(open&&!element?.open)element?.showModal?.();else if(!open&&element?.open)element.close();},[open]);
   async function refreshHost() {
     setRefreshing(true);setRefreshNotice("");
@@ -44,6 +102,9 @@ export function UsageButton({scope,id,onSession,provider="codex",compactQuota=fa
     catch { setRefreshNotice(t("暂时无法请求刷新，请确认主机在线且没有其他维护操作。")); }
     finally { setRefreshing(false); }
   }
+  const antigravity=provider==='antigravity';
+  const quotaBucketLabel=(bucket:string)=>bucket==='antigravity-gemini'?'Gemini':bucket==='antigravity-3p'?'Claude / GPT':bucket==='claude'?'Claude Code':bucket;
+  const groupedWindows=antigravity&&data?.accounts.length===1?data.accounts[0].windows:[];
   const grok=provider === "grok";
   const claude=provider === "claude";
   const codex=provider === "codex";
@@ -59,9 +120,9 @@ export function UsageButton({scope,id,onSession,provider="codex",compactQuota=fa
   const label=scope!=="machine"?t("累计 {0}",data?.recorded?short(data.recorded.totalTokens):"—"):scope==="machine"&&weekly.length===1?t("周额度剩余 {0}%",formatQuotaPercent(weekly[0].w.remainingPercent,locale())):scope==="machine"&&!!data?.accounts.some(a=>a.windows.length)?t("用量与剩余额度"):data?.recorded?t("总消耗 {0} tokens",short(data.recorded.totalTokens)):t("用量未上报");
   const showWeeklyReset=scope==="machine"&&weekly.length===1;
   const resetAt=showWeeklyReset?weekly[0].w.resetsAt:null;
-  const richMachineSummary=scope==="machine"&&data?.accounts.length===1&&(weekly.length===1||fiveHour.length===1||accountCredits||data.resetPrediction);
+  const richMachineSummary=scope==="machine"&&data?.accounts.length===1&&(weekly.length===1||fiveHour.length===1||groupedWindows.length>0||accountCredits||data.resetPrediction);
   const quotaRefreshFailed=failed||data?.accounts.some(a=>a.refreshFailed);
-  const quotaStale=data?.accounts.some(a=>a.stale||Date.now()-Date.parse(a.observedAt)>180_000);
+  const quotaStale=data?.accounts.some(a=>a.stale||Date.now()-Date.parse(a.observedAt)>(antigravity?900_000:180_000));
   const quotaNotice=quotaRefreshFailed?t("额度更新失败，显示上次数据"):quotaStale?t("额度数据已过期"):null;
   const updatedAt=data?.accounts.length?data.accounts.map(a=>a.observedAt).sort().at(-1):null;
   const signalLabel=(signal:string)=>signal==="conditional"?t("有条件额度重置"):signal==="card-conditional"?t("有条件发放重置卡"):signal==="announced"?t("已宣布将重置"):signal==="confirmed"?t("已宣布完成重置"):signal==="card-announced"?t("已宣布发放重置卡"):signal==="card-confirmed"?t("已宣布重置卡发放完成"):t("无重置信号");
@@ -79,30 +140,36 @@ export function UsageButton({scope,id,onSession,provider="codex",compactQuota=fa
   const recordedHeading=<div className="usage-summary-heading"><h3>{t("消耗")}</h3><small>tokens</small></div>;
   return <>
     {compactQuota ? <div className="buzhou-session-quota">
-      <button type="button" className="buzhou-quota-card" onClick={()=>{setOpen(true);refreshUsage.current();}} aria-haspopup="dialog" title={t("查看用量与剩余额度")}>
+      {groupedWindows.length>0 ? ['antigravity-gemini','antigravity-3p'].filter(bucket=>groupedWindows.some(w=>w.bucket===bucket)).map(bucket=><button key={bucket} type="button" className="buzhou-quota-card" onClick={()=>setOpen(true)} aria-haspopup="dialog" title={t("查看用量与剩余额度")}><small>{quotaBucketLabel(bucket)}</small>{groupedWindows.filter(w=>w.bucket===bucket).map(w=><span key={w.window}><small>{t(w.windowMinutes===10080?'周额度':'5 小时额度')}</small> <strong>{formatQuotaPercent(w.remainingPercent,locale())}%</strong></span>)}{quotaNotice&&<small role="status">{quotaNotice}</small>}</button>) : (
+      <button type="button" className="buzhou-quota-card" onClick={()=>setOpen(true)} aria-haspopup="dialog" title={t("查看用量与剩余额度")}>
         <span><small>{weekly.length===1?t("周额度"):t("已记录消耗")}</small><strong>{weekly.length===1?`${formatQuotaPercent(weekly[0].w.remainingPercent,locale())}%`:failed?t("用量暂不可用"):data?.recorded?short(data.recorded.totalTokens):t("用量未上报")}</strong></span>
         {weekly.length===1&&<span className="host-quota-meter" aria-hidden="true"><i style={{width:`${Math.max(0,Math.min(100,weekly[0].w.remainingPercent))}%`}}/></span>}
         {quotaNotice&&weekly.length===1&&<small role="status">{quotaNotice}</small>}
         <small>{resetAt?t("下次重置：{0}",date(new Date(resetAt*1000).toISOString())):t("重置时间未上报")}</small>
       </button>
-      {codex&&<button type="button" className="buzhou-quota-card buzhou-quota-card--forecast" onClick={()=>{setRadarOpen(true);refreshUsage.current();}} aria-haspopup="dialog">
+      )}
+      {codex&&<button type="button" className="buzhou-quota-card buzhou-quota-card--forecast" onClick={()=>setRadarOpen(true)} aria-haspopup="dialog">
         <span><small className="buzhou-full-label">{t("临时重置预测")}</small><small className="buzhou-focus-label">{t("重置预测")}</small><strong>{failed?t("更新暂时延迟"):radarLabel}</strong></span>
         <small title={t("公告仅供参考，额度与日期以原生最新数据为准")} aria-label={t("公告仅供参考，额度与日期以原生最新数据为准")}>{t("仅供参考")}</small>
       </button>}
-    </div> : <button type="button" className={`button button--quiet usage-trigger${scope!=="machine"?" usage-trigger--tokens":""}${richMachineSummary?" usage-trigger--machine-rich":""}`} onClick={()=>{setOpen(true);refreshUsage.current();}} aria-haspopup="dialog" aria-label={exactUsageLabel} title={exactUsageLabel??t("查看用量与剩余额度")}>
-      {richMachineSummary?<>
-        <span className="host-quota-icon" aria-hidden="true"><BarChart3 size={18}/></span>
-        <span className="host-quota-summary">
-          <span className="host-quota-metrics">
+    </div> : richMachineSummary ? <div className="usage-trigger usage-trigger--machine-rich">
+      <button className="host-quota-summary" type="button" onClick={()=>setOpen(true)} aria-haspopup="dialog" aria-describedby={quotaStatusId} title={t("查看用量与剩余额度")}>
+        <span className="host-quota-metrics">
+            {groupedWindows.map(w=><span key={`${w.bucket}:${w.window}`} className={`host-quota-metric host-quota-metric--${w.windowMinutes===10080?'weekly':'five-hour'}`}><small>{quotaBucketLabel(w.bucket)} · {t(w.windowMinutes===10080?'周额度':'5 小时额度')}</small><strong>{formatQuotaPercent(w.remainingPercent,locale())}%</strong><span className="host-quota-meter" aria-hidden="true"><i style={{width:`${w.remainingPercent}%`}}/></span><em>{w.resetsAt?t('下次重置：{0}',date(new Date(w.resetsAt*1000).toISOString())):t('重置时间未上报')}</em></span>)}
             {weekly.length===1&&<span className="host-quota-metric host-quota-metric--weekly"><small>{t("周额度")}</small><strong>{formatQuotaPercent(weekly[0].w.remainingPercent,locale())}%</strong><span className="host-quota-meter" aria-hidden="true"><i style={{width:`${weekly[0].w.remainingPercent}%`}}/></span><em>{weekly[0].w.resetsAt?t("下次重置：{0}",date(new Date(weekly[0].w.resetsAt*1000).toISOString())):t("重置时间未上报")}</em></span>}
             {fiveHour.length===1&&<span className="host-quota-metric host-quota-metric--five-hour"><small>{t("5 小时额度")}</small><strong>{formatQuotaPercent(fiveHour[0].remainingPercent,locale())}%</strong><span className="host-quota-meter" aria-hidden="true"><i style={{width:`${fiveHour[0].remainingPercent}%`}}/></span><em>{fiveHour[0].resetsAt?t("下次重置：{0}",date(new Date(fiveHour[0].resetsAt*1000).toISOString())):t("重置时间未上报")}</em></span>}
-            {showCreditBalance?<span className="host-quota-metric host-quota-metric--credits"><small>{t("点数余额")}</small><strong>{accountCredits?.balance!=null&&!accountCredits.unlimited?<>{creditBalance(accountCredits.balance)} <b>{t("点")}</b></>:creditText(accountCredits)}</strong><em>{t("由原生 Codex 上报")}</em></span>
-            :codex?<span className="host-quota-metric host-quota-metric--forecast" onClick={event=>{event.stopPropagation();setRadarOpen(true);}}><small>{t("临时重置预测")}</small><strong>{radarLabel}</strong><em title={t("公告仅供参考，额度与日期以原生最新数据为准")} aria-label={t("公告仅供参考，额度与日期以原生最新数据为准")}>{t("仅供参考")}</em></span>:null}
-          </span>
-          {quotaNotice&&<span role="status">{quotaNotice}</span>}
-          {updatedAt&&<span className="host-quota-updated">{!quotaNotice&&<i aria-hidden="true"/>}{t("更新于 {0}",date(updatedAt))}<b aria-hidden="true">→</b></span>}
+            {showCreditBalance&&<span className="host-quota-metric host-quota-metric--credits"><small>{t("点数余额")}</small><strong>{accountCredits?.balance!=null&&!accountCredits.unlimited?<>{creditBalance(accountCredits.balance)} <b>{t("点")}</b></>:creditText(accountCredits)}</strong><em>{t("由原生 Codex 上报")}</em></span>}
         </span>
-      </>:<><BarChart3 size={14}/><span className="usage-trigger-text">{scope!=="machine"&&!failed?<span className="usage-trigger-metrics" aria-hidden="true"><span>{label}</span>{showCycle&&<span>{t("本周 {0}",periodTokens==null?"—":short(periodTokens))}{data?.quotaCycle?.boundaryIncomplete?" *":""}</span>}<small>tokens</small></span>:<span>{failed?t("用量暂不可用"):label}</span>}{scope==="machine"&&codex&&!failed&&data?.accounts.length===1&&<small>{t("点数余额 {0}",creditText(accountCredits))}</small>}{showWeeklyReset&&<small>{resetAt?t("下次重置：{0}",date(new Date(resetAt*1000).toISOString())):t("重置时间未上报")}</small>}{scope==="machine"&&data?.accounts.length&&!failed?<small>{t("更新于 {0}",updatedAt?date(updatedAt):"—")}</small>:null}{scope==="machine"&&!failed&&fiveHour.length===1&&<><span>{t("5 小时额度剩余 {0}%",formatQuotaPercent(fiveHour[0].remainingPercent,locale()))}</span><small>{fiveHour[0].resetsAt?t("下次重置：{0}",date(new Date(fiveHour[0].resetsAt*1000).toISOString())):t("重置时间未上报")}</small></>}</span></>}
+      </button>
+      {!showCreditBalance && codex && <button type="button" className="host-quota-metric host-quota-metric--forecast" onClick={()=>setRadarOpen(true)} aria-haspopup="dialog">
+        <small>{t("临时重置预测")}</small><strong>{radarLabel}</strong><em title={t("公告仅供参考，额度与日期以原生最新数据为准")} aria-label={t("公告仅供参考，额度与日期以原生最新数据为准")}>{t("仅供参考")}</em>
+      </button>}
+      <span id={quotaStatusId} className="host-quota-status">
+        {quotaNotice&&<span role="status">{quotaNotice}</span>}
+        {updatedAt&&<span className="host-quota-updated">{!quotaNotice&&<i aria-hidden="true"/>}{t("更新于 {0}",date(updatedAt))}<b aria-hidden="true">→</b></span>}
+      </span>
+    </div> : <button type="button" className={`button button--quiet usage-trigger${scope!=="machine"?" usage-trigger--tokens":""}`} onClick={()=>setOpen(true)} aria-haspopup="dialog" aria-label={exactUsageLabel} title={exactUsageLabel??t("查看用量与剩余额度")}>
+      <BarChart3 size={14}/><span className="usage-trigger-text">{scope!=="machine"&&!failed?<span className="usage-trigger-metrics" aria-hidden="true"><span>{label}</span>{showCycle&&<span>{t("本周 {0}",periodTokens==null?"—":short(periodTokens))}{data?.quotaCycle?.boundaryIncomplete?" *":""}</span>}<small>tokens</small></span>:<span>{failed?t("用量暂不可用"):label}</span>}{scope==="machine"&&codex&&!failed&&data?.accounts.length===1&&<small>{t("点数余额 {0}",creditText(accountCredits))}</small>}{showWeeklyReset&&<small>{resetAt?t("下次重置：{0}",date(new Date(resetAt*1000).toISOString())):t("重置时间未上报")}</small>}{scope==="machine"&&data?.accounts.length&&!failed?<small>{t("更新于 {0}",updatedAt?date(updatedAt):"—")}</small>:null}{scope==="machine"&&!failed&&fiveHour.length===1&&<><span>{t("5 小时额度剩余 {0}%",formatQuotaPercent(fiveHour[0].remainingPercent,locale()))}</span><small>{fiveHour[0].resetsAt?t("下次重置：{0}",date(new Date(fiveHour[0].resetsAt*1000).toISOString())):t("重置时间未上报")}</small></>}</span>
     </button>}
     {scope==="machine"&&createPortal(<dialog ref={radarDialog} className="modal usage-dialog radar-dialog" aria-label={t("重置消息时间轴")} onClick={event=>{if(event.target===event.currentTarget){const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)setRadarOpen(false);}}} onCancel={()=>setRadarOpen(false)} onClose={()=>setRadarOpen(false)}>
       <header className="modal-head"><div><h2>{t("重置消息时间轴")}</h2><p>{t("最近 7 天 · 最新在上")}</p></div><button type="button" className="icon-button" aria-label={t("关闭用量")} onClick={()=>setRadarOpen(false)}><X size={18}/></button></header>
@@ -129,18 +196,18 @@ export function UsageButton({scope,id,onSession,provider="codex",compactQuota=fa
         </section>}
         {(!mobile||scope==="machine"||expanded)&&<>
         <section><h3>{t("账号额度")}</h3>
-          {scope==="machine"&&codex&&<button type="button" className="button button--quiet" disabled={refreshing} onClick={()=>void refreshHost()}>{t("刷新额度")}</button>}
+          {scope==="machine"&&(codex||antigravity)&&<button type="button" className="button button--quiet" disabled={refreshing} onClick={()=>void refreshHost()}>{t("刷新额度")}</button>}
           {refreshNotice&&<p role="status">{refreshNotice}</p>}
-          {!data?.accounts.length&&<p>{t(claude ? "Claude Code 未返回订阅额度；请确认宿主机已登录，且原生版本支持额度查询。" : grok ? "Grok 未返回账号额度；请确认主机已登录 Grok，并使用支持额度查询的版本。" : provider === "cursor" ? "Cursor 未返回账号额度；请确认主机已用 Cursor 账号登录（未使用自定义密钥或接口地址）。" : "账号额度未上报；需要支持额度查询的 Codex 认证。")}</p>}
+          {!data?.accounts.length&&<p>{t(claude ? "Claude Code 未返回订阅额度；请确认宿主机已登录，且原生版本支持额度查询。" : grok ? "Grok 未返回账号额度；请确认主机已登录 Grok，并使用支持额度查询的版本。" : provider === "cursor" ? "Cursor 未返回账号额度；请确认主机已用 Cursor 账号登录（未使用自定义密钥或接口地址）。" : codex ? "账号额度未上报；需要支持额度查询的 Codex 认证。" : "当前主机尚未上报 {0} 账号额度。",agentName(provider))}</p>}
           {data?.accounts.map((account,i)=><div className="usage-account" key={i}>
-            <p>{account.sourceMachine} · {t("更新于 {0}",date(account.observedAt))}{(account.stale||Date.now()-Date.parse(account.observedAt)>180_000)&&<strong> · {t("数据已过期")}</strong>}</p>
+            <p>{account.sourceMachine} · {t("更新于 {0}",date(account.observedAt))}{(account.stale||Date.now()-Date.parse(account.observedAt)>(antigravity?900_000:180_000))&&<strong> · {t("数据已过期")}</strong>}</p>
             {account.refreshFailed&&<p role="status">{t("额度更新失败，显示上次数据")}</p>}
             {claude&&<p>{account.subscriptionType ? `${account.subscriptionType.toUpperCase()} · ` : ""}{t("由宿主机 Claude Code 原生查询")}</p>}
             {grok&&<p>{t("由宿主机 Grok 原生查询，后台定期刷新。")}</p>}
             {provider==="cursor"&&<p>{account.subscriptionType?`${account.subscriptionType} · `:""}{t("由宿主机 Cursor 账号接口查询，后台定期刷新。")}</p>}
             {codex&&<div className="usage-credit"><strong>{t("点数余额")}</strong><span>{creditText(account.credits)}</span></div>}
             {!account.windows.length&&<p>{t("当前认证未返回额度窗口。")}</p>}
-            {account.windows.map(w=><div className="usage-window" key={`${w.bucket}:${w.window}`}><div><strong>{w.windowMinutes===10080?t("周额度"):w.windowMinutes===300?t("5 小时额度"):t("{0} 分钟额度",w.windowMinutes)} · {w.bucket === "claude" ? "Claude Code" : w.bucket}</strong><span>{t("已用 {0}% · 剩余 {1}%",formatQuotaPercent(w.usedPercent,locale()),formatQuotaPercent(w.remainingPercent,locale()))}</span></div><progress max={100} value={w.usedPercent} aria-label={t("额度已用比例")}/><small>{w.resetsAt?t("重置于 {0}",date(new Date(w.resetsAt*1000).toISOString())):t("重置时间未上报")}</small></div>)}
+            {account.windows.map(w=><div className="usage-window" key={`${w.bucket}:${w.window}`}><div><strong>{w.windowMinutes===10080?t("周额度"):w.windowMinutes===300?t("5 小时额度"):t("{0} 分钟额度",w.windowMinutes)} · {quotaBucketLabel(w.bucket)}</strong><span>{t("已用 {0}% · 剩余 {1}%",formatQuotaPercent(w.usedPercent,locale()),formatQuotaPercent(w.remainingPercent,locale()))}</span></div><progress max={100} value={w.usedPercent} aria-label={t("额度已用比例")}/><small>{w.resetsAt?t("重置于 {0}",date(new Date(w.resetsAt*1000).toISOString())):t("重置时间未上报")}</small></div>)}
             {!account.identityKnown&&<small>{t("账号身份未上报，此处仅展示来源主机快照，不与其他主机相加。")}</small>}
           </div>)}
           {scope==="machine"&&codex&&<div className="usage-reset-forecast" aria-live="polite">

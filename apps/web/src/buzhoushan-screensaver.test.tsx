@@ -4,7 +4,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {BuzhoushanScreensaver} from './components/BuzhoushanScreensaver';
 import {SCREENSAVER_ORDER,parseScreensaverPrefs,requestScreensaver,saveScreensaverPrefs} from './lib/buzhoushan-idle';
 import {voiceStatus} from './lib/voice-status';
-vi.mock('./i18n',()=>({t:(value:string,...args:unknown[])=>value.replace(/\{(\d+)\}/g,(_,i)=>String(args[Number(i)]))}));
+vi.mock('./i18n',()=>({useLocale:()=> 'zh-CN',t:(value:string,...args:unknown[])=>value.replace(/\{(\d+)\}/g,(_,i)=>String(args[Number(i)]))}));
 beforeEach(()=>{vi.useFakeTimers();vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockReturnValue(null);});
 afterEach(()=>{cleanup();voiceStatus.release('panel');vi.restoreAllMocks();localStorage.clear();vi.useRealTimers();});
 
@@ -254,7 +254,7 @@ it.each(['codex','claude','cursor','qwen','kimi','codebuddy','grok'])('maps real
   const url=String(input);
   const session={logicalSessionId:'other',provider,executionState,reachability:'live',latestSessionSeq:10,projectionEpoch:1};
   const payload=url==='/api/auth/status'?{authenticated:true,user:{userId:'u'}}:
-   url==='/api/dashboard'?{activitySessions:[session]}:{items:[]};
+   url==='/api/dashboard?view=panel'?{activitySessions:[session]}:{items:[]};
   return new Response(JSON.stringify(payload),{status:200});
  });
  const dashboard=await api.dashboard();

@@ -97,24 +97,24 @@ describe("completion description localization", () => {
   const originalLocale = locale();
   afterEach(() => setLocale(originalLocale));
 
-  it("localizes the mixed-source co suggestions without changing inserted terms", () => {
+  it("localizes the mixed-source co suggestions without changing inserted terms", async () => {
     const suggestions = promptCompletions("co", 2, 12);
     expect(suggestions.map(item => item.label)).toEqual(expect.arrayContaining(["Docker Compose", "Conforming", "Color gamut", "Color space", "Color grading"]));
     setLocale("zh-CN");
     for (const item of suggestions) expect(t(item.detail)).toMatch(/[\u3400-\u9fff]/);
     const conforming = suggestions.find(item => item.label === "Conforming")!;
     expect(t(conforming.detail)).toBe("把剪辑对应到高质量原始素材");
-    setLocale("en");
+    await setLocale("en");
     for (const item of suggestions) expect(t(item.detail)).not.toMatch(/[\u3400-\u9fff]/);
     expect(t(conforming.detail)).toBe("Relink an edit to high-quality source media");
     expect(applyPromptCompletion("co", conforming).value).toBe("Conforming");
   });
 
-  it("provides both interface languages for every generated domain description", () => {
+  it("provides both interface languages for every generated domain description", async () => {
     for (const term of domainTerms) {
       setLocale("zh-CN");
       expect(t(term.detail)).toMatch(/[\u3400-\u9fff]/);
-      setLocale("en");
+      await setLocale("en");
       expect(t(term.detail)).not.toMatch(/[\u3400-\u9fff]/);
     }
   });

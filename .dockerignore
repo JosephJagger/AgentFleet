@@ -18,6 +18,7 @@ agentfleet-state
 **/*.key
 **/*.p12
 **/node_modules
+apps/desktop-windows/target
 **/dist
 **/coverage
 **/.venv
@@ -28,3 +29,6 @@ README.local.md
 *.local.md
 *.audit.json
 *.audit.md
+**/*.dump
+**/*.pfx
+**/*.bak

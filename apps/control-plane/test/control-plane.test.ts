@@ -1,3 +1,4 @@
+import { totp } from "../src/panel-totp.js";
 import { baseline } from "../src/postgres-schema.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -208,6 +209,21 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   });
   sockets.push(agentSocket);
   assert.equal((await agentInbox.next("welcome")).machineId, agentCredential.machineId);
+  const starting = () => db.get<{ reachability:string;last_heartbeat_at:string|null }>(
+    "SELECT reachability,last_heartbeat_at FROM machines WHERE machine_id=?", agentCredential.machineId)!;
+  assert.ok(!runMaintenance().offlineMachines.includes(agentCredential.machineId));
+  assert.equal(starting().reachability, "connecting");
+  assert.equal(starting().last_heartbeat_at, null);
+  const stale = new Date(Date.now() - 300_000).toISOString();
+  db.run("UPDATE machines SET last_heartbeat_at=? WHERE machine_id=?", stale, agentCredential.machineId);
+  assert.ok(!runMaintenance().offlineMachines.includes(agentCredential.machineId));
+  agentSocket.send(JSON.stringify({ type: "ping" }));
+  await agentInbox.next("pong");
+  assert.equal(starting().last_heartbeat_at, stale);
+  db.run("UPDATE machines SET last_connected_at=? WHERE machine_id=?", stale, agentCredential.machineId);
+  assert.ok(runMaintenance().offlineMachines.includes(agentCredential.machineId));
+  assert.equal(starting().reachability, "offline");
+  db.run("UPDATE machines SET last_connected_at=?,reachability='connecting' WHERE machine_id=?", new Date().toISOString(), agentCredential.machineId);
   agentSocket.send(JSON.stringify({
     type: "hello",
     maintenance: {operationId:"initial-maintenance",startedAt:new Date().toISOString()},
@@ -314,7 +330,46 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   const projectOffer = await agentInbox.next("maintenance.offer");
   assert.equal(projectOffer.operationType, "project.add");
   assert.deepEqual(projectOffer.recoveryTarget, { path: "/work/new-project", alias: "new-project", createDirectory: true });
+  assert.equal(createProject.json().operation.waitMs, 5000);
+  const receiptUrl = `/api/operations/${projectOffer.operationId}`;
+  const readReceipt = (waitMs = 0) => app.inject({
+    method: "GET", url: waitMs ? `${receiptUrl}?waitMs=${waitMs}` : receiptUrl, headers: browserHeaders,
+  });
+  assert.equal((await readReceipt()).json().operation.state, "accepted", "ordinary reads still return immediately");
+  assert.equal((await readReceipt(5)).json().operation.state, "accepted", "a bounded wait can expire without a host result");
+  let settled = false;
+  const receipt = readReceipt(5_000).then(response => { settled = true; return response; });
+  await new Promise(resolve => setImmediate(resolve));
+  agentSocket.send(JSON.stringify({ type: "maintenance.result", operationId: projectOffer.operationId, state: "running" }));
+  agentSocket.send(JSON.stringify({ type: "ping" }));
+  await agentInbox.next("pong");
+  assert.equal(settled, false, "running is not a terminal receipt");
+  assert.equal((await readReceipt(5_000)).json().operation.state, "running", "duplicate waiters fall back to a normal read");
+  const completedAt = Date.now();
   agentSocket.send(JSON.stringify({ type: "maintenance.result", operationId: projectOffer.operationId, state: "failed", error: { code: "TEST_ONLY", message: "test completed" } }));
+  const terminal = await receipt;
+  assert.equal(terminal.json().operation.state, "failed");
+  assert.equal(terminal.headers["cache-control"], "no-store");
+  assert.ok(Date.now() - completedAt < 3_000, "the socket result wakes the reader before its 5s timeout");
+  agentSocket.send(JSON.stringify({ type: "ping" }));
+  await agentInbox.next("pong");
+
+  const batchTarget = { machineId: agentCredential.machineId, path: "/work/shared", alias: "shared",
+    createDirectory: true, providers: ["codex", "antigravity"], clientMutationId: "create-project-for-agents" };
+  const requestBatch = () => app.inject({ method: "POST", url: "/api/projects", headers: browserHeaders, payload: batchTarget });
+  assert.equal((await requestBatch()).statusCode, 409, "legacy host cannot silently receive a batch");
+  agentSocket.send(JSON.stringify({ type: "heartbeat", capacity: "idle", activeTurns: 0,
+    discovery: { state: "ready", projectRegistrationProviders: batchTarget.providers } }));
+  await agentInbox.next("heartbeat.ack");
+  const batch = await requestBatch();
+  assert.equal(batch.statusCode, 202, batch.body);
+  const batchOffer = await agentInbox.next("maintenance.offer");
+  assert.equal(batchOffer.operationType, "project.add");
+  assert.deepEqual(batchOffer.recoveryTarget, {
+    path: batchTarget.path, alias: batchTarget.alias, createDirectory: true, providers: ["antigravity", "codex"],
+  });
+  agentSocket.send(JSON.stringify({ type: "maintenance.result", operationId: batchOffer.operationId, state: "failed",
+    error: { code: "TEST_ONLY", message: "test completed" } }));
   agentSocket.send(JSON.stringify({ type: "ping" }));
   await agentInbox.next("pong");
 
@@ -351,6 +406,17 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   assert.equal(hostRequest.statusCode,202,hostRequest.body);
   const hostOffer=await agentInbox.next("maintenance.offer");
   assert.deepEqual(hostOffer.recoveryTarget,nativePayload.nativeRequest);
+  const history = await app.inject({ method: "GET", url: hostUrl, headers: browserHeaders });
+  assert.ok(history.json().operations.some((op: {operationId: string}) => op.operationId === hostOffer.operationId));
+  const historyTag = history.headers.etag;
+  assert.ok(historyTag);
+  const checkHistory = () => app.inject({method: "GET", url: hostUrl, headers: {...browserHeaders, "if-none-match": historyTag}});
+  const unchangedHistory = await checkHistory();
+  assert.equal(unchangedHistory.statusCode, 304);
+  assert.equal(unchangedHistory.body, "");
+  assert.equal(unchangedHistory.headers.etag, historyTag);
+  assert.equal(unchangedHistory.headers["cache-control"], "no-store");
+  assert.equal((await app.inject({method:"GET",url:hostUrl,headers:{"if-none-match":historyTag}})).statusCode, 401);
   const duplicateHost=await app.inject({method:"POST",url:hostUrl,headers:browserHeaders,payload:nativePayload});
   assert.equal(duplicateHost.json().operation.operationId,hostRequest.json().operation.operationId);
   await agentInbox.next("maintenance.offer");
@@ -359,6 +425,10 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   agentSocket.send(JSON.stringify({type:"ping"}));await agentInbox.next("pong");
   const nativeReceipt=await app.inject({method:"GET",url:`/api/operations/${hostOffer.operationId}`,headers:browserHeaders});
   assert.equal(nativeReceipt.json().operation.state,"succeeded");assert.equal(nativeReceipt.body.includes("must-not-persist"),false);
+  const changedHistory = await checkHistory();
+  assert.equal(changedHistory.statusCode, 200);
+  assert.notEqual(changedHistory.headers.etag, historyTag);
+  assert.equal(changedHistory.body.includes("must-not-persist"), false);
 
   const createSession = await app.inject({
     method: "POST",
@@ -397,7 +467,7 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
     timestampBeforeRehello,
   );
 
-  agentSocket.send(JSON.stringify({
+  const routineHello = {
     type: "hello",
     producerEpoch: "producer-epoch-1",
     appServerEpoch: "app-server-epoch-1",
@@ -422,7 +492,8 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
       leaseVersion: 1,
     }],
     sessions: [],
-  }));
+  };
+  agentSocket.send(JSON.stringify(routineHello));
   const reconciliation = await agentInbox.next("hello.ack");
   assert.equal((reconciliation.sessions as Record<string, string>)[session.logicalSessionId], undefined);
   assert.equal(
@@ -500,8 +571,76 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   assert.equal(dashboardView.compatibilityProfile.validationStatus, "verified");
   assert.equal(dashboardView.compatibilityProfile.managedCodexVersion, "0.154.0");
   assert.equal(dashboardView.compatibilityProfile.schemaHash, "d3eace08be5dca386bfd1f1e8df650058b4113f1e10870a284d775d75517576a");
+  const getPanelRead = (url: string, compressed = false) => app.inject({
+    method: "GET", url, headers: { cookie, ...(compressed ? { "accept-encoding": "gzip" } : {}) },
+  });
+  const panel = (await getPanelRead("/api/dashboard?view=panel")).json();
+  const bootPath = "/api/dashboard?view=panel&bootstrap=1";
+  const opened = await getPanelRead(bootPath + "&openSession=" + encodeURIComponent(session.logicalSessionId) + "&historyLimit=40");
+  const boot = opened.json();
+  assert.equal(boot.auth.authenticated, true);
+  assert.equal(boot.auth.clientSessionId, (await getPanelRead("/api/auth/status")).json().clientSessionId);
+  assert.equal(opened.headers["x-csrf-token"], (await getPanelRead("/api/auth/status")).json().csrfToken);
+  assert.equal(opened.body.includes(String(opened.headers["x-csrf-token"])), false);
+  assert.deepEqual(boot.openSession.detail, (await getPanelRead(`/api/sessions/${session.logicalSessionId}?receiptPayload=summary&approvals=pending`)).json());
+  assert.deepEqual(boot.openSession.history, (await getPanelRead(`/api/sessions/${session.logicalSessionId}/events?limit=40&compact=1&images=links`)).json());
+  for (const headers of [{}, { cookie: "invalid-cookie" }]) {
+    const guest = await app.inject({method:"GET",url:bootPath+"&openSession=missing",headers});
+    assert.equal(guest.statusCode,401);
+    assert.equal(typeof guest.json().appleWeb, "boolean");
+    assert.equal(guest.json().openSession, undefined);
+    assert.equal(guest.headers["x-csrf-token"], undefined);
+  }
+  const foreign = await app.inject({method:"GET",url:bootPath,headers:{cookie,"sec-fetch-site":"cross-site"}});
+  assert.equal(foreign.statusCode,403);
+  assert.equal(foreign.headers["x-csrf-token"],undefined);
+  for (const value of ["", "%00", "x".repeat(201), "id&openSession=second"]) {
+    const malformed = await getPanelRead(bootPath + "&openSession=" + value);
+    assert.equal(malformed.statusCode, 400);
+    assert.equal(malformed.headers["x-csrf-token"], undefined);
+  }
+  assert.equal((await getPanelRead(bootPath+"&openSession=missing")).json().openSession.error.status,404);
+  const warmPanel = (version: string, compressed = false) => app.inject({
+    method: "GET", url: bootPath, headers: { cookie, "x-panel-sections": version, ...(compressed ? { "accept-encoding": "gzip" } : {}) },
+  });
+  const warm = (await warmPanel("v1")).json();
+  assert.equal(boot.panelSections, undefined);
+  assert.match(warm.panelSections, /^v1(?:\.[\w-]{43}){2}$/);
+  const nextHeartbeat = new Date().toISOString();
+  db.run("UPDATE machines SET last_heartbeat_at=? WHERE machine_id=?", nextHeartbeat, agentCredential.machineId);
+  const idlePanel = await warmPanel(warm.panelSections);
+  const idle = idlePanel.json();
+  assert.equal(idle.panelSections, warm.panelSections);
+  assert.equal(idlePanel.headers["x-csrf-token"], opened.headers["x-csrf-token"]);
+  assert.equal(idlePanel.headers["cache-control"], "no-store");
+  assert.deepEqual(idle.auth, warm.auth);
+  assert.ok(idle.machineHeartbeats.includes(nextHeartbeat));
+  for (const key of ["machines","projects","sessionCatalogs","recentSessions","activitySessions"]) assert.equal(idle[key], undefined);
+  const fullPanel = await getPanelRead(bootPath, true);
+  const reduced = await warmPanel(warm.panelSections, true);
+  assert.match(String(reduced.headers.vary), /X-Panel-Sections/i);
+  assert.match(String(fullPanel.headers.vary), /X-Panel-Sections.*Accept-Encoding/i);
+  assert.ok(reduced.rawPayload.length < fullPanel.rawPayload.length);
+  t.diagnostic(`warm dashboard fixture response bodies with gzip accepted: ${fullPanel.rawPayload.length} → ${reduced.rawPayload.length} bytes`);
+
+  assert.ok(panel.recentSessions.some((row: { logicalSessionId: string }) => row.logicalSessionId === session.logicalSessionId));
+  assert.ok(panel.activitySessions.includes(session.logicalSessionId), "a recent managed session is referenced once");
+  assert.deepEqual(panel.approvals, (await getPanelRead("/api/approvals?state=pending")).json().approvals);
+  assert.deepEqual(panel.projects, (await getPanelRead("/api/projects?limit=100")).json().items);
+  for (const collection of ["sessions", "projects"]) {
+    const url = `/api/${collection}?limit=1`;
+    const legacy = (await getPanelRead(url)).json();
+    const compact = (await getPanelRead(url + "&compact=1")).json();
+    assert.deepEqual(legacy[collection], legacy.items);
+    assert.deepEqual(compact, { items: legacy.items, nextCursor: legacy.nextCursor, total: legacy.total });
+  }
+  const legacyBodies = await Promise.all(["/api/dashboard", "/api/projects?limit=100", "/api/approvals?state=pending"].map(url => getPanelRead(url, true)));
+  const legacyBytes = legacyBodies.reduce((sum, response) => sum + response.rawPayload.length, 0);
+  const panelBytes = (await getPanelRead("/api/dashboard?view=panel", true)).rawPayload.length;
+  assert.ok(panelBytes < legacyBytes, `panel response ${panelBytes} bytes, original three responses ${legacyBytes} bytes with gzip accepted`);
+  t.diagnostic(`dashboard fixture response bodies with gzip accepted: ${legacyBytes} → ${panelBytes} bytes`);
   const sessionView = await app.inject({ method: "GET", url: `/api/sessions/${session.logicalSessionId}`, headers: { cookie } });
-  const sessionViewBody = json<{ session: { historyCompleteness: string; turnControlVersion: number; projectLeaseVersion: number } }>(sessionView.body);
+  const sessionViewBody = json<{ session: { historyCompleteness: string; turnControlVersion: number; projectLeaseVersion: number; projectId: string } }>(sessionView.body);
   assert.equal(sessionViewBody.session.historyCompleteness, "complete");
   assert.equal(sessionViewBody.session.turnControlVersion, 1);
   assert.equal(sessionViewBody.session.projectLeaseVersion, 1);
@@ -563,12 +702,30 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
     },
     payload: { prompt: "Run the integration test" },
   };
-  const commandResponse = await app.inject({
+  agentSocket.send(JSON.stringify(routineHello));
+  const sendCycle = await agentInbox.next("hello.ack");
+  const staleSteerId = "mutation-stale-steer-after-sync";
+  const staleSteer = app.inject({
+    method: "POST", url: `/api/sessions/${session.logicalSessionId}/commands`, headers: browserHeaders,
+    payload: {type:"turn.steer", clientMutationId:staleSteerId, payload:{prompt:"original turn only"},
+      precondition:{nativeTurnId:"already-finished",turnControlVersion:1}},
+  }).then(response => response);
+  let answered = false;
+  const submission = app.inject({
     method: "POST",
     url: `/api/sessions/${session.logicalSessionId}/commands`,
     headers: browserHeaders,
     payload: commandBody,
-  });
+  }).then(response => { answered = true; return response; });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(answered, false, "hold the original HTTP request during routine sync");
+  assert.ok(!db.get("SELECT 1 FROM commands WHERE client_mutation_id=?", mutation));
+  await completeReconciliation(agentSocket, agentInbox, sendCycle, routineHello.reconciliationStreams);
+  const rejectedSteer = await staleSteer;
+  assert.equal(rejectedSteer.statusCode, 409, rejectedSteer.body);
+  assert.equal(JSON.parse(rejectedSteer.body).error.code, "NO_ACTIVE_TURN");
+  assert.ok(!db.get("SELECT 1 FROM commands WHERE client_mutation_id=?", staleSteerId));
+  const commandResponse = await submission;
   assert.equal(commandResponse.statusCode, 202, commandResponse.body);
   const offered = await agentInbox.next("command.offer");
   assert.equal(offered.transportGeneration, 1);
@@ -628,6 +785,11 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   sockets.push(compactSocket); await compactInbox.next("welcome");
   compactSocket.send(JSON.stringify({type:"subscribe",logicalSessionId:session.logicalSessionId,notificationsOnly:true}));
   assert.deepEqual((await compactInbox.next("snapshot")).events,[]);
+  const sessionRead = await getPanelRead(`/api/sessions/${session.logicalSessionId}?receiptPayload=summary&approvals=pending`);
+  compactSocket.send(JSON.stringify({type:"subscribe",logicalSessionId:session.logicalSessionId,notificationsOnly:true,snapshot:"revision-v1"}));
+  const compactRevision = await compactInbox.next("snapshot");
+  assert.deepEqual(compactRevision,{type:"snapshot",logicalSessionId:session.logicalSessionId,detailRevision:sessionRead.json().detailRevision});
+
   const machineFrames: Record<string, unknown>[]=[];
   const captureMachine=(raw:RawData)=>{const frame=JSON.parse(raw.toString());if(frame.type.startsWith("machine."))machineFrames.push(frame);};
   compactSocket.on("message",captureMachine);
@@ -710,6 +872,7 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   assert.deepEqual((await compactInbox.next("snapshot")).events,[]);
 
 
+
   const compactHistory = await app.inject({method:"GET",url:`/api/sessions/${session.logicalSessionId}/events?limit=100&compact=1`,headers:browserHeaders});
   assert.equal(compactHistory.statusCode,200); assert.equal(JSON.parse(compactHistory.body).events,undefined);
   assert.equal(JSON.parse(compactHistory.body).items.length,1);
@@ -764,6 +927,32 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   }));
   assert.equal((await agentInbox.next("event.ack")).sessionSeq, 2);
 
+  const detail = await app.inject({method:"GET",url:`/api/sessions/${session.logicalSessionId}?receiptPayload=summary&approvals=pending`,headers:browserHeaders});
+  assert.equal(detail.statusCode,200,detail.body);
+  const conditionalDetail = (cookieValue: string) => app.inject({
+    method: "GET", url: `/api/sessions/${session.logicalSessionId}?receiptPayload=summary&approvals=pending`,
+    headers: { cookie: cookieValue, "if-none-match": String(detail.headers.etag), "accept-encoding":"gzip" },
+  });
+  assert.equal(detail.headers.etag, `W/"${detail.json().detailRevision}"`);
+  const unchanged = await conditionalDetail(cookie);
+  assert.equal(unchanged.statusCode, 304);
+  assert.equal(unchanged.headers.etag, detail.headers.etag);
+  assert.equal(unchanged.headers.vary, detail.headers.vary);
+  assert.equal(unchanged.headers["cache-control"], "no-store");
+  assert.equal(unchanged.body, "");
+  assert.equal((await conditionalDetail("invalid-cookie")).statusCode, 401);
+  const changedPanel = (await warmPanel(warm.panelSections)).json();
+  assert.notEqual(changedPanel.panelSections, warm.panelSections);
+  assert.ok(Array.isArray(changedPanel.recentSessions));
+  assert.ok(changedPanel.approvals.some((row:{approvalId:string})=>row.approvalId==="approval-0001"));
+  const compressedDetail = await getPanelRead(`/api/sessions/${session.logicalSessionId}?receiptPayload=summary&approvals=pending`, true);
+  t.diagnostic(`idle conditional session detail with gzip accepted: ${compressedDetail.rawPayload.length} → ${unchanged.rawPayload.length} bytes`);
+  assert.deepEqual(detail.json().approvals.map((approval:{approvalId:string})=>approval.approvalId),["approval-0001"]);
+  const projectUsage = await app.inject({method:"GET",url:`/api/projects/usage-summaries?project=${sessionViewBody.session.projectId}&project=missing`,headers:browserHeaders});
+  assert.equal(projectUsage.statusCode,200,projectUsage.body);
+  assert.deepEqual(projectUsage.json().summaries.map((entry:{id:string})=>entry.id),[sessionViewBody.session.projectId]);
+  assert.deepEqual(projectUsage.json().summaries[0].usage.topSessions,[]);
+
   const approvalDecision = await app.inject({
     method: "POST",
     url: "/api/approvals/approval-0001/decision",
@@ -777,6 +966,12 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
     agentSocket.send(JSON.stringify({ type: "command.ack", dispatchAttemptId: approvalOffer.dispatchAttemptId, state }));
     await agentInbox.next("command.ack.confirmed");
   }
+  const afterDecision = (await getPanelRead(`/api/sessions/${session.logicalSessionId}?receiptPayload=summary&approvals=pending`)).json();
+  assert.equal((await conditionalDetail(cookie)).statusCode, 200);
+  assert.equal(afterDecision.session.latestSessionSeq, detail.json().session.latestSessionSeq);
+  assert.notEqual(afterDecision.detailRevision, detail.json().detailRevision, "the subscription detects approval and receipt changes between durable events");
+  compactSocket.send(JSON.stringify({type:"subscribe",logicalSessionId:session.logicalSessionId,notificationsOnly:true,snapshot:"revision-v1"}));
+  assert.equal((await compactInbox.next("snapshot")).detailRevision, afterDecision.detailRevision);
 
   agentSocket.send(JSON.stringify({
     type: "event.append",
@@ -876,6 +1071,7 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
   }));
   const oldEpochAck = await restartedInbox.next("event.ack");
   assert.equal(oldEpochAck.nextExpectedHostSeq, 5);
+  const finalReply = { item: {type:"agentMessage",phase:"final_answer",text:"Verified after restart"} };
   restartedSocket.send(JSON.stringify({
     type: "event.append",
     event: {
@@ -883,14 +1079,20 @@ test("P0a pairing, signed agent transport, leases, commands, approvals, and dura
       producerEpoch: "producer-epoch-2",
       appServerEpoch: "app-server-epoch-2",
       eventId: "event-new-epoch-0001",
-      payloadHash: payloadHash({ item: "after-restart" }),
+      payloadHash: payloadHash(finalReply),
+      nativeTurnId: "after-restart-turn",
       hostSeq: 1,
       type: "item.completed",
-      payload: { item: "after-restart" },
+      payload: finalReply,
     },
   }));
   const newEpochAck = await restartedInbox.next("event.ack");
   assert.equal(newEpochAck.nextExpectedHostSeq, 2);
+  const conclusionsUrl = `/api/sessions/${session.logicalSessionId}/conclusions`;
+  const conclusions = await app.inject({method:"GET",url:conclusionsUrl,headers:browserHeaders});
+  assert.equal(conclusions.statusCode,200,conclusions.body);
+  assert.deepEqual(JSON.parse(conclusions.body).items.map((i:{body:string})=>i.body), ["Verified after restart"]);
+  assert.equal((await app.inject({method:"GET",url:conclusionsUrl})).statusCode,401);
   await completeReconciliation(
     restartedSocket,
     restartedInbox,
@@ -1235,6 +1437,16 @@ test("origin and CSRF baseline reject cross-site mutations", async (t) => {
     headers: { origin: "https://evil.example", cookie, "x-csrf-token": json<LoginResult>(login.body).csrfToken },
   });
   assert.equal(crossSite.statusCode, 403);
+  const bootPath = "/api/dashboard?view=panel&bootstrap=1";
+  const boot = await app.inject({method:"GET",url:bootPath,headers:{cookie}});
+  const csrf = String(boot.headers["x-csrf-token"]);
+  const revoked = await app.inject({method:"POST",url:"/api/auth/logout",headers:{cookie,origin,"x-csrf-token":csrf}});
+  assert.equal(revoked.statusCode,200);
+  const expired = await app.inject({method:"GET",url:bootPath+"&openSession=prior",headers:{cookie}});
+  assert.equal(expired.statusCode,401);
+  assert.equal(expired.json().error.code,"SESSION_INVALID");
+  assert.equal(expired.json().openSession,undefined);
+  assert.equal(expired.headers["x-csrf-token"],undefined);
 });
 
 test("Project turn reservation atomically fences concurrent starts and keeps UNKNOWN frozen", async (t) => {
@@ -1244,7 +1456,7 @@ test("Project turn reservation atomically fences concurrent starts and keeps UNK
   await app.ready();
   assert.equal(
     Number((db.sqlite.prepare("PRAGMA user_version").get() as { user_version: number }).user_version),
-    db.backend === "postgresql" ? baseline.sqliteVersion : 73,
+    db.backend === "postgresql" ? baseline.sqliteVersion : 76,
   );
 
   const login = await app.inject({
@@ -1256,7 +1468,12 @@ test("Project turn reservation atomically fences concurrent starts and keeps UNK
   assert.equal(login.statusCode, 200, login.body);
   const loginBody = json<LoginResult>(login.body);
   const cookie = cookieFromSetCookie(login.headers["set-cookie"]);
-  const browserHeaders = { cookie, ...csrfHeaders(loginBody.csrfToken, origin) };
+  const setupResponse=await app.inject({method:'POST',url:'/api/settings/totp/begin',headers:{cookie,...csrfHeaders(loginBody.csrfToken,origin)},payload:{}});
+  const setup=setupResponse.json();
+  const step=Math.floor(Date.now()/30000);
+  const bound=await app.inject({method:'POST',url:'/api/settings/totp/confirm',headers:{cookie,...csrfHeaders(loginBody.csrfToken,origin)},payload:{id:setup.id,code:totp(setup.secret,step)}});
+  assert.equal(bound.statusCode,200,bound.body);
+  const browserHeaders = { cookie, ...csrfHeaders(loginBody.csrfToken, origin), 'x-panel-totp':totp(setup.secret,step+1) };
   const owner = db.get<{ workspace_id: string; user_id: string }>(
     "SELECT workspace_id,user_id FROM users WHERE email=?",
     "admin@example.test",
@@ -1389,10 +1606,28 @@ test("Project turn reservation atomically fences concurrent starts and keeps UNK
     db.run("UPDATE machines SET command_types_json=? WHERE machine_id=?", JSON.stringify(COMMAND_TYPES), machineId);
     db.run("UPDATE execution_segments SET native_thread_id='native-test' WHERE execution_segment_id=?", session.executionSegmentId);
     const request = { ...startPayload(session, leases[0]!.leaseId, "native-rename-test"), type: "thread.rename", precondition: { nativeThreadId: "native-test", threadControlVersion: session.threadControlVersion, expectedActiveTurnId: null, projectLeaseVersion: session.projectLeaseVersion }, payload: { name: "Renamed on host" } };
+    const unverified = await app.inject({method:"POST",url,headers:{cookie,...csrfHeaders(loginBody.csrfToken,origin)},payload:request});
+    assert.equal(unverified.statusCode,403,unverified.body);
+    const collision = await app.inject({method:"POST",url,headers:browserHeaders,payload:{...request,payload:{name:"  ＣＯＮＣＵＲＲＥＮＴ B  "}}});
+    assert.equal(collision.json().error.code,"THREAD_NAME_DUPLICATE",collision.body);
     const rename = await app.inject({ method: "POST", url, headers: browserHeaders, payload: request });
     assert.equal(rename.statusCode, 202, rename.body);
     const storedRename = db.get<{ precondition_json: string }>("SELECT precondition_json FROM commands WHERE client_mutation_id=?", request.clientMutationId)!;
     assert.equal(JSON.parse(storedRename.precondition_json).expectedTitle, db.get<{ title: string }>("SELECT title FROM logical_sessions WHERE logical_session_id=?", session.logicalSessionId)!.title);
+
+    // A different project has its own operation lock, but shares this agent's namespace.
+    const other = sessions[1]!;
+    db.run(`INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,lease_version,created_at,last_reported_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`, "rename-worktree", owner.workspace_id, machineId, "rename-other", "Other worktree", "/work/other", "sha256:rename-other", 1, timestamp, timestamp);
+    db.run("UPDATE logical_sessions SET project_id=? WHERE logical_session_id=?", "rename-worktree", other.logicalSessionId);
+    db.run("UPDATE execution_segments SET native_thread_id='other-native' WHERE execution_segment_id=?", other.executionSegmentId);
+    const coordinator = new CoordinationService(db, testConfig);
+    const principal = new AuthService(db, testConfig).authenticateToken(cookie.slice(cookie.indexOf("=") + 1));
+    assert.throws(() => coordinator.createCommand(principal, other.logicalSessionId, {
+      ...startPayload(other, leases[1]!.leaseId, "rename-duplicate-in-flight"), type: "thread.rename",
+      precondition: { ...request.precondition, nativeThreadId:"other-native", threadControlVersion:other.threadControlVersion },
+      payload: {name:"RENAMED ON HOST"},
+    }), {code:"THREAD_NAME_DUPLICATE"});
 
     assert.equal((await app.inject({ method: "POST", url, headers: browserHeaders, payload: request })).statusCode, 200, "same mutation must replay");
     const blocked = await app.inject({ method: "POST", url, headers: browserHeaders, payload: startPayload(session, leases[0]!.leaseId, "native-race-start") });

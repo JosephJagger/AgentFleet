@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { open, realpath } from "node:fs/promises";
 import { relative, isAbsolute, join, resolve } from "node:path";
 import { tokenUsage } from "./usage.js";
@@ -18,6 +19,24 @@ async function openVerifiedRollout(home: string | undefined, path: string | unde
   return { file, stat };
 }
 
+/** Fingerprint only a verified native record. Never trust timestamps without file identity. */
+export async function nativeHistoryFingerprint(home: string | undefined, path: string | undefined, threadId: string): Promise<string | undefined> {
+  try {
+    const verified = await openVerifiedRollout(home, path);
+    if (!verified) return;
+    try {
+      const head = Buffer.alloc(Math.min(verified.stat.size, 64 * 1024));
+      const { bytesRead } = await verified.file.read(head, 0, head.length, 0);
+      const header = JSON.parse(head.subarray(0, bytesRead).toString("utf8").split("\n")[0]!);
+      if (header?.type !== "session_meta" || header?.payload?.id !== threadId) return;
+      const after = await verified.file.stat();
+      const key = (s: typeof after) => [s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs].join(":");
+      if (key(after) !== key(verified.stat)) return;
+      return `v1:${key(after)}`;
+    } finally { await verified.file.close(); }
+  } catch { return; }
+}
+
 /** The immutable rollout header is the authoritative cwd when thread/list briefly reports another thread's cwd. */
 export async function readNativeSessionCwd(home: string | undefined, path: string | undefined, threadId: string): Promise<string | undefined> {
   try {
@@ -36,7 +55,7 @@ export async function readNativeSessionCwd(home: string | undefined, path: strin
 
 // Read only native counters; never resume the thread or acquire its writer lock.
 // Bound reads even when a rollout contains large inline images or a partial append.
-export async function readNativeUsage(home: string | undefined, path: string | undefined, threadId: string): Promise<{ usage: Record<string, unknown>; occurredAt: string } | undefined> {
+async function readNativeUsageUncached(home: string | undefined, path: string | undefined, threadId: string): Promise<{ usage: Record<string, unknown>; occurredAt: string } | undefined> {
   if (!home || !path) return;
   try {
     const verified = await openVerifiedRollout(home, path);
@@ -69,4 +88,41 @@ export async function readNativeUsage(home: string | undefined, path: string | u
       }
     } finally { await file.close(); }
   } catch { /* Missing, rotated, or inaccessible history must not disable sync. */ }
+}
+
+// Caching is bound to the verified record, not a timer. No token-count tail (and
+// its embedded image lines) is re-read while the source remains unchanged.
+const usageCache = new Map<string, {fingerprint:string;value:Awaited<ReturnType<typeof readNativeUsageUncached>>}>();
+export async function readNativeUsage(home: string | undefined, path: string | undefined, threadId: string) {
+  const fingerprint = await nativeHistoryFingerprint(home,path,threadId);
+  const key = JSON.stringify([home,path,threadId]);
+  const prior = usageCache.get(key);
+  if (fingerprint && prior?.fingerprint === fingerprint) return prior.value;
+  const value = await readNativeUsageUncached(home,path,threadId);
+  if (fingerprint && await nativeHistoryFingerprint(home,path,threadId) === fingerprint) {
+    if (usageCache.size >= 1000) usageCache.delete(usageCache.keys().next().value!);
+    usageCache.set(key,{fingerprint,value});
+  }
+  return value;
+}
+
+export async function claudeHistoryFingerprint(path: string | undefined, threadId: string): Promise<string | undefined> {
+  if (!path || !/^claude_[a-f0-9-]{36}$/i.test(threadId)) return;
+  let file: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    const root = await realpath(process.env.CLAUDE_CONFIG_DIR || join(homedir(),".claude"));
+    const target = await realpath(path), child = relative(join(root,"projects"),target);
+    if (target !== resolve(path) || child.startsWith("..") || isAbsolute(child) || !target.endsWith(threadId.slice(7)+".jsonl")) return;
+    file = await open(target,"r"); const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1) return;
+    const buffer = Buffer.alloc(Math.min(stat.size,64*1024));
+    const {bytesRead} = await file.read(buffer,0,buffer.length,0);
+    // The SDK identity plus the canonical session filename bind this source.
+    // Claude may begin with a file-history snapshot without a sessionId.
+    const first = JSON.parse(buffer.subarray(0,bytesRead).toString("utf8").split("\n")[0]!);
+    if (first?.sessionId !== undefined && first.sessionId !== threadId.slice(7)) return;
+    const after = await file.stat();
+    const key = (s: typeof stat) => [s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs].join(":");
+    return key(stat) === key(after) ? `claude-v1:${key(after)}` : undefined;
+  } catch { return; } finally { await file?.close(); }
 }

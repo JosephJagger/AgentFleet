@@ -76,3 +76,17 @@ test("removed shared browser and manual collaboration endpoints cannot dispatch 
   }
   assert.equal(f.db.get<{ n: number }>("SELECT count(*) n FROM commands")?.n, 0);
 });
+
+test("the Swarm board is exclusive to Antigravity and uses the bound session", async t => {
+  const f = await fixture(t);
+  const board = {provider:"antigravity", board:null};
+  const calls = t.mock.method(NativeSubagentsBroker.prototype, "read", async () => board);
+  assert.equal((await f.read({view:"swarm"})).statusCode, 400);
+  f.db.run("UPDATE projects SET provider='antigravity' WHERE project_id='p'");
+  assert.equal((await f.read({view:"swarm",childId:"other"})).statusCode, 400);
+  assert.equal(calls.mock.callCount(), 0);
+  const response = await f.read({view:"swarm"});
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json(), board);
+  assert.equal(calls.mock.callCount(), 1);
+});

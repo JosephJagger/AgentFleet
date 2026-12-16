@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
 import type { FleetSession, TimelineEvent } from '../lib/types';
-import { timelineItems } from '../lib/timeline-items';
+import { conversationTimelineItems } from '../lib/timeline-items';
 import { t } from '../i18n';
 import { ConversationViewport } from './ConversationViewport';
 import './search-message-context.css';
@@ -21,7 +21,7 @@ export function SearchMessageContext({session,eventId,onReturnToLatest,renderEve
     }).catch(()=>{if(!abort.signal.aborted)setError(true);}).finally(()=>{if(!abort.signal.aborted)setBusy(false);});
     return()=>abort.abort();
   },[session.id,eventId,session.projectionEpoch,session.contentEpoch,attempt]);
-  const events=useMemo(()=>timelineItems(page?.events??[]),[page]);
+  const events=useMemo(()=>conversationTimelineItems(page?.events??[],eventId),[page,eventId]);
   const source=page?.events.find(event=>event.id===eventId);
   const target=source&&events.find(event=>event.sessionSeq===source.sessionSeq&&event.payloadState==='present');
   const found=Boolean(target);

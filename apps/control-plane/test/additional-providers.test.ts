@@ -1,3 +1,5 @@
+import {DevinPreferencesService} from '../src/devin-preferences.js';
+import {AntigravityPreferencesService} from '../src/antigravity-preferences.js';
 import test from 'node:test';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -8,10 +10,11 @@ import {loadConfig} from '../src/config.js';
 import {AuthService} from '../src/auth.js';
 import {RegistryService} from '../src/registry.js';
 import {CoordinationService} from '../src/coordination.js';
-import {CursorPreferencesService} from '../src/cursor-preferences.js';
+import {payloadHash} from '../src/crypto.js';
+import {FileTransfers} from '../src/file-transfers.js';
 import {GrokPreferencesService} from '../src/grok-preferences.js';
 import {sessionActions} from '../src/capabilities.js';
-import {ACP_PROVIDER_IDS,unavailableCapabilities} from '../src/provider-catalog.js';
+import {ACP_PROVIDER_IDS,ACTIVE_ACP_PROVIDER_IDS,unavailableCapabilities} from '../src/provider-catalog.js';
 const ready={installed:true,version:'fixture-1.0.0',state:'ready',checkedAt:new Date().toISOString(),capabilities:{...unavailableCapabilities(),create:true,prompt:true,resume:true,history:true,approval:true,input:true,cancel:true}};
 function fixture(path=':memory:'){
  const config={...loadConfig({AUTH_MODE:'password',ADMIN_EMAIL:'acp@example.test',ADMIN_PASSWORD:'provider-fixture-password',PUBLIC_ORIGIN:'http://provider.test',COOKIE_SECURE:'false',LOG_LEVEL:'silent'}),databasePath:':memory:'};
@@ -23,9 +26,9 @@ function fixture(path=':memory:'){
  for(const provider of ACP_PROVIDER_IDS)db.run(`INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,created_at,last_reported_at,provider) VALUES(?,?,'m',?,?,?,?,?,?,?)`,provider,workspaceId,provider,provider,`/fixture/${provider}`,provider,at,at,provider);
  return {db,registry,coordination,principal};
 }
-test('five providers survive storage and discovery without becoming Codex',t=>{
+test('ACP providers survive storage and discovery without becoming Codex',t=>{
  const f=fixture();t.after(()=>f.db.close());
- for(const provider of ACP_PROVIDER_IDS){
+ for(const provider of ACTIVE_ACP_PROVIDER_IDS){
   const s=f.registry.createSession(f.principal,'m',provider,undefined,`new-${provider}`);
   assert.equal(f.registry.getSession(f.principal,s.logicalSessionId).provider,provider);
   const actions=sessionActions(f.db,s.logicalSessionId,f.principal.clientSessionId);
@@ -68,12 +71,12 @@ test('schema 60 migration preserves project IDs, sessions, references and reopen
  const indexes=f.db.all<{sql:string}>("SELECT sql FROM sqlite_master WHERE tbl_name='projects' AND type IN ('index','trigger') AND sql IS NOT NULL");
  f.db.sqlite.exec('PRAGMA foreign_keys=OFF');
  f.db.transaction(()=>{
-  f.db.sqlite.exec(original.replace(/CREATE TABLE ["`]?projects["`]?/i,'CREATE TABLE projects_v60').replace("'codex','claude','qwen','kimi','cursor','codebuddy','grok'","'codex','claude'"));
+  f.db.sqlite.exec(original.replace(/CREATE TABLE ["`]?projects["`]?/i,'CREATE TABLE projects_v60').replace("'codex','claude','qwen','kimi','cursor','codebuddy','grok','antigravity','devin'","'codex','claude'"));
   f.db.sqlite.exec('INSERT INTO projects_v60 SELECT * FROM projects;DROP TABLE projects;ALTER TABLE projects_v60 RENAME TO projects');
   for(const index of indexes)f.db.sqlite.exec(index.sql);f.db.sqlite.exec('PRAGMA user_version=60');
  });f.db.close();
  let upgraded=new ControlPlaneDatabase(path);
- assert.equal(upgraded.get<{n:number}>('SELECT count(*) AS n FROM projects')?.n,5);
+ assert.equal(upgraded.get<{n:number}>('SELECT count(*) AS n FROM projects')?.n,ACP_PROVIDER_IDS.length);
  assert.equal(upgraded.get<{title:string}>('SELECT title FROM logical_sessions WHERE logical_session_id=?',session.logicalSessionId)?.title,'Retained synthetic history');
  assert.deepEqual(upgraded.all('PRAGMA foreign_key_check'),[]);
  upgraded.run("UPDATE projects SET provider='qwen' WHERE project_id='qwen'");upgraded.close();upgraded=new ControlPlaneDatabase(path);
@@ -86,7 +89,7 @@ test('schema 61 runtime-operation migration preserves existing receipts and inde
  f.db.run(`INSERT INTO machine_operations(operation_id,machine_id,workspace_id,actor_client_session_id,client_mutation_id,type,state,created_at,updated_at,expires_at,result_json) VALUES('old-operation','m',?,?,'unique-mutation','catalog.refresh','succeeded',?,?,?,?)`,f.principal.workspaceId,f.principal.clientSessionId,at,at,at,JSON.stringify({kept:true}));
  const schema=f.db.get<{sql:string}>("SELECT sql FROM sqlite_master WHERE name='machine_operations'")!.sql;const indexes=f.db.all<{sql:string}>("SELECT sql FROM sqlite_master WHERE tbl_name='machine_operations' AND type='index' AND sql IS NOT NULL");
  f.db.transaction(()=>{f.db.sqlite.exec('ALTER TABLE machine_operations RENAME TO old_ops');f.db.sqlite.exec(schema.replace(",'provider.runtime'",''));f.db.sqlite.exec('INSERT INTO machine_operations SELECT * FROM old_ops; DROP TABLE old_ops');for(const index of indexes)f.db.sqlite.exec(index.sql);f.db.sqlite.exec('PRAGMA user_version=61');});f.db.close();
- const upgraded=new ControlPlaneDatabase(path);t.after(()=>upgraded.close());assert.equal(upgraded.get<{user_version:number}>('PRAGMA user_version')?.user_version,73);
+ const upgraded=new ControlPlaneDatabase(path);t.after(()=>upgraded.close());assert.equal(upgraded.get<{user_version:number}>('PRAGMA user_version')?.user_version,76);
  assert.equal(upgraded.get<{result_json:string}>("SELECT result_json FROM machine_operations WHERE operation_id='old-operation'")?.result_json,JSON.stringify({kept:true}));
  assert.ok(upgraded.get<{sql:string}>("SELECT sql FROM sqlite_master WHERE name='machine_operations'")?.sql.includes("'provider.runtime'"));assert.equal(upgraded.all('PRAGMA foreign_key_check').length,0);
  for(const index of indexes)assert.ok(upgraded.get('SELECT 1 FROM sqlite_master WHERE sql=?',index.sql));
@@ -124,7 +127,7 @@ test('provider policy heartbeat preserves newest revision without exposing arbit
 });
 
 const imageFixture='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==';
-for(const provider of [...ACP_PROVIDER_IDS,'claude'] as const)test(`${provider}: image-only command uses its own capability at admission and dispatch`,t=>{
+for(const provider of [...ACTIVE_ACP_PROVIDER_IDS,'claude'] as const)test(`${provider}: image-only command uses its own capability at admission and dispatch`,t=>{
  const f=fixture();t.after(()=>f.db.close());
  if(provider==='claude'){f.db.run("UPDATE projects SET provider='claude' WHERE project_id='qwen'");f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{claude:{installed:true,version:'2.1.296'}}});}
  else f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{[provider]:{...ready,capabilities:{...ready.capabilities,images:true}}}});
@@ -139,7 +142,7 @@ for(const provider of [...ACP_PROVIDER_IDS,'claude'] as const)test(`${provider}:
  const target={machineId:'m',transportGeneration:1,producerEpoch:'image-epoch',appServerEpoch:'image-app'};
  assert.ok(f.coordination.createDispatchAttempt(commandId,target),'Codex image catalog is absent but this provider supports images');
 });
-for(const provider of ACP_PROVIDER_IDS)test(`${provider}: missing images capability refuses input and capability loss invalidates queued delivery`,t=>{
+for(const provider of ACTIVE_ACP_PROVIDER_IDS)test(`${provider}: missing images capability refuses input and capability loss invalidates queued delivery`,t=>{
  const f=fixture();t.after(()=>f.db.close());
  const s=f.registry.createSession(f.principal,'m',provider,undefined,`image-loss-${provider}`);
  const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
@@ -176,11 +179,11 @@ test('Grok discovery retains only validated quota fields and drops raw billing d
 });
 
 
-for(const provider of ['grok','claude'] as const)test(`${provider} append requires explicit support, exact active turn and deduplicates commands`,t=>{
+for(const provider of ['grok','claude','antigravity'] as const)test(`${provider} append requires explicit support, exact active turn and deduplicates commands`,t=>{
  const f=fixture();t.after(()=>f.db.close());
  if(provider==='claude'){f.db.run("UPDATE projects SET provider='claude' WHERE project_id='grok'");f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{claude:{installed:true,version:'2.1.296'}}});}
- const s=f.registry.createSession(f.principal,'m','grok','Native append test','steer-test');
- const nativeId=provider==='claude'?'claude_original':'acp_grok_original';
+ const s=f.registry.createSession(f.principal,'m',provider==='claude'?'grok':provider,'Native append test','steer-test');
+ const nativeId=provider==='claude'?'claude_original':`acp_${provider}_original`;
  f.db.run("UPDATE logical_sessions SET active_turn_id='active-turn',execution_state='running' WHERE logical_session_id=?",s.logicalSessionId);
  f.db.run("UPDATE execution_segments SET native_thread_id=? WHERE logical_session_id=?",nativeId,s.logicalSessionId);
  const input={type:'turn.steer' as const,clientMutationId:'append-once',payload:{prompt:'Supplement the current task'},precondition:{nativeTurnId:'active-turn',turnControlVersion:s.turnControlVersion}};
@@ -194,22 +197,6 @@ for(const provider of ['grok','claude'] as const)test(`${provider} append requir
  assert.equal(f.db.get<{n:number}>("SELECT count(*) n FROM commands WHERE type='turn.steer'")?.n,1);
 });
 
-
-test('Cursor saved native options enter start commands without changing other providers',t=>{
- const f=fixture();t.after(()=>f.db.close());
- f.db.run("UPDATE machines SET agent_version='0.30.127'");
- f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{cursor:{...ready,cursorModels:[{value:'cursor-native',name:'Native Cursor',configOptions:[]}],grokSecret:'never-forward'}}});
- const stored=JSON.parse(f.db.get<{discovery_json:string}>("SELECT discovery_json FROM machines WHERE machine_id='m'")!.discovery_json);
- assert.equal(stored.agentRuntimes.cursor.cursorModels[0].value,'cursor-native');assert.equal(stored.agentRuntimes.cursor.grokSecret,undefined);
- const s=f.registry.createSession(f.principal,'m','cursor',undefined,'cursor-prefs');
- const prefs=new CursorPreferencesService(f.db);
- prefs.write(f.principal,s.logicalSessionId,{revision:0,settings:{options:{model:'cursor-native'},permissionMode:'always'}});
- const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
- f.coordination.createCommand(f.principal,s.logicalSessionId,{type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:'cursor-start',payload:{prompt:'synthetic'},precondition:{executionSegmentId:s.executionSegmentId,threadControlVersion:s.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:s.projectLeaseVersion}});
- const command=f.db.get<{payload_json:string}>("SELECT cc.body_json AS payload_json FROM commands c JOIN command_contents cc USING(command_id) WHERE client_mutation_id='cursor-start'")!;
- assert.deepEqual(JSON.parse(command.payload_json).settings,{options:{model:'cursor-native'},permissionMode:'always'});
- assert.equal(f.db.all('PRAGMA foreign_key_check').length,0);
-});
 
 test('Grok native management survives discovery sanitization and enforces exact managed target',t=>{
  const f=fixture();t.after(()=>f.db.close());
@@ -244,7 +231,7 @@ test('schema 65 upgrade preserves commands, contents, projection and indexes',t=
  });f.db.close();
  for(let reopen=0;reopen<2;reopen++){
   const db=new ControlPlaneDatabase(path);
-  assert.equal(db.get<{user_version:number}>('PRAGMA user_version')?.user_version,73);
+  assert.equal(db.get<{user_version:number}>('PRAGMA user_version')?.user_version,76);
   assert.deepEqual(db.all('SELECT * FROM commands'),before);assert.deepEqual(db.all('SELECT * FROM command_contents'),contents);assert.deepEqual(db.all('SELECT * FROM command_projection'),projection);
   for(const i of indexes)assert.ok(db.get('SELECT 1 FROM sqlite_master WHERE sql=?',i.sql));assert.deepEqual(db.all('PRAGMA foreign_key_check'),[]);db.close();
  }
@@ -330,4 +317,168 @@ test('approving or abandoning a Grok plan stores the next request as default ins
  f.coordination.createCommand(f.principal,other.logicalSessionId,{type:'input.respond',clientMutationId:'plan-exit-unavailable',precondition:{approvalId:'plan-exit-unavailable',approvalVersion:1,actionHash:'hash-unavailable',appServerEpoch:'epoch'},payload:{answers:{grok_plan_review:{answers:['批准计划并开始执行']}}}});
  assert.equal(preferences.read(f.principal,other.logicalSessionId).revision,1);
  assert.equal(preferences.read(f.principal,other.logicalSessionId).settings?.mode,'plan');
+});
+
+test('Antigravity saved native options enter start commands without changing other providers',t=>{
+ const f=fixture();t.after(()=>f.db.close());
+ f.db.run("UPDATE machines SET agent_version='0.30.178'");
+ f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{antigravity:{...ready,antigravityModels:[{value:'antigravity-native',name:'Native Antigravity',configOptions:[]}],grokSecret:'never-forward'}}});
+ const stored=JSON.parse(f.db.get<{discovery_json:string}>("SELECT discovery_json FROM machines WHERE machine_id='m'")!.discovery_json);
+ assert.deepEqual(stored.agentRuntimes.antigravity.antigravityModels,[{value:'antigravity-native',name:'Native Antigravity'}]);assert.equal(stored.agentRuntimes.antigravity.grokSecret,undefined);
+ const s=f.registry.createSession(f.principal,'m','antigravity',undefined,'antigravity-prefs');
+ const prefs=new AntigravityPreferencesService(f.db);
+ prefs.record(s.logicalSessionId,{effectivePolicy:{antigravityOptions:[{id:'model',category:'model',currentValue:'gemini-native',options:[{value:'antigravity-native',name:'Native Gemini'}]}]}},new Date().toISOString());
+ prefs.write(f.principal,s.logicalSessionId,{revision:0,settings:{options:{model:'antigravity-native'}}});
+ const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
+ f.coordination.createCommand(f.principal,s.logicalSessionId,{type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:'antigravity-start',payload:{prompt:'synthetic'},precondition:{executionSegmentId:s.executionSegmentId,threadControlVersion:s.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:s.projectLeaseVersion}});
+ const command=f.db.get<{payload_json:string}>("SELECT cc.body_json AS payload_json FROM commands c JOIN command_contents cc USING(command_id) WHERE client_mutation_id='antigravity-start'")!;
+ assert.deepEqual(JSON.parse(command.payload_json).settings,{options:{model:'antigravity-native'}});
+ assert.equal(f.db.all('PRAGMA foreign_key_check').length,0);
+});
+
+test('Antigravity worktree drafts use host mode and validate effort for the selected model before the first prompt',t=>{
+ const f=fixture();t.after(()=>f.db.close());
+ f.db.run("UPDATE machines SET agent_version='0.30.207'");
+ f.db.run("UPDATE projects SET repo_root='/shop' WHERE project_id='antigravity'");
+ const thought={id:'thought_level',category:'thought_level',name:'Thinking Level',current:'high',values:[{value:'high',name:'High'},{value:'xhigh',name:'Extra'}]};
+ const mode={id:'mode',name:'Mode',current:'default',values:[{value:'default',name:'Default'},{value:'auto',name:'Auto'}]};
+ const models=[{value:'neon',name:'Neon'},{value:'carbon',name:'Carbon',configOptions:[{...thought,current:undefined,values:[{value:'high',name:'High'}]}]}];
+ f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{antigravity:{...ready,antigravityModels:models,
+  antigravityDraftOptions:[{id:'model',name:'Model',current:'neon',values:models},thought,mode]}}});
+ const s=f.registry.createSession(f.principal,'m','antigravity','Check content','antigravity-worktree-draft');
+ const prefs=new AntigravityPreferencesService(f.db);
+ assert.deepEqual(prefs.read(f.principal,s.logicalSessionId).options.map(o=>o.id),['model','thought_level','mode']);
+ assert.throws(()=>prefs.write(f.principal,s.logicalSessionId,{revision:0,settings:{options:{model:'carbon',thought_level:'xhigh'}}}),{code:'ANTIGRAVITY_OPTION_UNAVAILABLE'});
+ const settings={options:{model:'carbon',thought_level:'high',mode:'auto'}};
+ assert.deepEqual(JSON.stringify(prefs.write(f.principal,s.logicalSessionId,{revision:0,settings}).settings),JSON.stringify(settings));
+ const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
+ f.coordination.createCommand(f.principal,s.logicalSessionId,{type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:'antigravity-first-prompt',payload:{prompt:'synthetic'},precondition:{executionSegmentId:s.executionSegmentId,threadControlVersion:s.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:s.projectLeaseVersion}});
+ const command=f.db.get<{body_json:string}>("SELECT cc.body_json FROM commands c JOIN command_contents cc USING(command_id) WHERE client_mutation_id='antigravity-first-prompt'")!;
+ assert.deepEqual(JSON.parse(command.body_json).settings,settings);
+ f.db.run("UPDATE execution_segments SET native_thread_id='native-123' WHERE logical_session_id=?",s.logicalSessionId);
+ prefs.record(s.logicalSessionId,{antigravityOptions:[mode]},new Date().toISOString());
+ assert.deepEqual(prefs.read(f.principal,s.logicalSessionId).options.map(o=>o.id),['mode']);
+});
+
+test('Devin saved native options enter start commands without changing other providers',t=>{
+ const f=fixture();t.after(()=>f.db.close());
+ f.db.run("UPDATE machines SET agent_version='0.30.183'");
+ f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{devin:{...ready,devinModels:[{value:'devin-native',name:'Native Devin',configOptions:[]}],grokSecret:'never-forward'}}});
+ const stored=JSON.parse(f.db.get<{discovery_json:string}>("SELECT discovery_json FROM machines WHERE machine_id='m'")!.discovery_json);
+ assert.equal(stored.agentRuntimes.devin.devinModels,undefined);assert.equal(stored.agentRuntimes.devin.grokSecret,undefined);
+ const s=f.registry.createSession(f.principal,'m','devin',undefined,'devin-prefs');
+ const prefs=new DevinPreferencesService(f.db);
+ prefs.record(s.logicalSessionId,{effectivePolicy:{devinOptions:[{id:'model',category:'model',currentValue:'swe-native',options:[{value:'devin-native',name:'Native SWE'}]}]}},new Date().toISOString());
+ prefs.write(f.principal,s.logicalSessionId,{revision:0,settings:{options:{model:'devin-native'}}});
+ const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
+ f.coordination.createCommand(f.principal,s.logicalSessionId,{type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:'devin-start',payload:{prompt:'synthetic'},precondition:{executionSegmentId:s.executionSegmentId,threadControlVersion:s.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:s.projectLeaseVersion}});
+ const command=f.db.get<{payload_json:string}>("SELECT cc.body_json AS payload_json FROM commands c JOIN command_contents cc USING(command_id) WHERE client_mutation_id='devin-start'")!;
+ assert.deepEqual(JSON.parse(command.payload_json).settings,{options:{model:'devin-native'}});
+ assert.equal(f.db.all('PRAGMA foreign_key_check').length,0);
+});
+
+test('Antigravity quota keeps model groups separate and drops raw host data',t=>{
+ const f=fixture();t.after(()=>f.db.close());
+ const at=new Date().toISOString(),reset=Math.floor(Date.now()/1000)+86400;
+ const windows=['antigravity-gemini','antigravity-3p'].flatMap(bucket=>[{bucket,window:'weekly',windowMinutes:10080,remainingPercent:98,resetsAt:reset},{bucket,window:'5h',windowMinutes:300,remainingPercent:0,resetsAt:reset}]);
+ f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{antigravity:{...ready,antigravityQuota:{observedAt:at,windows,token:'never-store'},raw:'never-store'}}});
+ const raw=f.db.get<{discovery_json:string}>("SELECT discovery_json FROM machines WHERE machine_id='m'")!.discovery_json;
+ assert.equal(raw.includes('never-store'),false);const q=JSON.parse(raw).agentRuntimes.antigravity.antigravityQuota;
+ assert.equal(q.windows.length,4);assert.equal(q.windows[1].usedPercent,100);
+ f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{antigravity:{...ready,antigravityQuota:{observedAt:at,windows:[...windows,windows[0]]}}}});
+ assert.equal(JSON.parse(f.db.get<{discovery_json:string}>("SELECT discovery_json FROM machines WHERE machine_id='m'")!.discovery_json).agentRuntimes.antigravity.antigravityQuota,undefined);
+});
+
+test('Antigravity file transfers and commands require advertised files capability',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'agy-files-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const f=fixture(join(dir,'db.sqlite'));t.after(()=>f.db.close());
+ f.db.run("UPDATE machines SET agent_version='0.30.199' WHERE machine_id='m'");
+ const s=f.registry.createSession(f.principal,'m','antigravity',undefined,'agy-files');
+ const uploads=new FileTransfers(f.db,join(dir,'db.sqlite'));
+ const meta={name:'doc.txt',relativePath:'doc.txt',mimeType:'text/plain',size:5,sha256:'2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'};
+ assert.throws(()=>uploads.create(f.principal,s.logicalSessionId,meta),{code:'AGENT_FILE_UNSUPPORTED'});
+ assert.equal(f.registry.getSession(f.principal,s.logicalSessionId).fileInputSupported,false);
+
+ f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{antigravity:{...ready,capabilities:{...ready.capabilities,files:true}}}});
+ assert.equal(f.registry.getSession(f.principal,s.logicalSessionId).fileInputSupported,true);
+ const created=uploads.create(f.principal,s.logicalSessionId,meta);
+ assert.ok(created.id.startsWith('upl_'));
+
+ const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
+ const cmd=f.coordination.createCommand(f.principal,s.logicalSessionId,{type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:'agy-inline-file',payload:{prompt:'read',attachments:[{name:'doc.txt',relativePath:'doc.txt',mimeType:'text/plain',data:Buffer.from('hello').toString('base64')}]},precondition:{executionSegmentId:s.executionSegmentId,threadControlVersion:s.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:s.projectLeaseVersion}});
+ // Before dispatch, simulate native files capability disappearing (e.g. downgrade).
+ f.registry.updateDiscovery('m',{state:'ready',agentRuntimes:{antigravity:{...ready,capabilities:{...ready.capabilities,files:false}}}});
+ assert.equal(f.coordination.createDispatchAttempt(String(cmd.command.commandId),{machineId:'m',transportGeneration:1,producerEpoch:'p',appServerEpoch:'e'}),null);
+ assert.equal(f.coordination.getCommand(f.principal,String(cmd.command.commandId)).state,'invalidated');
+});
+
+test('Antigravity preview thread.updated never overwrites user-defined session title and turn.start forwards sessionTitle',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'agy-title-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const f=fixture(join(dir,'db.sqlite'));t.after(()=>f.db.close());
+ const s=f.registry.createSession(f.principal,'m','antigravity','My Custom Antigravity Session','agy-custom-title');
+ const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
+ const cmd=f.coordination.createCommand(f.principal,s.logicalSessionId,{type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:'agy-title-turn',payload:{prompt:'hi'},precondition:{executionSegmentId:s.executionSegmentId,threadControlVersion:s.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:s.projectLeaseVersion}});
+ const stored=f.db.get<{body_json:string}>("SELECT body_json FROM command_contents WHERE command_id=?",String(cmd.command.commandId))!;
+ assert.equal(JSON.parse(stored.body_json).sessionTitle,'My Custom Antigravity Session');
+
+ const ts=new Date().toISOString();
+ f.db.run("INSERT INTO agent_connections(connection_id,machine_id,transport_generation,producer_epoch,app_server_epoch,connected_at) VALUES('conn-1','m',1,'p','e',?)",ts);
+ const conn={machineId:'m',workspaceId:f.principal.workspaceId,publicKey:'key',connectionId:'conn-1',transportGeneration:1,producerEpoch:'p',appServerEpoch:'e'};
+ const previewPayload={title:'AI Model Identity Inquiry',titleSource:'preview'};
+ const previewAck=f.coordination.appendEvent(conn,{
+   eventId:'evt-agy-preview-title',payloadHash:payloadHash(previewPayload),hostSeq:1,producerEpoch:'p',appServerEpoch:'e',
+   projectId:'antigravity',logicalSessionId:s.logicalSessionId,executionSegmentId:s.executionSegmentId,contentEpoch:1,
+   nativeThreadId:'antigravity:sess-1',type:'thread.updated',schemaVersion:'1.0',occurredAt:ts,
+   payload:previewPayload,
+ });
+ assert.equal(previewAck.ok,true);
+ assert.equal(f.registry.getSession(f.principal,s.logicalSessionId).title,'My Custom Antigravity Session');
+
+ // Explicit native rename (no preview titleSource) still updates title.
+ const renamePayload={title:'Explicit User Rename'};
+ const renameAck=f.coordination.appendEvent(conn,{
+   eventId:'evt-agy-explicit-title',payloadHash:payloadHash(renamePayload),hostSeq:2,producerEpoch:'p',appServerEpoch:'e',
+   projectId:'antigravity',logicalSessionId:s.logicalSessionId,executionSegmentId:s.executionSegmentId,contentEpoch:1,
+   nativeThreadId:'antigravity:sess-1',type:'thread.updated',schemaVersion:'1.0',occurredAt:ts,
+   payload:renamePayload,
+ });
+ assert.equal(renameAck.ok,true);
+ assert.equal(f.registry.getSession(f.principal,s.logicalSessionId).title,'Explicit User Rename');
+});
+
+test('retired Cursor discovery and stale capabilities cannot start or create sessions', t => {
+ const f=fixture();t.after(()=>f.db.close());
+ const stored=JSON.parse(f.db.get<{discovery_json:string}>("SELECT discovery_json FROM machines WHERE machine_id='m'")!.discovery_json);
+ assert.equal(stored.agentRuntimes.cursor,undefined);
+ assert.equal(stored.agentRuntimes.grok.state,'ready');
+ const s=f.registry.createSession(f.principal,'m','qwen','Preserved history','legacy-cursor');
+ f.db.run("UPDATE projects SET provider='cursor' WHERE project_id='qwen'");
+ f.db.run("UPDATE machines SET discovery_json=? WHERE machine_id='m'",JSON.stringify({agentRuntimes:{cursor:ready}}));
+ assert.throws(()=>f.registry.createSession(f.principal,'m','cursor',undefined,'new-cursor'),{code:'CURSOR_RUNTIME_RETIRED'});
+ assert.equal(f.registry.getSession(f.principal,s.logicalSessionId).provider,'cursor');
+ assert.equal(sessionActions(f.db,s.logicalSessionId,f.principal.clientSessionId).start.reasonCode,'CURSOR_RUNTIME_RETIRED');
+ const lease=f.coordination.acquireLease(f.principal,s.logicalSessionId);
+ assert.throws(()=>f.coordination.createCommand(f.principal,s.logicalSessionId,{
+  type:'turn.start',controlLeaseId:lease.leaseId,clientMutationId:'cursor-start',payload:{prompt:'Synthetic task'},
+  precondition:{executionSegmentId:s.executionSegmentId,threadControlVersion:s.threadControlVersion,expectedActiveTurnId:null,projectLeaseVersion:s.projectLeaseVersion},
+ }),{code:'CURSOR_RUNTIME_RETIRED'});
+});
+
+test('configuration cleanup preserves an existing Cursor session on database reopen', t => {
+ const directory=mkdtempSync(join(tmpdir(),'cursor-retirement-'));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const path=join(directory,'before.sqlite');
+ const f=fixture(path);
+ const s=f.registry.createSession(f.principal,'m','qwen','Preserved history','legacy-config');
+ f.db.run("UPDATE projects SET provider='cursor' WHERE project_id='qwen'");
+ f.db.run("INSERT INTO cursor_preferences VALUES(?,?,?,1,?)",f.principal.workspaceId,s.logicalSessionId,'{}',new Date().toISOString());
+ f.db.run("INSERT INTO cursor_native_options VALUES(?,?,?,?)",f.principal.workspaceId,s.logicalSessionId,'[]',new Date().toISOString());
+ f.db.sqlite.exec('PRAGMA user_version=75');
+ f.db.close();
+
+ const reopened=new ControlPlaneDatabase(path);
+ t.after(()=>reopened.close());
+ assert.equal(reopened.get<{n:number}>('SELECT count(*) AS n FROM cursor_preferences')?.n,0);
+ assert.equal(reopened.get<{n:number}>('SELECT count(*) AS n FROM cursor_native_options')?.n,0);
+ assert.ok(reopened.get("SELECT 1 FROM logical_sessions WHERE logical_session_id=?",s.logicalSessionId));
 });

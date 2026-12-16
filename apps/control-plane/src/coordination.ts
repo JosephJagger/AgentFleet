@@ -1,5 +1,13 @@
+import { FAVORITE_EXPIRY } from "./session-favorites.js";
+import { currentAutoApproval } from "./antigravity-delayed-approval.js";
+import { captureConclusion } from "./session-conclusions.js";
+import { reconcileSessionTitle } from "./session-title.js";
+import {DevinPreferencesService} from './devin-preferences.js';
+import {AntigravityPreferencesService} from './antigravity-preferences.js';
+import { resolveFileReferences, bindFileReferences, supportsFileTransfers } from "./file-transfers.js";
+import { assertPanelAccess, visibleSession } from "./panel-visibility.js";
 import {parseGrokOperation,grokOperations,grokLiveOperation,sanitizeGrokResult} from './grok-operations.js';
-import { isAcpProvider, supportsImageInput, supportsProviderCommand } from "./provider-catalog.js";
+import { CURSOR_RETIRED_MESSAGE, isAcpProvider, supportsFileInput, supportsImageInput, supportsProviderCommand } from "./provider-catalog.js";
 import { DEFAULT_TAKEOVER_IDLE_DAYS } from "./takeover-policy.js";
 import { directoryTurnConflict } from "./directory-turn-lock.js";
 import { blocksDuringMaintenance, MAINTENANCE_MESSAGE } from "./host-maintenance.js";
@@ -8,8 +16,6 @@ import { parseCodexOperation, readOnlyCodexOperation, liveCodexOperation, saniti
 import {ClaudePreferencesService} from "./claude-preferences.js";
 import {parseClaudeMetadata} from "./claude-metadata.js";
 import { parseClaudeSettings, supportsClaudeControls } from "./claude-settings.js";
-import {CursorPreferencesService} from "./cursor-preferences.js";
-import {parseCursorSettings} from "./cursor-settings.js";
 import { GrokPreferencesService, grokPlanExitLeaves } from "./grok-preferences.js";
 import { grokSettingsActive, parseGrokSettings, supportsGrokControls } from "./grok-settings.js";
 import { UsageService } from "./usage.js";
@@ -17,7 +23,7 @@ import type { ControlPlaneConfig } from "./config.js";
 import { sameLeaseAccount } from "./lease-ownership.js";
 import { parseImages } from "./images.js";
 import { parseAttachments, parsePlugins, parsePluginSkills } from "./attachments.js";
-import { CloudImages } from "./cloud-images.js";
+import { CloudImages, IMAGE_COLLECTION_DUE } from "./cloud-images.js";
 import { canonicalJson, futureIso, newId, nowIso, payloadHash as hashPayload } from "./crypto.js";
 import { PermissionPreferencesService } from "./permission-preferences.js";
 import { parseCodexCatalog, validateCodexSettings } from "./codex-settings.js";
@@ -75,6 +81,7 @@ export interface InactiveTakeoverReleaseResult {
 }
 
 interface SessionCommandRow {
+  favorite_kind: string | null;
   paginated_history: number;
   logical_session_id: string;
   workspace_id: string;
@@ -122,6 +129,7 @@ interface ProjectTurnReservationRow {
 }
 
 const KNOWN_EVENT_TYPES = new Set([
+  "codex.mcp_status",
   "thread.history.order",
   "thread.usage",
   "session.created",
@@ -170,10 +178,88 @@ function parseJson(value: string | null): unknown {
   return JSON.parse(value) as unknown;
 }
 
+// Older hosts sent a single "name · status" string. Only the documented
+// startup metadata belongs in history; native errors may contain credentials.
+function codexMcpStartupPayload(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  let name = row.serverName;
+  let status = row.status;
+  if (name === undefined && status === undefined && typeof row.message === "string") {
+    const separator = row.message.lastIndexOf(" · ");
+    if (separator < 0) return undefined;
+    name = row.message.slice(0, separator);
+    status = row.message.slice(separator + 3);
+  }
+  if (typeof name !== "string" || typeof status !== "string" ||
+      !["starting", "ready", "failed", "cancelled"].includes(status)) return undefined;
+  const serverName = name.trim().slice(0, 256);
+  if (!serverName || /[\u0000-\u001f\u007f]/.test(serverName)) return undefined;
+  return {
+    serverName, status,
+    ...(status === "failed" && typeof row.failureCategory === "string" &&
+      ["timeout", "authentication", "permissionDenied", "notFound", "connectionRefused", "connectionClosed", "handshake", "other"].includes(row.failureCategory)
+      ? { failureCategory: row.failureCategory } : {}),
+    ...(status === "failed" && row.failureReason === "reauthenticationRequired"
+      ? { failureReason: "reauthenticationRequired" } : {}),
+  };
+}
+
 function ensureRecord(value: unknown, message = "Expected an object"): Record<string, unknown> {
   invariant(value !== null && typeof value === "object" && !Array.isArray(value), 400, "INVALID_INPUT", message);
   return value as Record<string, unknown>;
 }
+
+/** Select browser metadata inside the database, including for pre-reference
+ * commands which keep inline images or file data in their JSON. */
+function receiptPayloadColumns(backend: ControlPlaneDatabase["backend"]): string {
+  const body = "coalesce(cc.body_json,c.payload_json)";
+  let prompt = `CASE WHEN json_type(${body},'$.prompt')='text' THEN ${body} -> '$.prompt' END`;
+  let images = `json_array_length(${body},'$.images')`;
+  if (backend === "postgresql") {
+    // PostgreSQL rejects JSON string escapes for NUL and lone UTF-16 surrogates,
+    // even in a sibling field. Quote unicode escape runs before projection, then
+    // undo that quoting on the small projected JSON string in readCommand().
+    const json = String.raw`CAST(CASE WHEN strpos(${body},'\u') > 0
+      THEN regexp_replace(${body}, '(\\+)u', '\1\1u', 'g') ELSE ${body} END AS json)`;
+    const field = `json_extract_path(${json},'prompt')`;
+    prompt = `CASE WHEN json_typeof(${field})='string' THEN CAST(${field} AS text) END`;
+    const array = `json_extract_path(${json},'images')`;
+    images = `CASE WHEN json_typeof(${array})='array' THEN json_array_length(${array}) END`;
+  }
+  return `CASE WHEN cc.deleted_at IS NULL THEN ${prompt} END AS receipt_prompt_json,
+    CASE WHEN cc.deleted_at IS NULL THEN ${images} END AS receipt_image_count`;
+}
+
+type EventRecordRow = {
+  event_id: string;
+  payload_hash: string;
+  source_kind: string;
+  workspace_id: string;
+  logical_session_id: string;
+  execution_segment_id: string;
+  machine_id: string;
+  project_id: string;
+  producer_epoch: string | null;
+  app_server_epoch: string | null;
+  host_seq: number | null;
+  session_seq: number;
+  projection_epoch: number;
+  native_thread_id: string | null;
+  native_turn_id: string | null;
+  native_item_id: string | null;
+  type: string;
+  schema_version: string;
+  occurred_at: string;
+  received_at: string;
+  payload_ref: string | null;
+  payload_state: string;
+  content_epoch: number;
+  body_json: string | null;
+};
+
+const EVENT_RECORD_SELECT = `SELECT e.*,b.body_json FROM durable_events e LEFT JOIN content_blobs b ON b.payload_ref=e.payload_ref
+       AND b.deleted_at IS NULL AND b.expires_at>?`;
 
 export class CoordinationService {
   constructor(
@@ -187,6 +273,7 @@ export class CoordinationService {
     expectedVersion?: number,
     ttlSeconds?: number,
   ): ControlLeaseView {
+    assertPanelAccess(this.db,principal,"session",logicalSessionId);
     invariant(expectedVersion === undefined || (Number.isSafeInteger(expectedVersion) && expectedVersion >= 0), 400, "INVALID_LEASE_VERSION", "expectedVersion must be non-negative");
     const ttl = ttlSeconds ?? this.config.controlLeaseTtlSeconds;
     invariant(Number.isSafeInteger(ttl) && ttl >= 10 && ttl <= 120, 400, "INVALID_LEASE_TTL", "Lease TTL must be between 10 and 120 seconds");
@@ -456,7 +543,7 @@ export class CoordinationService {
        LEFT JOIN takeover_policies tp ON tp.workspace_id=s.workspace_id
        JOIN machines m ON m.machine_id=s.machine_id
        JOIN execution_segments es ON es.logical_session_id=s.logical_session_id AND es.ended_at IS NULL
-       WHERE s.managed=1 AND s.deleted_at IS NULL AND es.native_thread_id IS NOT NULL
+       WHERE s.managed=1 AND s.favorite_kind IS NULL AND s.deleted_at IS NULL AND es.native_thread_id IS NOT NULL
          AND s.execution_state IN ('idle','completed','failed','interrupted') AND s.active_turn_id IS NULL
          AND s.reachability='live' AND m.identity_state='active' AND m.security_state='normal'
          AND m.compatibility='compatible' AND m.reachability='online' AND m.runtime_read_only=0
@@ -545,7 +632,7 @@ export class CoordinationService {
     invariant(typeof input.clientMutationId === "string" && input.clientMutationId.length >= 8 && input.clientMutationId.length <= 200, 400, "INVALID_MUTATION_ID", "clientMutationId is invalid");
     const precondition = { ...ensureRecord(input.precondition, "precondition must be an object") };
     const payload = { ...ensureRecord(input.payload, "payload must be an object") };
-    invariant(!Object.hasOwn(payload, "resolvedMode") && !Object.hasOwn(payload, "permissionProfile") && !Object.hasOwn(payload, "permissionSource") && !Object.hasOwn(payload, "sessionTitle"), 400, "SERVER_SETTINGS_ONLY", "Permissions and native title are resolved by the control plane");
+    invariant(!Object.hasOwn(payload, "fileReferences") && !Object.hasOwn(payload, "resolvedMode") && !Object.hasOwn(payload, "permissionProfile") && !Object.hasOwn(payload, "permissionSource") && !Object.hasOwn(payload, "sessionTitle"), 400, "SERVER_SETTINGS_ONLY", "Permissions and native title are resolved by the control plane");
     const computedHash = hashPayload({ type: input.type, precondition, payload });
     invariant(!input.payloadHash || input.payloadHash === computedHash, 400, "PAYLOAD_HASH_MISMATCH", "payloadHash does not match the canonical command body", { computedHash });
 
@@ -563,11 +650,19 @@ export class CoordinationService {
       }
 
       const session = this.commandSession(principal, logicalSessionId);
+      if (input.type === "thread.release" && input.clientMutationId.startsWith("auto-release-")) {
+        invariant(!session.favorite_kind, 409, "SESSION_FAVORITE", "已收藏会话保留接管状态");
+      }
       if (isAcpProvider(session.provider)) {
         const raw = this.db.get<{discovery_json:string|null}>("SELECT discovery_json FROM machines WHERE machine_id=?",session.machine_id);
-        invariant(supportsProviderCommand(JSON.parse(raw?.discovery_json ?? '{}')?.agentRuntimes?.[session.provider],input.type,Boolean(session.native_thread_id)),409,'AGENT_CAPABILITY_UNAVAILABLE','Official CLI has not reported support for this operation');
+        const runtimeAvailability = JSON.parse(raw?.discovery_json ?? '{}')?.agentRuntimes?.[session.provider];
+        invariant(supportsProviderCommand(session.provider,runtimeAvailability,input.type,Boolean(session.native_thread_id)),409,
+          session.provider === 'cursor' ? 'CURSOR_RUNTIME_RETIRED' : 'AGENT_CAPABILITY_UNAVAILABLE',
+          session.provider === 'cursor' ? CURSOR_RETIRED_MESSAGE : 'Official CLI has not reported support for this operation');
         if (session.provider === "grok" && payload.settings !== undefined && !parseGrokSettings(payload.settings)) invariant(false,400,"GROK_SETTINGS_INVALID","Unsupported Grok Build settings");
-        invariant((session.provider === "grok" || session.provider === "cursor" || payload.settings === undefined) && payload.outputSchema === undefined && (payload.goal === undefined || session.provider === "grok") && payload.nativeCollaboration === undefined && !['attachments','references','plugins','pluginSkills'].some(key => Array.isArray(payload[key]) && (payload[key] as unknown[]).length),400,'AGENT_INPUT_UNSUPPORTED','This provider currently accepts text using its native settings');
+        const acpFilesAllowed = supportsFileInput(session.provider, false, runtimeAvailability);
+        const disallowedKeys = acpFilesAllowed ? ['plugins', 'pluginSkills'] : ['attachments', 'attachmentRefs', 'references', 'plugins', 'pluginSkills'];
+        invariant((["grok", "antigravity", "devin"].includes(session.provider) || payload.settings === undefined) && payload.outputSchema === undefined && (payload.goal === undefined || session.provider === "grok") && payload.nativeCollaboration === undefined && !disallowedKeys.some(key => Array.isArray(payload[key]) && (payload[key] as unknown[]).length),400,'AGENT_INPUT_UNSUPPORTED','This provider currently accepts text using its native settings');
       }
       invariant(!blocksDuringMaintenance(session.maintenance_json,input.type),409,"MACHINE_DRAINING",MAINTENANCE_MESSAGE);
       if (session.provider === "codex" && (input.type === "turn.start" || input.type === "turn.queue")) {
@@ -591,9 +686,13 @@ export class CoordinationService {
           payload.settings=saved.settings;
         }
       }
-      if(session.provider==='cursor'&&(input.type==='turn.start'||input.type==='turn.queue')&&payload.settings===undefined){
-        const saved=new CursorPreferencesService(this.db).read(principal,logicalSessionId);
-        if(saved.settings&&(Object.keys(saved.settings.options??{}).length||saved.settings.permissionMode==='always'))payload.settings=saved.settings;
+      if(session.provider==='devin'&&(input.type==='turn.start'||input.type==='turn.queue')&&payload.settings===undefined){
+        const saved=new DevinPreferencesService(this.db).read(principal,logicalSessionId);
+        if(saved.settings&&Object.keys(saved.settings.options??{}).length)payload.settings=saved.settings;
+      }
+      if(session.provider==='antigravity'&&(input.type==='turn.start'||input.type==='turn.queue')&&payload.settings===undefined){
+        const saved=new AntigravityPreferencesService(this.db).read(principal,logicalSessionId);
+        if(saved.settings&&(saved.settings.toolPermission||saved.settings.terminalSandbox||Object.keys(saved.settings.options??{}).length))payload.settings=saved.settings;
       }
       if (payload.settings !== undefined) {
 
@@ -604,7 +703,8 @@ export class CoordinationService {
           const controls=JSON.parse(machine?.discovery_json??'{}').agentRuntimes?.grok?.grokControls;
           invariant(settings.mode===undefined||controls?.planMode===true,409,'GROK_MODE_UNAVAILABLE','Update the host before using native Grok mode switching');
           invariant(!['auto','default'].includes(settings.permissionMode??'')||controls?.permissionSync===true,409,'GROK_PERMISSION_UNAVAILABLE','Native Grok permission synchronization has not been verified'); }
-        else if(session.provider==='cursor') { invariant(parseCursorSettings(payload.settings),400,'CURSOR_SETTINGS_INVALID','Unsupported Cursor settings');new CursorPreferencesService(this.db).validate(principal,logicalSessionId,payload.settings); }
+        else if(session.provider==='devin') {new DevinPreferencesService(this.db).validate(principal,logicalSessionId,payload.settings);}
+        else if(session.provider==='antigravity') {new AntigravityPreferencesService(this.db).validate(principal,logicalSessionId,payload.settings);}
         else validateCodexSettings(payload.settings, machine?.codex_catalog_json ? parseCodexCatalog(JSON.parse(machine.codex_catalog_json)) : null);
         if(session.provider === "claude") {
           const selected=parseClaudeSettings(payload.settings)?.permissionMode;
@@ -625,7 +725,11 @@ export class CoordinationService {
       invariant(isAcpProvider(session.provider) || session.compatibility === "compatible", 409, "MACHINE_INCOMPATIBLE", "Machine is not P0a-compatible");
       invariant(session.machine_reachability === "online", 409, "MACHINE_OFFLINE", "Machine must be online when accepting a command");
       invariant(isAcpProvider(session.provider) || !session.runtime_read_only, 409, "MACHINE_READ_ONLY", "Agent runtime currently supports read-only access");
-      invariant(session.provider !== "claude" || ["thread.claim", "thread.release", "turn.start", "turn.queue", "turn.steer", "turn.cancel", "approval.decide_once", "input.respond"].includes(input.type),409,"AGENT_CAPABILITY_UNAVAILABLE","Claude Code does not support this operation");
+      invariant(session.provider !== "claude" || ["thread.rename", "thread.claim", "thread.release", "turn.start", "turn.queue", "turn.steer", "turn.cancel", "approval.decide_once", "input.respond"].includes(input.type),409,"AGENT_CAPABILITY_UNAVAILABLE","Claude Code does not support this operation");
+      if (session.provider === "claude" && input.type === "thread.rename") {
+        const host = this.db.get<{discovery_json:string|null}>("SELECT discovery_json FROM machines WHERE machine_id=?",session.machine_id);
+        invariant(JSON.parse(host?.discovery_json ?? "{}")?.agentRuntimes?.claude?.renameSupported === true,409,"AGENT_CAPABILITY_UNAVAILABLE","请更新主机连接服务后重试");
+      }
       if(session.provider === "claude" && input.type === "turn.steer") {
         const host=this.db.get<{discovery_json:string|null}>("SELECT discovery_json FROM machines WHERE machine_id=?",session.machine_id);
         invariant(JSON.parse(host?.discovery_json??'{}')?.agentRuntimes?.claude?.steerSupported === true,409,"AGENT_CAPABILITY_UNAVAILABLE","Claude Code 尚未上报原生追加支持，请更新连接服务或加入队列");
@@ -648,10 +752,19 @@ export class CoordinationService {
       let images: string[];
       try { images = parseImages(payload.images); } catch (error) { throw new AppError(400, "INVALID_IMAGES", (error as Error).message); }
       const attachments = parseAttachments(payload.attachments);
+      const fileReferences = resolveFileReferences(this.db, principal, logicalSessionId, payload.attachmentRefs);
+      if (fileReferences.length) {
+        invariant(supportsFileTransfers(session.agent_version ?? ""),409,"FILE_AGENT_UPDATE_REQUIRED","请先更新主机连接服务至 0.30.177");
+        invariant(fileReferences.reduce((sum,f)=>sum+f.size,0)+attachments.reduce((sum,f)=>sum+Buffer.byteLength(f.data,"base64"),0)<=200*1024*1024,400,"FILE_TOO_LARGE","文件总大小不能超过 200 MiB");
+        invariant(fileReferences.length + attachments.length <= 32 && new Set([...fileReferences, ...attachments].map(f => f.relativePath)).size === fileReferences.length + attachments.length,400,"FILE_INVALID","文件数量过多或路径重复");
+        payload.fileReferences = fileReferences;
+      }
+      delete payload.attachmentRefs;
+      const hasFiles = attachments.length > 0 || fileReferences.length > 0;
       const plugins = parsePlugins(payload.plugins);
       const pluginSkills = parsePluginSkills(payload.pluginSkills);
-      const hasRichInput = images.length > 0 || attachments.length > 0 || plugins.length > 0 || pluginSkills.length > 0;
-      if (attachments.length || plugins.length || pluginSkills.length || payload.goal !== undefined) invariant(["turn.start", "turn.queue", "turn.steer"].includes(input.type), 400, "ATTACHMENTS_NOT_ALLOWED", "此操作不能附带文件、插件或目标");
+      const hasRichInput = images.length > 0 || hasFiles || plugins.length > 0 || pluginSkills.length > 0;
+      if (hasFiles || plugins.length || pluginSkills.length || payload.goal !== undefined) invariant(["turn.start", "turn.queue", "turn.steer"].includes(input.type), 400, "ATTACHMENTS_NOT_ALLOWED", "此操作不能附带文件、插件或目标");
       if (payload.outputSchema !== undefined) {
         invariant(session.provider === "codex" && ["turn.start", "turn.queue"].includes(input.type), 400, "OUTPUT_SCHEMA_ACTION_DENIED", "结构化输出只能在新的 Codex 任务中设置");
         invariant(this.db.get<{command_types_json:string|null}>("SELECT command_types_json FROM machines WHERE machine_id=?", session.machine_id)?.command_types_json?.includes('"codex.manage"'), 409, "AGENT_CAPABILITY_UNAVAILABLE", "请先更新主机连接服务，再使用结构化输出");
@@ -659,9 +772,10 @@ export class CoordinationService {
       }
       if (payload.nativeCollaboration !== undefined) invariant(typeof payload.nativeCollaboration === "boolean" && ["turn.start", "turn.queue", "turn.steer"].includes(input.type), 400, "SUBAGENTS_INPUT", "原生分工只能随会话消息启用");
       if (payload.goal !== undefined) invariant(typeof payload.goal === "string" && payload.goal.trim().length > 0 && payload.goal.length <= 2_000 && !payload.goal.includes("\0"), 400, "GOAL_INVALID", "目标需要为 1–2000 个字符");
-      if (attachments.length && session.provider === "codex") {
-        const raw = this.db.get<{ codex_catalog_json: string | null }>("SELECT codex_catalog_json FROM machines WHERE machine_id=?", session.machine_id);
-        invariant(parseCodexCatalog(raw?.codex_catalog_json ? JSON.parse(raw.codex_catalog_json) : null)?.fileInput === true, 409, "AGENT_FILE_UNSUPPORTED", "请先更新这台主机的连接服务，当前版本不能接收文件");
+      if (hasFiles && (session.provider === "codex" || isAcpProvider(session.provider))) {
+        const raw = this.db.get<{ codex_catalog_json: string | null; discovery_json: string | null }>("SELECT codex_catalog_json,discovery_json FROM machines WHERE machine_id=?", session.machine_id);
+        const codexFileInput = parseCodexCatalog(raw?.codex_catalog_json ? JSON.parse(raw.codex_catalog_json) : null)?.fileInput === true;
+        invariant(supportsFileInput(session.provider, codexFileInput, JSON.parse(raw?.discovery_json ?? "{}").agentRuntimes?.[session.provider]), 409, "AGENT_FILE_UNSUPPORTED", "请先更新这台主机的连接服务，当前版本不能接收文件");
       }
       invariant(session.provider !== "claude" || (!plugins.length && !pluginSkills.length),400,"AGENT_PLUGIN_MISMATCH","Claude Code loads host plugins from its own settings");
       if (pluginSkills.length) {
@@ -740,6 +854,7 @@ export class CoordinationService {
         invariant(session.native_thread_id && precondition.nativeThreadId === session.native_thread_id && precondition.executionSegmentId === executionSegmentId, 409, "THREAD_VERSION_CONFLICT", "Terminal target changed");
         invariant(precondition.threadControlVersion === session.thread_control_version && precondition.projectLeaseVersion === session.project_lease_version && precondition.expectedActiveTurnId === session.active_turn_id, 409, "THREAD_VERSION_CONFLICT", "Refresh the exact terminal target before stopping");
       } else if (input.type === "grok.manage") {
+        invariant(payload.operation !== "session.rename", 400, "VERIFIED_RENAME_REQUIRED", "请通过会话重命名入口完成动态验证");
         invariant(session.provider==='grok',400,'GROK_SESSION_REQUIRED','Native management requires a Grok session');
         this.requireLease(principal,logicalSessionId,input.controlLeaseId);
         let request;try{request=parseGrokOperation(payload);}catch{throw new AppError(400,'GROK_OPERATION_INVALID','Invalid or unconfirmed native operation');}
@@ -771,7 +886,19 @@ export class CoordinationService {
         invariant(precondition.threadControlVersion === session.thread_control_version && precondition.projectLeaseVersion === session.project_lease_version && precondition.expectedActiveTurnId === null, 409, "THREAD_VERSION_CONFLICT", "Refresh session state before operating");
         invariant(!this.db.get("SELECT 1 FROM project_turn_reservations WHERE project_id=?", session.project_id), 409, "PROJECT_TURN_RESERVED", "Project has an active or uncertain task");
         invariant(!this.db.get("SELECT 1 FROM approvals WHERE logical_session_id=? AND state='pending'", logicalSessionId) && !this.db.get("SELECT 1 FROM turn_queue WHERE logical_session_id=? AND state IN ('queued','dispatching','unknown')", logicalSessionId), 409, "SESSION_HAS_PENDING_WORK", "Resolve questions, approvals and queued turns first");
-        if (input.type === "thread.rename") invariant(Object.keys(payload).length === 1 && typeof payload.name === "string" && payload.name.trim().length > 0 && payload.name.length <= 200 && !payload.name.includes("\0"), 400, "INVALID_THREAD_NAME", "Provide a name of 1–200 characters");
+        if (input.type === "thread.rename") {
+          invariant(Object.keys(payload).length === 1 && typeof payload.name === "string" && payload.name.trim().length > 0 && payload.name.length <= 200 && !/[\x00-\x1f\x7f]/u.test(payload.name), 400, "INVALID_THREAD_NAME", "请输入 1–200 个字符的单行标题");
+          const key = (title: string) => title.trim().normalize("NFKC").toLowerCase();
+          const desired = key(payload.name);
+          const titles = this.db.all<{title:string}>(`SELECT s.title FROM logical_sessions s JOIN projects p USING(project_id)
+            WHERE s.machine_id=? AND p.provider=? AND s.deleted_at IS NULL AND s.logical_session_id<>?`, session.machine_id,session.provider,logicalSessionId);
+          const pending = this.db.all<{payload_json:string}>(`SELECT COALESCE(cc.body_json,c.payload_json) AS payload_json FROM commands c JOIN command_projection cp USING(command_id)
+            LEFT JOIN command_contents cc ON cc.command_id=c.command_id AND cc.deleted_at IS NULL
+            JOIN logical_sessions s ON s.logical_session_id=c.logical_session_id JOIN projects p ON p.project_id=s.project_id
+            WHERE s.machine_id=? AND p.provider=? AND c.type='thread.rename' AND cp.state IN ('accepted','dispatching','unknown')`,session.machine_id,session.provider);
+          invariant(!titles.some(row => key(row.title) === desired) && !pending.some(row => key(JSON.parse(row.payload_json)?.name ?? "") === desired),409,"THREAD_NAME_DUPLICATE","此主机的同一智能体已有同名会话");
+          payload.name = payload.name.trim();
+        }
         else if (input.type === "thread.fork") { try { parseForkRange(payload); } catch { throw new AppError(400, "INVALID_FORK_RANGE", "Fork requires one exact native turn boundary or the complete history"); } }
         else if (input.type === "thread.delete") {
           invariant(Object.keys(payload).length === 2 && typeof payload.previewCommandId === "string" && typeof payload.fingerprint === "string",400,"DELETE_CONFIRMATION_REQUIRED","先读取删除预览，再明确确认删除");
@@ -858,12 +985,14 @@ export class CoordinationService {
           if (name && !["New Codex session", "Codex session"].includes(name)) payload.sessionTitle = name;
         }
       }
-      if (session.provider === "claude" && !session.native_thread_id && ["turn.start", "turn.queue"].includes(input.type)) {
+      if ((session.provider === "claude" || isAcpProvider(session.provider)) && !session.native_thread_id && ["turn.start", "turn.queue"].includes(input.type)) {
         const name = this.db.get<{title:string}>("SELECT title FROM logical_sessions WHERE logical_session_id=?",logicalSessionId)?.title;
         if (name && !["New Codex session", "Codex session"].includes(name)) payload.sessionTitle = name;
       }
       if (input.type === "thread.rename") {
-        precondition.expectedTitle = this.db.get<{ title: string }>("SELECT title FROM logical_sessions WHERE logical_session_id=?", logicalSessionId)!.title;
+        const current = this.db.get<{ title: string }>("SELECT title FROM logical_sessions WHERE logical_session_id=?", logicalSessionId)!.title;
+        invariant(precondition.expectedTitle === undefined || precondition.expectedTitle === current, 409, "THREAD_NAME_CONFLICT", "宿主机标题已变化，请刷新后重试");
+        precondition.expectedTitle = current;
       }
       const wireHash = hashPayload({ type: input.type, precondition, payload });
       const commandId = newId("cmd");
@@ -904,6 +1033,8 @@ export class CoordinationService {
         futureIso(session.sync_content === 1 ? session.retention_days * 24 * 60 * 60 : 5 * 60),
       );
       for(const attachment of attachments){const bytes=Buffer.from(attachment.data,"base64");this.db.run(`INSERT INTO attachment_uploads(machine_id,logical_session_id,execution_segment_id,command_id,relative_path,size_bytes,content_hash) VALUES(?,?,?,?,?,?,?)`,session.machine_id,logicalSessionId,executionSegmentId,commandId,attachment.relativePath,bytes.length,createHash("sha256").update(bytes).digest("hex"));}
+      bindFileReferences(this.db,fileReferences,commandId);
+      for(const file of fileReferences) this.db.run(`INSERT INTO attachment_uploads(machine_id,logical_session_id,execution_segment_id,command_id,relative_path,size_bytes,content_hash) VALUES(?,?,?,?,?,?,?)`,session.machine_id,logicalSessionId,executionSegmentId,commandId,file.relativePath,file.size,file.sha256);
       const initialState = input.type === "turn.queue" ? "queued" : "accepted";
       this.db.run("INSERT INTO command_projection(command_id,state,updated_at) VALUES(?,?,?)", commandId, initialState, timestamp);
       this.db.run(
@@ -1015,6 +1146,7 @@ export class CoordinationService {
   }
 
   private commandSession(principal: Principal, logicalSessionId: string): SessionCommandRow {
+    assertPanelAccess(this.db,principal,"session",logicalSessionId);
     const row = this.db.get<SessionCommandRow>(
       `SELECT s.*,m.security_state,m.identity_state,m.compatibility,m.agent_version,m.command_types_json,m.runtime_read_only,m.maintenance_json,m.paginated_history,m.reachability AS machine_reachability,
         p.provider,p.lease_version AS project_lease_version,p.sync_content,p.retention_days,
@@ -1048,6 +1180,14 @@ export class CoordinationService {
   }
 
   getCommand(principal: Principal, commandId: string): Record<string, unknown> {
+    return this.readCommand(principal, commandId, "native");
+  }
+
+  private readCommand(principal: Principal, commandId: string, view: "native" | "legacyReceipt" | "summaryReceipt"): Record<string, unknown> {
+    const body = "coalesce(cc.body_json,c.payload_json)";
+    const payloadColumns = view === "summaryReceipt"
+      ? receiptPayloadColumns(this.db.backend)
+      : `CASE WHEN cc.deleted_at IS NULL THEN ${body} END AS command_body_json`;
     const row = this.db.get<{
       command_id: string;
       client_mutation_id: string;
@@ -1060,8 +1200,9 @@ export class CoordinationService {
       control_lease_id: string | null;
       type: CommandType;
       precondition_json: string;
-      payload_json: string;
       command_body_json: string | null;
+      receipt_prompt_json: string | null;
+      receipt_image_count: number | null;
       command_content_deleted_at: string | null;
       created_at: string;
       expires_at: string;
@@ -1078,9 +1219,11 @@ export class CoordinationService {
       queue_state: string | null;
       accepted_queue_version: number | null;
     }>(
-      `SELECT c.*,p.state,p.updated_at AS operation_updated_at,s.machine_id,s.project_id,s.external_id AS session_external_id,
+      `SELECT c.command_id,c.client_mutation_id,c.payload_hash,c.workspace_id,c.actor_user_id,c.actor_client_session_id,
+        c.logical_session_id,c.execution_segment_id,c.control_lease_id,c.type,c.precondition_json,c.content_epoch,c.created_at,c.expires_at,
+        p.state,p.updated_at AS operation_updated_at,s.machine_id,s.project_id,s.external_id AS session_external_id,
         e.external_id AS execution_segment_external_id,pr.external_id AS project_external_id
-        ,cc.body_json AS command_body_json,cc.deleted_at AS command_content_deleted_at
+        ,${payloadColumns},cc.deleted_at AS command_content_deleted_at
         ,q.queue_item_id,q.position AS queue_position,q.state AS queue_state,q.accepted_queue_version
        FROM commands c JOIN command_projection p ON p.command_id=c.command_id
        JOIN logical_sessions s ON s.logical_session_id=c.logical_session_id
@@ -1093,6 +1236,8 @@ export class CoordinationService {
       principal.workspaceId,
     );
     invariant(row, 404, "COMMAND_NOT_FOUND", "Command was not found");
+    // listCommands checks its session once before selecting the authorized IDs.
+    if (view === "native") assertPanelAccess(this.db,principal,"session",row.logical_session_id,true);
     const lifecycle = this.db.get<{ detail_json: string | null }>(
       "SELECT detail_json FROM command_lifecycle WHERE command_id=? ORDER BY lifecycle_id DESC LIMIT 1", commandId,
     );
@@ -1116,6 +1261,27 @@ export class CoordinationService {
     if(row.type==='grok.manage')result.grokResult=sanitizeGrokResult(resultValue.grokResult);
     if (row.type === "codex.manage") result.codexResult = sanitizeCodexResult(resultValue.codexResult);
     if (row.type === "codex.inspect" && resultValue.inspection && typeof resultValue.inspection === "object" && JSON.stringify(resultValue.inspection).length <= 32_000) result.inspection = sanitizeInspection(resultValue.inspection);
+    let payload: unknown = null;
+    if (!row.command_content_deleted_at) {
+      if (view === "summaryReceipt") {
+        const promptJson = row.receipt_prompt_json;
+        const prompt = promptJson && parseJson(this.db.backend === "postgresql"
+          ? promptJson.replace(/(\\+)u/g, (_, slashes: string) => slashes.slice(slashes.length / 2) + "u")
+          : promptJson);
+        payload = {
+          ...(typeof prompt === "string" ? {prompt} : {}),
+          ...(row.receipt_image_count != null ? {imageCount: row.receipt_image_count} : {}),
+        };
+      } else {
+        const stored = parseJson(row.command_body_json) as Record<string, unknown> | null;
+        if (view === "legacyReceipt" && stored?.images) {
+          // Preserve legacy payload fields, hydrating only what this client can see.
+          stored.imageCount = Array.isArray(stored.images) ? stored.images.length : 0;
+          delete stored.images;
+        }
+        payload = new CloudImages(this.db).hydrate(row.machine_id, "command", row.command_id, stored);
+      }
+    }
     return {
       commandId: row.command_id,
       clientMutationId: row.client_mutation_id,
@@ -1133,7 +1299,7 @@ export class CoordinationService {
       controlLeaseId: row.control_lease_id,
       type: row.type,
       precondition: parseJson(row.precondition_json),
-      payload: row.command_content_deleted_at ? null : new CloudImages(this.db).hydrate(row.machine_id, "command", row.command_id, parseJson(row.command_body_json ?? row.payload_json)),
+      payload,
       payloadState: row.command_content_deleted_at ? "deleted" : "present",
       contentEpoch: row.content_epoch,
       state: row.state,
@@ -1202,25 +1368,29 @@ export class CoordinationService {
     });
   }
 
-  listCommands(principal: Principal, logicalSessionId: string): Record<string, unknown>[] {
-    const session = this.db.get("SELECT 1 FROM logical_sessions WHERE logical_session_id=? AND workspace_id=?", logicalSessionId, principal.workspaceId);
-    invariant(session, 404, "SESSION_NOT_FOUND", "Logical Session was not found");
-    const rows = this.db
-      .all<{ command_id: string }>(
-        `SELECT c.command_id FROM commands c JOIN command_projection p ON p.command_id=c.command_id
-         WHERE c.logical_session_id=? AND (p.state IN ('accepted','dispatching','unknown') OR c.command_id IN (
+  listCommands(principal: Principal, logicalSessionId: string, options: { summary?: boolean; ids?: string[] } = {}): Record<string, unknown>[] {
+    const session = this.db.get<{deleted_at: string | null; segment: string | null}>(
+      `SELECT s.deleted_at,e.execution_segment_id AS segment FROM logical_sessions s
+       LEFT JOIN execution_segments e ON e.logical_session_id=s.logical_session_id AND e.ended_at IS NULL
+       WHERE s.logical_session_id=? AND s.workspace_id=? LIMIT 1`, logicalSessionId, principal.workspaceId);
+    invariant(!session?.deleted_at, 410, "SESSION_DELETED", "主机已确认永久删除此会话");
+    invariant(session?.segment, 404, "SESSION_NOT_FOUND", "Logical Session was not found");
+    assertPanelAccess(this.db, principal, "session", logicalSessionId, true);
+    const ids = options.ids;
+    // Specific IDs include just-settled commands that have fallen outside the
+    // recent window. Restrict to this session before entering the read batch.
+    const scope = ids
+      ? `c.command_id IN (${ids.map(() => "?").join(",")})`
+      : `(p.state IN ('accepted','dispatching','unknown') OR c.command_id IN (
            SELECT command_id FROM commands WHERE logical_session_id=? ORDER BY created_at DESC LIMIT 200
-         )) ORDER BY c.created_at DESC`,
-        logicalSessionId,
-        logicalSessionId,
-      );
-    return this.db.withReadBatch(rows.map(row => row.command_id), () => rows.map((row) => {
-        const command = this.getCommand(principal, row.command_id);
-        const payload = command.payload as Record<string, unknown> | null;
-        // Receipts don't render attachments. History remains their authoritative display.
-        if (payload?.images) { const { images, ...rest } = payload; command.payload = { ...rest, imageCount: Array.isArray(images) ? images.length : 0 }; }
-        return command;
-      }), [], "command_id");
+         ))`;
+    const rows = this.db.all<{ command_id: string }>(
+      `SELECT c.command_id FROM commands c JOIN command_projection p ON p.command_id=c.command_id
+       WHERE c.logical_session_id=? AND c.workspace_id=? AND ${scope} ORDER BY c.created_at DESC`,
+      logicalSessionId, principal.workspaceId, ...(ids ?? [logicalSessionId]),
+    );
+    return this.db.withReadBatch(rows.map(row => row.command_id), () => rows.map(row =>
+      this.readCommand(principal, row.command_id, options.summary ? "summaryReceipt" : "legacyReceipt")), [], "command_id");
   }
 
   listQueue(principal: Principal, logicalSessionId: string): Record<string, unknown>[] {
@@ -1329,7 +1499,7 @@ export class CoordinationService {
           session.machine_reachability !== "online" || !isAcpProvider(session.provider) && session.runtime_read_only === 1 || blocksDuringMaintenance(session.maintenance_json,"turn.start")) return null;
       if (isAcpProvider(session.provider)) {
         const raw=this.db.get<{discovery_json:string|null}>('SELECT discovery_json FROM machines WHERE machine_id=?',session.machine_id);
-        if(!supportsProviderCommand(JSON.parse(raw?.discovery_json??'{}')?.agentRuntimes?.[session.provider],'turn.start',Boolean(session.native_thread_id)))return null;
+        if(!supportsProviderCommand(session.provider,JSON.parse(raw?.discovery_json??'{}')?.agentRuntimes?.[session.provider],'turn.start',Boolean(session.native_thread_id)))return null;
       }
       if (directoryTurnConflict(this.db, session.project_id, logicalSessionId)) return null;
       if (this.pendingGrokMutation(session.machine_id) || this.pendingCodexMutation(session.machine_id) || this.db.get("SELECT 1 FROM voice_sessions WHERE project_id=? AND state<>'closed'",session.project_id)) return null;
@@ -1397,8 +1567,11 @@ export class CoordinationService {
         reachability: string;
         command_content_epoch: number;
         session_content_epoch: number;
+        type: string;
+        client_mutation_id: string;
+        logical_session_id: string;
       }>(
-        `SELECT s.machine_id,p.state,c.expires_at,m.identity_state,m.security_state,m.reachability,
+        `SELECT s.machine_id,p.state,c.expires_at,c.type,c.client_mutation_id,c.logical_session_id,m.identity_state,m.security_state,m.reachability,
           c.content_epoch AS command_content_epoch,s.content_epoch AS session_content_epoch
          FROM commands c JOIN command_projection p ON p.command_id=c.command_id
          JOIN logical_sessions s ON s.logical_session_id=c.logical_session_id
@@ -1430,12 +1603,17 @@ export class CoordinationService {
       }
       const runtimeTarget = this.db.get<{provider:string;discovery_json:string|null;type:string;native_thread_id:string|null}>(`SELECT p.provider,m.discovery_json,c.type,e.native_thread_id FROM commands c JOIN logical_sessions s ON s.logical_session_id=c.logical_session_id JOIN projects p ON p.project_id=s.project_id JOIN machines m ON m.machine_id=s.machine_id JOIN execution_segments e ON e.logical_session_id=s.logical_session_id AND e.ended_at IS NULL WHERE c.command_id=?`,commandId);
       if(runtimeTarget?.provider==='claude' && runtimeTarget.type==='turn.steer' && JSON.parse(runtimeTarget.discovery_json??'{}')?.agentRuntimes?.claude?.steerSupported!==true)return null;
-      if(runtimeTarget && isAcpProvider(runtimeTarget.provider) && !supportsProviderCommand(JSON.parse(runtimeTarget.discovery_json??'{}')?.agentRuntimes?.[runtimeTarget.provider],runtimeTarget.type,Boolean(runtimeTarget.native_thread_id)))return null;
+      if(runtimeTarget && isAcpProvider(runtimeTarget.provider) && !supportsProviderCommand(runtimeTarget.provider,JSON.parse(runtimeTarget.discovery_json??'{}')?.agentRuntimes?.[runtimeTarget.provider],runtimeTarget.type,Boolean(runtimeTarget.native_thread_id)))return null;
       invariant(command.machine_id === target.machineId, 409, "DISPATCH_TARGET_MISMATCH", "Command targets another Machine");
       invariant(command.identity_state === "active" && command.security_state === "normal", 409, "MACHINE_READ_ONLY", "Machine cannot accept commands");
       invariant(command.reachability === "online", 409, "MACHINE_OFFLINE", "Machine is offline");
       const latest = attempts[0];
       if (latest && latest.state !== "delivery_failed_before_claim") return null;
+      if (latest && neverClaimed && command.type === "approval.decide_once" && command.client_mutation_id.startsWith("delayed-approval-") &&
+          !currentAutoApproval(this.db,command.logical_session_id,commandId,target.appServerEpoch)) {
+        this.setCommandState(commandId,"invalidated",{reason:"assisted_approval_no_longer_current"});
+        return null;
+      }
       // A queued command can outlive an Agent upgrade/rollback. Never offer
       // image content to a runtime that would silently ignore the new field.
       const imageTarget = this.db.get<{ body_json: string; codex_catalog_json: string | null; discovery_json: string | null; provider: string }>(
@@ -1445,9 +1623,15 @@ export class CoordinationService {
          JOIN projects p ON p.project_id=s.project_id
          JOIN machines m ON m.machine_id=s.machine_id WHERE c.command_id=?`, commandId,
       );
-      const imagePayload = imageTarget ? JSON.parse(imageTarget.body_json) as { images?: unknown[] } | null : null;
-      if (imagePayload?.images?.length && !supportsImageInput(imageTarget?.provider, parseCodexCatalog(imageTarget?.codex_catalog_json ? JSON.parse(imageTarget.codex_catalog_json) : null)?.imageInput === true, JSON.parse(imageTarget?.discovery_json ?? "{}").agentRuntimes?.[imageTarget?.provider ?? ""])) {
+      const imagePayload = imageTarget ? JSON.parse(imageTarget.body_json) as { images?: unknown[]; attachments?: unknown[]; fileReferences?: unknown[] } | null : null;
+      const runtimeMeta = JSON.parse(imageTarget?.discovery_json ?? "{}").agentRuntimes?.[imageTarget?.provider ?? ""];
+      const codexCatalogMeta = parseCodexCatalog(imageTarget?.codex_catalog_json ? JSON.parse(imageTarget.codex_catalog_json) : null);
+      if (imagePayload?.images?.length && !supportsImageInput(imageTarget?.provider, codexCatalogMeta?.imageInput === true, runtimeMeta)) {
         this.setCommandState(commandId, "invalidated", { code: "AGENT_IMAGE_UNSUPPORTED", message: "当前智能体图片能力已变化，图片未发送；请核实原生版本和模型后重新发送" });
+        return null;
+      }
+      if ((imagePayload?.attachments?.length || imagePayload?.fileReferences?.length) && !supportsFileInput(imageTarget?.provider, codexCatalogMeta?.fileInput === true, runtimeMeta)) {
+        this.setCommandState(commandId, "invalidated", { code: "AGENT_FILE_UNSUPPORTED", message: "当前智能体文件输入能力已变化，附件未发送；请核实原生版本后重新发送" });
         return null;
       }
       const attemptNo = (latest?.attempt_no ?? 0) + 1;
@@ -1526,11 +1710,15 @@ export class CoordinationService {
       invariant(attempt.identity_state === "active", 409, "MACHINE_REVOKED", "Machine identity was revoked");
       invariant(!attempt.disconnected_at && attempt.newer_generation === 0, 409, "CONNECTION_FENCED", "Agent connection is no longer current");
       // Released Agents reject during a hello refresh before bindCommand/handleCommand.
-      // Only this authenticated, pre-claim queue rejection permits another offer.
+      // A new or queued turn can wait for reconciliation without invoking the prompt twice.
       const deferredUntilReconciliation = nextState === "invalidated" &&
         detail?.code === "RECONCILIATION_INCOMPLETE" &&
         ["created", "offered", "delivery_failed_before_claim"].includes(attempt.state) &&
-        Boolean(this.db.get("SELECT 1 FROM commands WHERE command_id=? AND type='turn.queue'", attempt.command_id));
+        Boolean(this.db.get(`SELECT 1 FROM commands c WHERE c.command_id=? AND
+          (c.type IN ('turn.start','turn.queue') OR (c.type='approval.decide_once' AND EXISTS (
+            SELECT 1 FROM approvals a JOIN logical_sessions s ON s.logical_session_id=a.logical_session_id
+            JOIN projects p ON p.project_id=s.project_id WHERE a.decision_command_id=c.command_id AND p.provider='antigravity'
+            AND a.logical_session_id=c.logical_session_id AND a.state='approved' AND c.client_mutation_id=('delayed-approval-' || a.approval_id))))`, attempt.command_id));
       if (deferredUntilReconciliation) nextState = "delivery_failed_before_claim";
       if (attempt.state === nextState) return { dispatchAttemptId, state: nextState, duplicate: true, deferredUntilReconciliation };
       if (
@@ -1892,17 +2080,16 @@ export class CoordinationService {
   /** Expire only commands with no attempt or exclusively proven pre-claim failures.
    * Missing ACKs after an offer remain ambiguous and keep the Project reserved. */
   expireUndispatchedCommands(timestamp = nowIso()): number {
+    const pending = `SELECT c.command_id FROM commands c
+       JOIN command_projection cp ON cp.command_id=c.command_id
+       WHERE c.type IN ('turn.start','turn.queue','turn.compact','turn.review','thread.rename','thread.archive','thread.unarchive','thread.fork','thread.delete.preview','thread.delete','thread.terminals.stop','codex.inspect','codex.manage','grok.manage','input.respond') AND cp.state='accepted' AND c.expires_at<=?
+         AND NOT EXISTS (
+           SELECT 1 FROM dispatch_attempts a JOIN dispatch_attempt_projection p ON p.dispatch_attempt_id=a.dispatch_attempt_id
+           WHERE a.command_id=c.command_id AND p.state<>'delivery_failed_before_claim'
+         )`;
+    if (!this.db.get(pending + " LIMIT 1", timestamp)) return 0;
     return this.db.transaction(() => {
-      const rows = this.db.all<{ command_id: string }>(
-        `SELECT c.command_id FROM commands c
-         JOIN command_projection cp ON cp.command_id=c.command_id
-         WHERE c.type IN ('turn.start','turn.queue','turn.compact','turn.review','thread.rename','thread.archive','thread.unarchive','thread.fork','thread.delete.preview','thread.delete','thread.terminals.stop','codex.inspect','codex.manage','grok.manage','input.respond') AND cp.state='accepted' AND c.expires_at<=?
-           AND NOT EXISTS (
-             SELECT 1 FROM dispatch_attempts a JOIN dispatch_attempt_projection p ON p.dispatch_attempt_id=a.dispatch_attempt_id
-             WHERE a.command_id=c.command_id AND p.state<>'delivery_failed_before_claim'
-           )`,
-        timestamp,
-      );
+      const rows = this.db.all<{ command_id: string }>(pending, timestamp);
       for (const row of rows) {
         this.setCommandState(row.command_id, "expired", { reason: "undispatched_command_expired" });
       }
@@ -2537,17 +2724,19 @@ export class CoordinationService {
       }
 
       const session = this.db.get<{
+        favorite_kind: string | null;
         workspace_id: string;
         machine_id: string;
         project_id: string;
         projection_epoch: number;
         next_session_seq: number;
         content_epoch: number;
+        provider: string;
         sync_content: number;
         retention_days: number;
       }>(
-        `SELECT s.workspace_id,s.machine_id,s.project_id,s.projection_epoch,s.next_session_seq,s.content_epoch,
-          p.sync_content,p.retention_days
+        `SELECT s.favorite_kind,s.workspace_id,s.machine_id,s.project_id,s.projection_epoch,s.next_session_seq,s.content_epoch,
+          p.provider,p.sync_content,p.retention_days
          FROM logical_sessions s JOIN projects p ON p.project_id=s.project_id WHERE s.logical_session_id=?`,
         event.logicalSessionId,
       );
@@ -2579,17 +2768,21 @@ export class CoordinationService {
         };
       }
 
-      const recognized = event.schemaVersion === "1.0" && KNOWN_EVENT_TYPES.has(event.type);
+      const isMcpStartup = event.type === "codex.mcp_status";
+      const recognized = event.schemaVersion === "1.0" && KNOWN_EVENT_TYPES.has(event.type)
+        && (!isMcpStartup || session.provider === "codex");
+      const storedPayload = isMcpStartup ? codexMcpStartupPayload(event.payload) : event.payload;
       const currentAppServerEpoch = connectionRow.app_server_epoch ?? "";
       const staleAppServerEpoch = recognized && event.appServerEpoch !== currentAppServerEpoch;
       const requestedPayloadState = event.payloadState ?? (event.payload === undefined ? "suppressed" : "present");
       invariant(["present", "suppressed", "deleted"].includes(requestedPayloadState), 400, "EVENT_INVALID", "payloadState is invalid");
       const retentionSeconds = session.retention_days * 24 * 60 * 60;
-      const expiredAtIngress = Date.parse(event.occurredAt) <= Date.now() - retentionSeconds * 1_000;
-      const tombstoneAtIngress = staleContentEpoch || requestedPayloadState === "deleted" || expiredAtIngress;
+      const expiredAtIngress = !session.favorite_kind && Date.parse(event.occurredAt) <= Date.now() - retentionSeconds * 1_000;
+      const panelDeleted = !this.db.get(`SELECT 1 FROM logical_sessions s WHERE s.logical_session_id=? AND ${visibleSession("s",true)}`,event.logicalSessionId);
+      const tombstoneAtIngress = panelDeleted || staleContentEpoch || requestedPayloadState === "deleted" || expiredAtIngress;
       const payloadState = tombstoneAtIngress
         ? "deleted"
-        : session.sync_content === 1 && recognized && requestedPayloadState === "present" && event.payload !== undefined
+        : session.sync_content === 1 && recognized && requestedPayloadState === "present" && storedPayload !== undefined
           ? "present"
           : "suppressed";
       const storedContentEpoch = staleContentEpoch
@@ -2606,10 +2799,10 @@ export class CoordinationService {
            VALUES(?,?,?,?,?,?)`,
           payloadRef,
           connection.workspaceId,
-          canonicalJson(new CloudImages(this.db).store(connection.machineId, "event", payloadRef, event.payload, "sync", {logicalSessionId:event.logicalSessionId,nativeThreadId:event.nativeThreadId,nativeTurnId:event.nativeTurnId})),
+          canonicalJson(new CloudImages(this.db).store(connection.machineId, "event", payloadRef, storedPayload, "sync", {logicalSessionId:event.logicalSessionId,nativeThreadId:event.nativeThreadId,nativeTurnId:event.nativeTurnId})),
           event.payloadHash,
           timestamp,
-          futureIso(retentionSeconds),
+          session.favorite_kind ? FAVORITE_EXPIRY : futureIso(retentionSeconds),
         );
       }
       const sessionSeq = session.next_session_seq;
@@ -2656,7 +2849,7 @@ export class CoordinationService {
           event.payloadHash,
           incomingContentEpoch,
           storedContentEpoch,
-          staleContentEpoch ? "user_deleted" : "expired",
+          staleContentEpoch || panelDeleted ? "user_deleted" : "expired",
           timestamp,
         );
       }
@@ -2706,11 +2899,21 @@ export class CoordinationService {
       } else if (recognized && !(tombstoneAtIngress && event.type === "approval.requested")) {
         this.applyProjection(connection, event, currentAppServerEpoch, timestamp);
       }
+      const item = (event.payload as { item?: { phase?: string } } | undefined)?.item;
+      if (payloadState === "present" && event.nativeTurnId &&
+          (event.type === "turn.completed" || event.type === "item.completed" && item?.phase === "final_answer") &&
+          this.db.get(`SELECT 1 FROM logical_sessions s WHERE s.logical_session_id=? AND s.deleted_at IS NULL AND ${visibleSession()}`, event.logicalSessionId)) {
+        captureConclusion(this.db, {
+          logical_session_id: event.logicalSessionId, execution_segment_id: event.executionSegmentId,
+          native_turn_id: event.nativeTurnId, session_seq: sessionSeq, occurred_at: event.occurredAt,
+        }, event.type, event.payload, timestamp);
+      }
       if (recognized && event.type === "thread.usage" && !staleContentEpoch && !staleAppServerEpoch && !tombstoneAtIngress && session.sync_content === 1 && requestedPayloadState === "present") {
         new UsageService(this.db).record(event);
       }
       if(recognized&&!staleContentEpoch&&!staleAppServerEpoch&&!tombstoneAtIngress&&['thread.started','thread.claimed','turn.completed'].includes(event.type)){
-        new CursorPreferencesService(this.db).record(event.logicalSessionId,event.payload,event.occurredAt);
+        new DevinPreferencesService(this.db).record(event.logicalSessionId,event.payload,event.occurredAt);
+        new AntigravityPreferencesService(this.db).record(event.logicalSessionId,event.payload,event.occurredAt);
       }
       // Built on first read: with no subscribed browser the image hydration is never needed.
       const loadRecord = () => this.getEventRecord(event.eventId);
@@ -2732,7 +2935,7 @@ export class CoordinationService {
     currentAppServerEpoch: string,
     timestamp: string,
   ): void {
-    if (this.db.get("SELECT 1 FROM logical_sessions WHERE logical_session_id=? AND deleted_at IS NOT NULL",event.logicalSessionId)) return;
+    if (!this.db.get(`SELECT 1 FROM logical_sessions s WHERE s.logical_session_id=? AND s.deleted_at IS NULL AND ${visibleSession("s",true)}`,event.logicalSessionId)) return;
     if (event.type === "thread.claimed" || event.type === "thread.released") {
       const current = this.db.get<{ management_revision: number; active_turn_id: string | null; managed: number }>(
         "SELECT management_revision,active_turn_id,managed FROM logical_sessions WHERE logical_session_id=? AND project_id=?",
@@ -2749,7 +2952,17 @@ export class CoordinationService {
     }
     if (event.type === "thread.updated") {
       const payload = ensureRecord(event.payload);
-      if (typeof payload.title === "string" && payload.title.trim() && payload.title.length <= 200) this.db.run("UPDATE logical_sessions SET title=?,updated_at=? WHERE logical_session_id=?", payload.title, timestamp, event.logicalSessionId);
+      if (typeof payload.title === "string" && payload.title.trim() && payload.title.length <= 200) {
+        if (payload.titleSource === "preview") {
+          const existing = this.db.get<{ title: string }>("SELECT title FROM logical_sessions WHERE logical_session_id=?", event.logicalSessionId);
+          const nextTitle = reconcileSessionTitle(existing?.title, payload.title.trim(), "preview");
+          if (nextTitle !== existing?.title) {
+            this.db.run("UPDATE logical_sessions SET title=?,updated_at=? WHERE logical_session_id=?", nextTitle, timestamp, event.logicalSessionId);
+          }
+        } else {
+          this.db.run("UPDATE logical_sessions SET title=?,updated_at=? WHERE logical_session_id=?", payload.title, timestamp, event.logicalSessionId);
+        }
+      }
       if (typeof payload.archived === "boolean") this.db.run("UPDATE logical_sessions SET runtime_settings_json=json_set(CASE WHEN json_type(runtime_settings_json)='object' THEN runtime_settings_json ELSE '{}' END,'$.archived',json(?)),updated_at=? WHERE logical_session_id=?", JSON.stringify(payload.archived), timestamp, event.logicalSessionId);
       this.db.run("UPDATE logical_sessions SET thread_control_version=thread_control_version+1 WHERE logical_session_id=?", event.logicalSessionId);
     } else if (event.type === "thread.claimed") {
@@ -2979,38 +3192,16 @@ export class CoordinationService {
   }
 
   private getEventRecord(eventId: string, imageLinks = false, timestamp = nowIso()): Record<string, unknown> {
-    const row = this.db.get<{
-      event_id: string;
-      payload_hash: string;
-      source_kind: string;
-      workspace_id: string;
-      logical_session_id: string;
-      execution_segment_id: string;
-      machine_id: string;
-      project_id: string;
-      producer_epoch: string | null;
-      app_server_epoch: string | null;
-      host_seq: number | null;
-      session_seq: number;
-      projection_epoch: number;
-      native_thread_id: string | null;
-      native_turn_id: string | null;
-      native_item_id: string | null;
-      type: string;
-      schema_version: string;
-      occurred_at: string;
-      received_at: string;
-      payload_ref: string | null;
-      payload_state: string;
-      content_epoch: number;
-      body_json: string | null;
-    }>(
-      `SELECT e.*,b.body_json FROM durable_events e LEFT JOIN content_blobs b ON b.payload_ref=e.payload_ref
-       AND b.deleted_at IS NULL AND b.expires_at>? WHERE e.event_id=?`,
+    const row = this.db.get<EventRecordRow>(
+      `${EVENT_RECORD_SELECT} WHERE e.event_id=?`,
       timestamp,
       eventId,
     );
     invariant(row, 404, "EVENT_NOT_FOUND", "Event was not found");
+    return this.eventRecord(row, imageLinks);
+  }
+
+  private eventRecord(row: EventRecordRow, imageLinks: boolean): Record<string, unknown> {
     return {
       eventId: row.event_id,
       payloadHash: row.payload_hash,
@@ -3066,6 +3257,7 @@ export class CoordinationService {
   }
 
   historyPage(principal: Principal, logicalSessionId: string, options: { imageLinks?: boolean; limit: number; beforeSeq?: number; projectionEpoch?: number; contentEpoch?: number }): Record<string, unknown> {
+    assertPanelAccess(this.db,principal,"session",logicalSessionId,true);
     invariant(Number.isSafeInteger(options.limit) && options.limit >= 1 && options.limit <= 200, 400, "INVALID_LIMIT", "limit must be between 1 and 200");
     invariant(options.beforeSeq === undefined || (Number.isSafeInteger(options.beforeSeq) && options.beforeSeq >= 1), 400, "INVALID_CURSOR", "beforeSeq must be positive");
     const session = this.db.get<{ projection_epoch: number; content_epoch: number; next_session_seq: number }>(
@@ -3115,6 +3307,7 @@ export class CoordinationService {
   }
 
   replayEvents(principal: Principal, logicalSessionId: string, afterSeq = 0, projectionEpoch?: number): Record<string, unknown>[] {
+    assertPanelAccess(this.db,principal,"session",logicalSessionId,true);
     invariant(Number.isSafeInteger(afterSeq) && afterSeq >= 0, 400, "INVALID_CURSOR", "afterSeq must be non-negative");
     const session = this.db.get<{ projection_epoch: number }>(
       "SELECT projection_epoch FROM logical_sessions WHERE logical_session_id=? AND workspace_id=?",
@@ -3123,15 +3316,25 @@ export class CoordinationService {
     );
     invariant(session, 404, "SESSION_NOT_FOUND", "Logical Session was not found");
     invariant(projectionEpoch === undefined || projectionEpoch === session.projection_epoch, 409, "PROJECTION_EPOCH_CHANGED", "Projection epoch changed; request a fresh snapshot", { currentProjectionEpoch: session.projection_epoch });
-    return this.db
-      .all<{ event_id: string }>(
-        `SELECT event_id FROM durable_events WHERE logical_session_id=? AND projection_epoch=? AND session_seq>?
-         ORDER BY session_seq LIMIT 10000`,
-        logicalSessionId,
-        session.projection_epoch,
-        afterSeq,
-      )
-      .map((row) => this.getEventRecord(row.event_id));
+    // Freeze membership before loading bodies. Bound each worker response even
+    // when a reconnect has accumulated thousands of events.
+    const ids = this.db.all<{ event_id: string }>(
+      `SELECT event_id FROM durable_events WHERE logical_session_id=? AND projection_epoch=? AND session_seq>?
+       ORDER BY session_seq LIMIT 10000`,
+      logicalSessionId, session.projection_epoch, afterSeq,
+    );
+    const result: Record<string, unknown>[] = [];
+    for (let offset = 0; offset < ids.length; offset += 64) {
+      const page = ids.slice(offset, offset + 64);
+      const rows = this.db.all<EventRecordRow>(
+        `${EVENT_RECORD_SELECT} WHERE e.event_id IN (${page.map(() => "?").join(",")})
+         AND e.logical_session_id=? AND e.projection_epoch=? ORDER BY e.session_seq`,
+        nowIso(), ...page.map(row => row.event_id), logicalSessionId, session.projection_epoch,
+      );
+      invariant(rows.length === page.length, 404, "EVENT_NOT_FOUND", "Event was not found");
+      for (const row of rows) result.push(this.eventRecord(row, false));
+    }
+    return result;
   }
 
   deleteSessionContent(principal: Principal, logicalSessionId: string, withinTransaction = false): {
@@ -3148,6 +3351,8 @@ export class CoordinationService {
       );
       invariant(session, 404, "SESSION_NOT_FOUND", "Logical Session was not found");
       const timestamp = nowIso();
+      this.db.run("DELETE FROM session_conclusions WHERE logical_session_id=?",logicalSessionId);
+      this.db.run("UPDATE conclusion_backfill SET upper_seq=0 WHERE logical_session_id=?",logicalSessionId);
       const nextContentEpoch = session.content_epoch + 1;
       const advanced = this.db.run(
         `UPDATE logical_sessions SET content_epoch=?,updated_at=?
@@ -3159,26 +3364,11 @@ export class CoordinationService {
         session.content_epoch,
       );
       invariant(Number(advanced.changes) === 1, 409, "CONTENT_EPOCH_CONFLICT", "Session content epoch changed concurrently");
-      const events = this.db.all<{
-        event_id: string;
-        payload_hash: string;
-        payload_ref: string | null;
-        content_epoch: number;
-      }>(
-        `SELECT event_id,payload_hash,payload_ref,content_epoch FROM durable_events
-         WHERE logical_session_id=? AND payload_state='present'`,
-        logicalSessionId,
+      const events = this.db.all<{event_id: string}>(
+        `SELECT event_id FROM durable_events WHERE logical_session_id=? AND workspace_id=? AND payload_state='present'`,
+        logicalSessionId, principal.workspaceId,
       );
-      for (const event of events) {
-        this.tombstoneEvent(
-          event,
-          principal.workspaceId,
-          logicalSessionId,
-          "user_deleted",
-          timestamp,
-          Math.max(event.content_epoch + 1, nextContentEpoch),
-        );
-      }
+      this.tombstoneEvents(events, "user_deleted", timestamp, nextContentEpoch);
       const commands = this.db.all<{
         command_id: string;
         command_state: string;
@@ -3273,34 +3463,31 @@ export class CoordinationService {
 
   purgeExpiredContent(timestamp = nowIso(), limit = 1_000): number {
     invariant(Number.isSafeInteger(limit) && limit >= 1 && limit <= 10_000, 400, "INVALID_LIMIT", "Purge limit is invalid");
+    const approvalCutoff = new Date(Date.parse(timestamp) - 7 * 24 * 60 * 60 * 1_000).toISOString();
+    // Images can be orphaned even when no event or command expires this tick.
+    if (!this.db.get(`SELECT 1 AS due WHERE
+      EXISTS (SELECT 1 FROM content_blobs WHERE deleted_at IS NULL AND expires_at<=?) OR
+      EXISTS (SELECT 1 FROM command_contents WHERE deleted_at IS NULL AND expires_at<=?) OR
+      EXISTS (SELECT 1 FROM approvals WHERE created_at<=? AND context_json<>'{"payloadState":"deleted"}') OR
+      ${IMAGE_COLLECTION_DUE}`, timestamp, timestamp, approvalCutoff, timestamp, timestamp)) return 0;
     return this.db.transaction(() => {
       const events = this.db.all<{
         event_id: string;
         workspace_id: string;
         logical_session_id: string;
-        payload_hash: string;
-        payload_ref: string | null;
-        content_epoch: number;
       }>(
         // Find expired blobs through the partial index first; otherwise the planner scans every event.
         `WITH b AS MATERIALIZED (SELECT payload_ref,expires_at FROM content_blobs WHERE deleted_at IS NULL AND expires_at<=?)
-         SELECT e.event_id,e.workspace_id,e.logical_session_id,e.payload_hash,e.payload_ref,e.content_epoch
+         SELECT e.event_id,e.workspace_id,e.logical_session_id
          FROM b JOIN durable_events e ON e.payload_ref=b.payload_ref
          WHERE e.payload_state='present'
          ORDER BY b.expires_at LIMIT ?`,
         timestamp,
         limit,
       );
+      this.tombstoneEvents(events, "expired", timestamp);
       const counts = new Map<string, { workspaceId: string; count: number }>();
       for (const event of events) {
-        this.tombstoneEvent(
-          event,
-          event.workspace_id,
-          event.logical_session_id,
-          "expired",
-          timestamp,
-          event.content_epoch + 1,
-        );
         const current = counts.get(event.logical_session_id);
         if (current) current.count += 1;
         else counts.set(event.logical_session_id, { workspaceId: event.workspace_id, count: 1 });
@@ -3319,7 +3506,6 @@ export class CoordinationService {
         timestamp,
         timestamp,
       );
-      const approvalCutoff = new Date(Date.parse(timestamp) - 7 * 24 * 60 * 60 * 1_000).toISOString();
       const expiredApprovals = this.db.run(
         `UPDATE approvals SET context_json='{"payloadState":"deleted"}',
           state=CASE WHEN state='pending' THEN 'rejected' ELSE state END,
@@ -3336,80 +3522,59 @@ export class CoordinationService {
 
   purgeExpiredAudit(timestamp = nowIso()): number {
     const cutoff = new Date(Date.parse(timestamp) - 180 * 24 * 60 * 60 * 1_000).toISOString();
+    if (!this.db.get("SELECT 1 AS due FROM audit_entries WHERE created_at<=? LIMIT 1", cutoff)) return 0;
     const result = this.db.run("DELETE FROM audit_entries WHERE created_at<=?", cutoff);
     return Number(result.changes);
   }
 
-  private tombstoneEvent(
-    event: { event_id: string; payload_hash: string; payload_ref: string | null; content_epoch: number },
-    workspaceId: string,
-    logicalSessionId: string,
+  /** Called inside the selecting write transaction. Save original hashes and
+   * epochs before detaching blobs. Chunk binds below SQLite's variable limit. */
+  private tombstoneEvents(
+    events: readonly { event_id: string }[],
     reason: "expired" | "user_deleted",
     timestamp: string,
-    tombstoneContentEpoch: number,
+    minimumEpoch = 0,
   ): void {
-    const changed = this.db.run(
-      `UPDATE durable_events SET payload_ref=NULL,payload_state='deleted',content_epoch=?
-       WHERE event_id=? AND payload_state='present'`,
-      tombstoneContentEpoch,
-      event.event_id,
-    );
-    if (Number(changed.changes) !== 1) return;
-    if (event.payload_ref) {
-      this.db.run(
-        "UPDATE content_blobs SET body_json='null',deleted_at=? WHERE payload_ref=? AND deleted_at IS NULL",
-        timestamp,
-        event.payload_ref,
+    for (let offset = 0; offset < events.length; offset += 256) {
+      const ids = events.slice(offset, offset + 256).map(event => event.event_id);
+      const selected = `event_id IN (${ids.map(() => "?").join(",")}) AND payload_state='present'`;
+      const inserted = this.db.run(
+        `INSERT INTO content_tombstones(event_id,workspace_id,logical_session_id,payload_hash,
+          deleted_content_epoch,tombstone_content_epoch,reason,deleted_at)
+         SELECT event_id,workspace_id,logical_session_id,payload_hash,content_epoch,max(content_epoch+1,?),?,?
+         FROM durable_events WHERE ${selected}`,
+        minimumEpoch, reason, timestamp, ...ids,
       );
+      this.db.run(
+        `UPDATE content_blobs SET body_json='null',deleted_at=? WHERE deleted_at IS NULL AND payload_ref IN
+          (SELECT payload_ref FROM durable_events WHERE ${selected})`, timestamp, ...ids,
+      );
+      const changed = this.db.run(
+        `UPDATE durable_events SET payload_ref=NULL,payload_state='deleted',content_epoch=max(content_epoch+1,?)
+         WHERE ${selected}`, minimumEpoch, ...ids,
+      );
+      invariant(Number(inserted.changes) === ids.length && Number(changed.changes) === ids.length,
+        409, "CONTENT_EPOCH_CONFLICT", "Event content changed during cleanup");
     }
-    this.db.run(
-      `INSERT INTO content_tombstones(
-        event_id,workspace_id,logical_session_id,payload_hash,deleted_content_epoch,
-        tombstone_content_epoch,reason,deleted_at
-      ) VALUES(?,?,?,?,?,?,?,?)`,
-      event.event_id,
-      workspaceId,
-      logicalSessionId,
-      event.payload_hash,
-      event.content_epoch,
-      tombstoneContentEpoch,
-      reason,
-      timestamp,
-    );
   }
 
-  listApprovals(principal: Principal, state?: string): Record<string, unknown>[] {
+  listApprovals(principal: Principal, state?: string, logicalSessionId?: string): Record<string, unknown>[] {
     invariant(!state || ["pending", "approved", "rejected"].includes(state), 400, "INVALID_APPROVAL_STATE", "Invalid approval state");
-    const rows = state
-      ? this.db.all<{
-          approval_id: string; logical_session_id: string; execution_segment_id: string; action_hash: string;
-          app_server_epoch: string; version: number; context_json: string; state: string;
-          command_state: string | null;
-          decision_command_id: string | null; decided_by_client_session_id: string | null;
-          decided_at: string | null; created_at: string;
-        }>(
-          `SELECT a.*,cp.state AS command_state FROM approvals a
-           JOIN logical_sessions s ON s.logical_session_id=a.logical_session_id
-           JOIN machines m ON m.machine_id=s.machine_id
-           LEFT JOIN command_projection cp ON cp.command_id=a.decision_command_id
-           WHERE s.workspace_id=? AND m.identity_state='active' AND a.state=? ORDER BY a.created_at DESC LIMIT 200`,
-          principal.workspaceId,
-          state,
-        )
-      : this.db.all<{
-          approval_id: string; logical_session_id: string; execution_segment_id: string; action_hash: string;
-          app_server_epoch: string; version: number; context_json: string; state: string;
-          command_state: string | null;
-          decision_command_id: string | null; decided_by_client_session_id: string | null;
-          decided_at: string | null; created_at: string;
-        }>(
-          `SELECT a.*,cp.state AS command_state FROM approvals a
-           JOIN logical_sessions s ON s.logical_session_id=a.logical_session_id
-           JOIN machines m ON m.machine_id=s.machine_id
-           LEFT JOIN command_projection cp ON cp.command_id=a.decision_command_id
-           WHERE s.workspace_id=? AND m.identity_state='active' ORDER BY a.created_at DESC LIMIT 200`,
-          principal.workspaceId,
-        );
+    const rows = this.db.all<{
+      approval_id: string; logical_session_id: string; execution_segment_id: string; action_hash: string;
+      app_server_epoch: string; version: number; context_json: string; state: string;
+      command_state: string | null;
+      decision_command_id: string | null; decided_by_client_session_id: string | null;
+      decided_at: string | null; created_at: string;
+    }>(
+      `SELECT a.*,cp.state AS command_state FROM approvals a
+       JOIN logical_sessions s ON s.logical_session_id=a.logical_session_id
+       JOIN machines m ON m.machine_id=s.machine_id
+       LEFT JOIN command_projection cp ON cp.command_id=a.decision_command_id
+       WHERE s.workspace_id=? AND m.identity_state='active'${state ? " AND a.state=?" : ""}${logicalSessionId ? " AND a.logical_session_id=?" : ""}
+       ORDER BY a.created_at DESC LIMIT ${logicalSessionId && state === "pending" ? 1 : 200}`,
+      principal.workspaceId, ...(state ? [state] : []), ...(logicalSessionId ? [logicalSessionId] : []),
+    );
     return rows.map((row) => ({
       approvalId: row.approval_id,
       logicalSessionId: row.logical_session_id,

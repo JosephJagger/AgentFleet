@@ -305,3 +305,75 @@ test("legacy writers invalidate the revision cache without knowing the new colum
     assert.equal(await store.reserveTransportGeneration(),8);
   } finally {legacy?.close();store.close();await rm(directory,{recursive:true,force:true});}
 });
+
+test("outbox membership and watermarks follow commits, rollbacks and external acknowledgements", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "agentfleet-outbox-index-"));
+  const first = new StateStore(dir), second = new StateStore(dir);
+  t.after(async () => { first.close(); second.close(); await rm(dir, {recursive:true,force:true}); });
+  await first.initialize();
+  await second.initialize();
+  await first.beginProducerEpoch("a");
+  const marks = [{producerEpoch:"a", throughHostSeq:1}];
+  assert.equal(first.outboxHas("missing"), false);
+  const event = await first.appendEvent({machineId:"m", producerEpoch:"a", type:"agent.warning", payload:{}});
+  assert.ok(first.outboxHas(event.eventId));
+  await assert.rejects(first.update(state => {
+    state.outbox = [];
+    assert.equal(first.outboxHas(event.eventId), false);
+    throw new Error("rollback");
+  }), /rollback/);
+  assert.ok(first.outboxHas(event.eventId));
+  assert.equal(first.streamsAcknowledged(marks), false);
+  await second.acknowledgeEvents(new Set([event.eventId]));
+  assert.equal(first.outboxHas(event.eventId), false);
+  assert.ok(first.streamsAcknowledged(marks));
+  first.close();
+  await first.initialize();
+  assert.equal(first.outboxHas(event.eventId), false);
+});
+
+test("history discovery rotates over idle sessions only and returns isolated reads", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "agentfleet-history-window-"));
+  const store = new StateStore(dir);
+  t.after(async () => { store.close(); await rm(dir, {recursive:true,force:true}); });
+  await store.initialize();
+  const at = new Date().toISOString();
+  await store.update(state => {
+    for (let n = 0; n < 30; n++) {
+      const id = "thread-" + String(n).padStart(2,"0");
+      state.managedThreads[id] = {
+        nativeThreadId:id, projectId:id, appServerEpoch:"a", policyVersion:"remote-restricted-v1",
+        policyVerified:true, contentEpoch:1, createdAt:at, historySyncInitialized:true,
+        nativeUsage:{usage:{count:n},occurredAt:at},
+      };
+    }
+    state.managedThreads["thread-00"]!.activeTurnId = "running";
+    state.managedThreads["thread-01"]!.realtimeSessionId = "voice";
+    state.projectReservations["thread-02"] = {projectId:"thread-02",commandId:"c",attemptId:"a",envelopeHash:"h",
+      appServerEpoch:"a",state:"unknown",createdAt:at,updatedAt:at};
+  });
+  const target = "thread-28";
+  const end = {cursor:"last", complete:true};
+  await store.appendHistoryBatch(target, [], "item", end, [], 20);
+  assert.equal(store.managedThread(target)?.historyPageSize, 20);
+  const writes = t.mock.method(store, "update");
+  await store.appendHistoryBatch(target, [], "item", end, [], 20);
+  assert.equal(writes.mock.callCount(), 0);
+  await store.appendHistoryBatch(target, [], "item", end, [], 30);
+  assert.equal(writes.mock.callCount(), 1);
+  await store.appendHistoryBatch(target, [], "item", end, [{nativeItemId:"item", nativeTurnId:"t"}], 30);
+  assert.equal(writes.mock.callCount(), 2);
+  writes.mock.restore();
+  const page = store.historyWindow(25);
+  assert.equal(page.discoveredCount, 30);
+  assert.equal(page.total, 27);
+  assert.equal(page.threads.length, 25);
+  assert.deepEqual(page.threads.slice(0,3).map(t => t.nativeThreadId), ["thread-28","thread-29","thread-03"]);
+  for (const id of ["thread-00","thread-01","thread-02"]) assert.equal(store.idleHistoryThread(id), undefined);
+  page.threads[0]!.contentEpoch = 9;
+  assert.equal(store.idleHistoryThread("thread-28")?.contentEpoch, 1);
+  const usage = store.discoveryUsage("thread-28","thread-28");
+  assert.ok(usage.syncContent && usage.prior);
+  usage.prior.usage.count = 999;
+  assert.equal(store.managedThread("thread-28")?.nativeUsage?.usage.count, 28);
+});

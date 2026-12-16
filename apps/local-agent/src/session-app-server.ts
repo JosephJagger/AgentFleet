@@ -26,6 +26,20 @@ export class SessionAppServer implements AppServerClient {
   private quotaTimer: ReturnType<typeof setTimeout> | undefined;
   private quotaRead: Promise<void> | undefined;
   private quotaAttempt = 0;
+  private modelTimer: ReturnType<typeof setTimeout> | undefined;
+  private modelRead: Promise<void> | undefined;
+  private modelAttempt = 0;
+
+  private queueModelRetry() {
+    const catalog = this.catalog.getCodexCatalog?.();
+    if (this.stopped || this.modelTimer || this.modelAttempt >= 3 || !catalog || (!catalog.error && catalog.models.length)) return;
+    const wait = [5_000, 30_000, 120_000][this.modelAttempt++]!;
+    this.modelTimer = setTimeout(() => {
+      this.modelTimer = undefined;
+      void this.refreshCodexCatalog(true).catch(() => undefined);
+    }, wait);
+    this.modelTimer.unref();
+  }
 
   constructor(private readonly callbacks: AppServerCallbacks, private readonly factory: Factory = (cb, epoch, options) => new CodexAppServer(cb, epoch, process.env, options)) {
     this.catalog = factory({ ...callbacks,
@@ -42,9 +56,11 @@ export class SessionAppServer implements AppServerClient {
     }, this.appServerEpoch);
   }
 
-  async start() { await this.catalog.start(); void this.refreshQuota(); }
+  async start() { await this.catalog.start(); this.queueModelRetry(); void this.refreshQuota(); }
   async stop() {
     this.stopped = true;
+    if (this.modelTimer) clearTimeout(this.modelTimer);
+    this.modelTimer = undefined;
     if (this.quotaTimer) clearTimeout(this.quotaTimer);
     this.quotaTimer = undefined;
     for (const writer of this.allWriters) writer.live = false;
@@ -69,7 +85,27 @@ export class SessionAppServer implements AppServerClient {
     return this.quotaRead;
   }
   getQuotaSnapshot() { return this.catalog.getQuotaSnapshot?.(); }
-  async refreshCodexCatalog() { await this.catalog.refreshCodexCatalog?.(); }
+  readAccountVoice() {
+    if (!this.catalog.readAccountVoice) throw new AgentError("VOICE_ACCOUNT_UNSUPPORTED", "此连接服务不支持读取账号音色");
+    return this.catalog.readAccountVoice();
+  }
+  async refreshCodexCatalog(modelsOnly = false) {
+    if (this.stopped) return;
+    if (this.modelRead) return this.modelRead;
+    if (this.modelTimer) clearTimeout(this.modelTimer);
+    this.modelTimer = undefined;
+    this.modelRead = Promise.resolve().then(() => this.catalog.refreshCodexCatalog?.(modelsOnly)).finally(() => {
+      this.modelRead = undefined;
+      if (this.stopped) return;
+      const catalog = this.catalog.getCodexCatalog?.();
+      if (catalog && !catalog.error && catalog.models.length) {
+        this.modelAttempt = 0;
+        this.callbacks.onModelsChanged?.(this.appServerEpoch);
+      }
+      this.queueModelRetry();
+    });
+    return this.modelRead;
+  }
   getCodexCatalog() { return this.catalog.getCodexCatalog!(); }
   readPluginSkill(reference: { name: string; path: string }) { return this.catalog.readPluginSkill!(reference); }
   listThreads() { return this.catalog.listThreads(); }
@@ -87,10 +123,10 @@ export class SessionAppServer implements AppServerClient {
     return client.readNativeSubagents(id, project, cwd, childId, cursor);
   }
   readThread(id: string, metadataOnly?: boolean) { return (this.writers.get(id)?.client ?? this.catalog).readThread(id, metadataOnly); }
-  readHistoryPage(id: string, cursor: string | null) {
+  readHistoryPage(id: string, cursor: string | null, pageSize?: number) {
     const client = this.writers.get(id)?.client ?? this.catalog;
     if (!client.readHistoryPage) throw new AgentError("HISTORY_PAGING_UNAVAILABLE", "Native history pagination is unavailable");
-    return client.readHistoryPage(id,cursor);
+    return client.readHistoryPage(id,cursor,pageSize);
   }
   manageHostCodex(value: unknown, mutationId: string) {
     return this.serial("host-management", async () => {
@@ -160,7 +196,8 @@ export class SessionAppServer implements AppServerClient {
         this.approvals.set(approval.approvalId, { writer, original: approval });
         await this.callbacks.onApproval({ ...approval, nativeRequestId: scope(approval.nativeRequestId) });
       },
-      onApprovalResolved: async (id, epoch) => { if (current()) await this.callbacks.onApprovalResolved(scope(id), epoch); },
+      onApprovalResolved: async (id, epoch, resolution) => { if (current()) await this.callbacks.onApprovalResolved(scope(id), epoch, resolution); },
+      onWriterReleased: () => this.forget(writer),
       onExit: async (epoch, detail) => {
         if (!current()) return;
         this.forget(writer);
@@ -207,8 +244,16 @@ export class SessionAppServer implements AppServerClient {
       return result;
     } catch (error) { await this.release(writer).catch(() => undefined); throw error; }
   }
+  needsThreadResume(id: string): boolean {
+    const writer = this.writers.get(id);
+    return !writer || writer.client.needsThreadResume?.(id) === true;
+  }
+
   resumeThread(id: string, project: ProjectRecord, cwd?: string, profile?: import("./permissions.js").PermissionProfile) {
     return this.serial(id, async () => {
+      const previous = this.writers.get(id);
+      // EOF has already been sent. Wait for confirmed exit before acquiring a new writer.
+      if (previous?.client.needsThreadResume?.(id)) await this.release(previous);
       let writer = this.writers.get(id) ?? await this.newWriter(id);
       const resume = async () => {
         const result = await writer.client.resumeThread(id, project, cwd, profile);

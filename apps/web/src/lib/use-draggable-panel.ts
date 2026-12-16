@@ -35,6 +35,7 @@ export function useDraggablePanel(panel: RefObject<HTMLElement | null>, visible:
   const end = (event: PointerEvent<HTMLElement>) => {
     if (drag.current?.id !== event.pointerId) return;
     drag.current = undefined;
+    delete panel.current?.dataset.dragging;
     if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
   return {
@@ -44,6 +45,7 @@ export function useDraggablePanel(panel: RefObject<HTMLElement | null>, visible:
         if (event.button !== 0 || (event.target as HTMLElement).closest("button,a,input,select,textarea")) return;
         event.preventDefault();
         drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+        if (panel.current) panel.current.dataset.dragging = "true";
         event.currentTarget.setPointerCapture(event.pointerId);
       },
       onPointerMove: (event: PointerEvent<HTMLElement>) => {
@@ -53,7 +55,7 @@ export function useDraggablePanel(panel: RefObject<HTMLElement | null>, visible:
         drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
       },
       onPointerUp: end, onPointerCancel: end,
-      onLostPointerCapture: () => { drag.current = undefined; },
+      onLostPointerCapture: () => { drag.current = undefined; delete panel.current?.dataset.dragging; },
     },
   };
 }

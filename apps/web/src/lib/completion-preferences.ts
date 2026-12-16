@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 export type CompletionPreferences = { terms: boolean; suggestions: boolean; nlp: boolean; learning: boolean };
 export type WritingPreferencesState = { defaults: CompletionPreferences; overrides: Partial<CompletionPreferences> | null; effective: CompletionPreferences };
 const fallback: CompletionPreferences = { terms: true, suggestions: true, nlp: false, learning: false };
 
-export function useCompletionPreferences(owner: string, sessionId?: string) {
+export function useCompletionPreferences(owner: string, sessionId?: string, enabled = true) {
   const key=JSON.stringify([owner,sessionId]);
   const scope=useRef(key);scope.current=key;
   const saving=useRef(false);
+  // Match the existing focus freshness window and keep only recent sessions.
+  const recent = useMemo(() => new Map<string, { time: number; data: WritingPreferencesState }>(), [owner]);
   const revision=useRef(0);
   const [state,setState]=useState<{key:string;data?:WritingPreferencesState;error?:boolean;busy?:boolean}>();
   const refresh=useCallback(async(signal?:AbortSignal)=>{
@@ -28,15 +30,49 @@ export function useCompletionPreferences(owner: string, sessionId?: string) {
           try{localStorage.removeItem(legacyKey);}catch{/* Ignore unavailable storage. */}
         }
       }
+      recent.delete(key);
+      recent.set(key, { time: Date.now(), data });
+      if (recent.size > 6) recent.delete(recent.keys().next().value!);
       setState({key,data});
     } catch { if(!signal?.aborted && stamp===revision.current) setState(previous=>({key,...(previous?.key===key && previous.data ? {data:previous.data}:{}),error:true})); }
-  },[key,owner,sessionId]);
-  useEffect(()=>{
-    let controller=new AbortController();
-    const load=()=>{controller.abort();controller=new AbortController();void refresh(controller.signal);};
-    load();window.addEventListener('focus',load);window.addEventListener('writing-preferences-changed',load);
-    return()=>{controller.abort();window.removeEventListener('focus',load);window.removeEventListener('writing-preferences-changed',load);};
-  },[refresh]);
+  },[key,owner,sessionId,recent]);
+  useEffect(() => {
+    let controller: AbortController | undefined;
+    let idle: number | undefined;
+    const cancelIdle = () => {
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      idle = undefined;
+    };
+    const load = () => {
+      cancelIdle();
+      controller?.abort();
+      controller = new AbortController();
+      void refresh(controller.signal);
+    };
+    const fresh = () => {
+      const entry = recent.get(key);
+      return entry && Date.now() - entry.time < 15_000 ? entry.data : undefined;
+    };
+    const onFocus = () => { if (!fresh()) load(); };
+    const invalidate = () => {
+      recent.clear();
+      if (enabled) load();
+    };
+    if (enabled) {
+      const data = fresh();
+      if (data) setState({ key, data });
+      else if (sessionId && window.requestIdleCallback) idle = window.requestIdleCallback(load, { timeout: 750 });
+      else load();
+      window.addEventListener("focus", onFocus);
+    }
+    window.addEventListener("writing-preferences-changed", invalidate);
+    return () => {
+      cancelIdle();
+      controller?.abort();
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("writing-preferences-changed", invalidate);
+    };
+  }, [enabled, key, sessionId, refresh, recent]);
   const current=state?.key===key ? state : undefined;
   async function update(settings:Partial<CompletionPreferences>|null) {
     if(!current?.data || saving.current) return false;

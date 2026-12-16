@@ -63,12 +63,67 @@ it('reads current login state without cache and bounds dashboard requests',async
  }
 });
 it.each([{}, {authenticated:'false'}])('invalid status payload is a connection error, not a logout: %j',async payload=>{
- const {api,fetch}=await setup();fetch.mockResolvedValueOnce(json(payload));
+ const {api,fetch}=await setup();fetch.mockResolvedValueOnce(json({machines:[]})).mockResolvedValueOnce(json(payload));
  await expect(api.dashboard()).rejects.toMatchObject({status:502,code:'INVALID_RESPONSE'});
  expect(localStorage.getItem('agentfleet.csrf')).toBe('old');
 });
 it('explicit unauthenticated status still requires sign-in',async()=>{
- const {api,fetch}=await setup();fetch.mockResolvedValueOnce(json({authenticated:false}));
+ const {api,fetch}=await setup();fetch.mockResolvedValueOnce(json({error:{code:"AUTH_REQUIRED"},appleWeb:false},401));
  await expect(api.dashboard()).rejects.toMatchObject({status:401,code:'AUTH_REQUIRED'});
  expect(localStorage.getItem('agentfleet.csrf')).toBeNull();
+});
+
+it('keeps a late bootstrap from restoring credentials after logout', async () => {
+ const {api,fetch} = await setup();
+ let finish!: (value:Response) => void;
+ fetch.mockImplementationOnce(()=>new Promise<Response>(resolve=>{finish=resolve;}));
+ const pending = api.dashboard();
+ fetch.mockResolvedValueOnce(json({ok:true}));
+ await api.logout();
+ finish(Response.json({auth:status(),machines:[],projects:[],approvals:[],recentSessions:[]}, {headers:{'x-csrf-token':'stale'}}));
+ await expect(pending).rejects.toMatchObject({code:'AUTH_SESSION_CHANGED'});
+ expect(localStorage.getItem('agentfleet.csrf')).toBeNull();
+});
+
+it('preserves the live login during a network outage and rejects a malformed authenticated bootstrap', async () => {
+ const {api,fetch} = await setup();
+ fetch.mockRejectedValueOnce(new TypeError('offline'));
+ await expect(api.dashboard()).rejects.toThrow('offline');
+ expect(localStorage.getItem('agentfleet.csrf')).toBe('old');
+ fetch.mockResolvedValueOnce(Response.json({auth:status(),machines:[],projects:[],approvals:[],recentSessions:[],activitySessions:['unknown']},{headers:{'x-csrf-token':'malformed'}}));
+ await expect(api.dashboard()).rejects.toMatchObject({code:'INVALID_RESPONSE'});
+ expect(localStorage.getItem('agentfleet.csrf')).toBe('old');
+});
+
+const turnInput = { type: 'turn.start', clientMutationId: 'mutation-test', payload: { prompt: 'hello' }, precondition: {} } as const;
+const heldLease = (expiresAt = new Date(Date.now() + 60_000).toISOString()) =>
+  ({ id: 'lease-held', isMine: true, holderClientSessionId: 'session-a', logicalSessionId: 'thread', version: 1, expiresAt });
+const acceptedTurn = { command: { commandId: 'cmd-test', type: 'turn.start', state: 'accepted' } };
+
+it('uses a live lease to send with one request', async () => {
+  const { api, fetch } = await setup();
+  fetch.mockResolvedValueOnce(json(acceptedTurn));
+  await expect(api.command('thread', turnInput, heldLease())).resolves.toMatchObject({ command: { id: 'cmd-test' } });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0][0]).toBe('/api/sessions/thread/commands');
+  expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({ ...turnInput, controlLeaseId: 'lease-held' });
+});
+
+it('refreshes a rejected cached lease once with the original mutation ID', async () => {
+  const { api, fetch } = await setup();
+  fetch.mockResolvedValueOnce(json({ error: { code: 'CONTROL_LEASE_EXPIRED' } }, 409))
+    .mockResolvedValueOnce(json({ ...heldLease(), leaseId: 'lease-new' }))
+    .mockResolvedValueOnce(json(acceptedTurn));
+  await api.command('thread', turnInput, heldLease());
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual([
+    '/api/sessions/thread/commands', '/api/sessions/thread/control-lease', '/api/sessions/thread/commands',
+  ]);
+  expect(JSON.parse(String(fetch.mock.calls[2][1]?.body))).toEqual({ ...turnInput, controlLeaseId: 'lease-new' });
+});
+
+it('never replays a send after an ambiguous network failure', async () => {
+  const { api, fetch } = await setup();
+  fetch.mockRejectedValueOnce(new TypeError('Network error'));
+  await expect(api.command('thread', turnInput, heldLease())).rejects.toThrow('Network error');
+  expect(fetch).toHaveBeenCalledTimes(1);
 });

@@ -29,7 +29,12 @@ test("real Codex restores inline and file-backed generated images from a persist
     await server.start(); const history = await server.readThread(id);
     const images = history.items.filter(entry => entry.item?.type === "imageGeneration");
     assert.equal(images.length, 2, JSON.stringify(history.items));
-    for (const entry of images) assert.deepEqual(entry.item?.content, [{ type: "image", url: `data:image/png;base64,${png}` }]);
+    const inline = images.find(entry => entry.item?.id === "inline-image");
+    const file = images.find(entry => entry.item?.id === "file-image");
+    assert.deepEqual(inline?.item?.content, [{ type: "image", url: `data:image/png;base64,${png}` }]);
+    assert.equal(file?.item?.imageState, "streamed", "file-backed history keeps image bytes out of event replay");
+    assert.equal(file?.item?.imageBytes, Buffer.from(png, "base64").length);
+    assert.deepEqual(file?.item?.content, []);
     await server.stop(); await server.start();
     assert.deepEqual((await server.readThread(id)).items.filter(entry => entry.item?.type === "imageGeneration"), images);
   } finally { await server.stop(); }

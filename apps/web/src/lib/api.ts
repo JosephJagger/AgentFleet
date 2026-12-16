@@ -1,3 +1,5 @@
+import { CSRF_STORAGE_KEY, requestPanelBootstrap, initialHistoryLimit, type PanelBootstrap } from "./panel-bootstrap";
+import { requestPanelCode, type ArchiveKind, type ArchiveAction, type ArchivePreview, type ArchivePage } from "./panel-archives";
 import type { SessionSearchPage } from '../components/GlobalSessionSearch';
 import { parseManagedUpdate,parseManagedEligibility, type ManagedChannel } from './managed-provider';
 export type VideoObject = { key:string; bytes:number; etag:string; modifiedAt:string|null; canDelete:boolean };
@@ -39,7 +41,6 @@ import type {
 import { ApiError } from "./types";
 import { isInlineImage } from "./image-drafts";
 
-const CSRF_STORAGE_KEY = "agentfleet.csrf";
 let csrfToken = "";
 try { csrfToken = localStorage.getItem(CSRF_STORAGE_KEY) ?? ""; } catch { /* Cookie login still works without browser storage. */ }
 let csrfSessionId = "";
@@ -51,6 +52,15 @@ function rememberCsrf(value: string) {
   } catch { /* Retain the token in memory when storage is blocked. */ }
 }
 let dashboardCache: Dashboard | undefined;
+let panelGeneration = 0;
+function requirePanelGeneration(generation: number) {
+  if (generation !== panelGeneration) throw new ApiError(t("登录状态已变化，请确认当前账号后重试。"), 409, "AUTH_SESSION_CHANGED");
+}
+let retryReceiptRouteAt = 0;
+const networkReachableListeners = new Set<() => void>();
+function notifyNetworkReachable() {
+  for (const listener of networkReachableListeners) listener();
+}
 
 type JsonObject = Record<string, unknown>;
 
@@ -78,15 +88,27 @@ function boolean(value: unknown): boolean {
 
 function timeoutSignal(signal: AbortSignal | undefined, milliseconds: number): AbortSignal {
   const timeout = AbortSignal.timeout(milliseconds);
-  return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+  if (!signal) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout]);
+  if (signal.aborted) return signal;
+  const controller = new AbortController();
+  for (const source of [signal, timeout]) {
+    source.addEventListener("abort", () => controller.abort(source.reason), { once: true, signal: controller.signal });
+  }
+  return controller.signal;
 }
 
-async function request<T>(path: string, init: RequestInit = {}, recoverCsrf = true): Promise<T> {
+type ValidatedRead<T> = { tag: string; body: T };
+type Revalidation<T> = { prior?: ValidatedRead<T>; remember?: (entry: ValidatedRead<T>) => void };
+async function request<T>(path: string, init: RequestInit = {}, recoverCsrf = true, validation?: Revalidation<T>): Promise<T> {
+  const generation = panelGeneration;
   const method = (init.method ?? "GET").toUpperCase();
   const mutation = !["GET", "HEAD", "OPTIONS"].includes(method);
   const requestSessionId = csrfSessionId;
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");
+  const validator = validation?.prior;
+  if (validator) headers.set("If-None-Match", validator.tag);
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   if (mutation && csrfToken) {
     headers.set("x-csrf-token", csrfToken);
@@ -97,6 +119,11 @@ async function request<T>(path: string, init: RequestInit = {}, recoverCsrf = tr
     credentials: "same-origin",
     headers,
   });
+  if (response.status === 304 && validator && response.headers.get("etag") === validator.tag) {
+    requirePanelGeneration(generation);
+    notifyNetworkReachable();
+    return validator.body;
+  }
   let decoded: unknown;
   try {
     const text = await response.text();
@@ -112,6 +139,7 @@ async function request<T>(path: string, init: RequestInit = {}, recoverCsrf = tr
     throw new ApiError(t("控制面返回了无效响应，请重试"), 502, "INVALID_RESPONSE");
   }
   const body = decoded as JsonObject;
+  requirePanelGeneration(generation);
 
   if (!response.ok) {
     const error = record(body.error);
@@ -135,10 +163,13 @@ async function request<T>(path: string, init: RequestInit = {}, recoverCsrf = tr
   if (typeof body.csrfToken === "string") {
     rememberCsrf(body.csrfToken);
   }
-  if (["/api/auth/status", "/api/auth/login", "/api/auth/verify-code"].includes(path)) {
+  if (["/api/auth/status", "/api/auth/login", "/api/auth/verify-code", "/api/auth/register", "/api/auth/password/login"].includes(path)) {
     if (typeof body.clientSessionId === "string") csrfSessionId = body.clientSessionId;
     if (body.authenticated === false) { csrfSessionId = ""; rememberCsrf(""); }
   }
+  const tag = validation?.remember && response.headers.get("etag");
+  if (tag) validation?.remember?.({ tag, body: body as T });
+  notifyNetworkReachable();
   return body as T;
 }
 
@@ -164,7 +195,7 @@ function mapProject(rawValue: unknown): Project {
 
 export function mapMachineReachability(rawReachability: unknown, unreachableReason: unknown): Machine["reachability"] {
   if (rawReachability === "online") return "live";
-  if (rawReachability === "connecting") return "connecting";
+  if (rawReachability === "connecting") return unreachableReason === "reconciliation_pending" ? "reconciling" : "connecting";
   if (rawReachability === "reconnecting") {
     return unreachableReason === "reconciliation_pending" ? "reconciling" : "reconnecting";
   }
@@ -223,7 +254,7 @@ function mapMachine(rawValue: unknown, projects: Project[]): Machine {
 function mapDiscovery(rawValue: unknown): DiscoveryProgress | undefined {
   const raw = record(rawValue);
   if (!["scanning", "ready", "error"].includes(string(raw.state))) return undefined;
-  return { managedEligibilitySupport:raw.managedEligibilitySupport===true,managedEligibility:Object.fromEntries(['claude','grok'].flatMap(id=>{const value=parseManagedEligibility(record(raw.managedEligibility)[id]);return value?[[id,value]]:[];})),managedProviderSupport:raw.managedProviderSupport===true,managedGrokVersion:string(raw.managedGrokVersion)||undefined,managedGrokPrevious:string(raw.managedGrokPrevious)||undefined,managedUpdates:Object.fromEntries(['claude','grok'].flatMap(id=>{const value=parseManagedUpdate(record(raw.managedUpdates)[id]);return value&&value.provider===id?[[id,value]]:[];})), providerRuntimePolicy: parseProviderRuntimeState(raw.providerRuntimePolicy), scanId: string(raw.scanId) || undefined, state: raw.state as DiscoveryProgress["state"], discoveredProjects: integer(raw.discoveredProjects), discoveredSessions: integer(raw.discoveredSessions), scannedPages: integer(raw.scannedPages), scannedCount: integer(raw.scannedCount), lastSuccessfulAt: string(raw.lastSuccessfulAt) || null, error: string(raw.error) || null, errorCode: string(raw.errorCode) || null,
+  return { ...(Array.isArray(raw.projectRegistrationProviders) ? { projectRegistrationProviders: raw.projectRegistrationProviders.filter(isProviderId) } : {}), managedEligibilitySupport:raw.managedEligibilitySupport===true,managedEligibility:Object.fromEntries(['claude','grok'].flatMap(id=>{const value=parseManagedEligibility(record(raw.managedEligibility)[id]);return value?[[id,value]]:[];})),managedProviderSupport:raw.managedProviderSupport===true,managedGrokVersion:string(raw.managedGrokVersion)||undefined,managedGrokPrevious:string(raw.managedGrokPrevious)||undefined,managedUpdates:Object.fromEntries(['claude','grok'].flatMap(id=>{const value=parseManagedUpdate(record(raw.managedUpdates)[id]);return value&&value.provider===id?[[id,value]]:[];})), providerRuntimePolicy: parseProviderRuntimeState(raw.providerRuntimePolicy), scanId: string(raw.scanId) || undefined, state: raw.state as DiscoveryProgress["state"], discoveredProjects: integer(raw.discoveredProjects), discoveredSessions: integer(raw.discoveredSessions), scannedPages: integer(raw.scannedPages), scannedCount: integer(raw.scannedCount), lastSuccessfulAt: string(raw.lastSuccessfulAt) || null, error: string(raw.error) || null, errorCode: string(raw.errorCode) || null,
     skippedCount: integer(raw.skippedCount),
     readiness: ["ready", "checking", "read_only", "action_required"].includes(string(raw.readiness)) ? raw.readiness as DiscoveryProgress["readiness"] : undefined,
     backgroundSync: raw.backgroundSync === true,
@@ -264,7 +295,7 @@ function currentTurnState(executionState: string): FleetSession["state"]["curren
   return "unknown";
 }
 
-function versionAtLeast(value: string | undefined, minimum: string): boolean {
+export function versionAtLeast(value: string | undefined, minimum: string): boolean {
   if (!value) return false;
   const parse = (version: string) => version.split(".").slice(0, 3).map((part) => Number.parseInt(part, 10));
   const current = parse(value);
@@ -275,6 +306,12 @@ function versionAtLeast(value: string | undefined, minimum: string): boolean {
     if (current[index]! < required[index]!) return false;
   }
   return true;
+}
+
+function expandSessionCatalog(row:unknown, catalogs:unknown): JsonObject {
+  const item = record(row);
+  if (typeof item.catalogIndex !== "number" || !Array.isArray(catalogs)) return item;
+  return { ...record(catalogs[item.catalogIndex]), ...item };
 }
 
 function mapSession(
@@ -310,6 +347,7 @@ function mapSession(
     weeklyBoundaryIncomplete: raw.weeklyBoundaryIncomplete === true,
     recordedTokens: typeof raw.recordedTokens === "number" && Number.isSafeInteger(raw.recordedTokens) && raw.recordedTokens >= 0 ? raw.recordedTokens : null,
     id: string(raw.logicalSessionId),
+    favoriteKind: raw.favoriteKind === "main" || raw.favoriteKind === "worktree" ? raw.favoriteKind : null,
     provider: isProviderId(raw.provider) ? raw.provider : "codex",
     claudePermissionModes: Array.isArray(raw.claudePermissionModes) ? raw.claudePermissionModes as string[] : [],
     claudeModels: Array.isArray(raw.claudeModels) ? raw.claudeModels as FleetSession["claudeModels"] : [],
@@ -336,10 +374,14 @@ function mapSession(
       waitReason: executionState === "awaiting_approval" ? "approval" : "none",
       reachability,
       history,
-      unknownFreeze: executionState === "unknown" || outcomeNeedsRecovery,
+      // Discovery may not know native activity yet. Only managed work or an
+      // explicit pending-result reservation belongs in the recovery flow.
+      unknownFreeze: (managed && executionState === "unknown") || outcomeNeedsRecovery,
     },
     lastActivityAt: string(raw.updatedAt, new Date(0).toISOString()),
     lastTurnEndedAt: typeof raw.lastTurnEndedAt === "string" ? raw.lastTurnEndedAt : null,
+    lastMessageAt: typeof raw.lastMessageAt === "string" ? raw.lastMessageAt : null,
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : undefined,
     sessionSeq: integer(raw.latestSessionSeq),
     projectionEpoch: integer(raw.projectionEpoch, 1),
     contentEpoch: integer(raw.contentEpoch, 1),
@@ -367,6 +409,8 @@ export function mapCommandReceipt(rawValue: unknown): CommandReceipt {
   return {
     id: string(raw.commandId), type: string(raw.type), state: string(raw.state, "unknown"),
     clientMutationId: string(raw.clientMutationId) || undefined,
+    nativeTurnId: string(record(raw.result).nativeTurnId) || undefined,
+    payloadDeleted: raw.payloadState === "deleted" || undefined,
     outcome: typeof raw.outcome === "string" ? raw.outcome : undefined,
     createdAt: string(raw.createdAt), updatedAt: string(raw.updatedAt) || undefined,
     message: string(error.message, string(raw.message)) || null,
@@ -382,7 +426,9 @@ export function mapCommandReceipt(rawValue: unknown): CommandReceipt {
 
 function mapHostOperation(value: unknown): HostOperation {
   const raw = record(value);
-  return { id: string(raw.operationId), type: string(raw.type) as MaintenanceType, state: string(raw.state, "unknown") as HostOperation["state"], createdAt: string(raw.createdAt), updatedAt: string(raw.updatedAt), expiresAt: string(raw.expiresAt) || undefined, result: raw.result ? record(raw.result) : null, error: raw.error ? { code: string(record(raw.error).code), message: string(record(raw.error).message) } : null };
+  return { id: string(raw.operationId), type: string(raw.type) as MaintenanceType,
+    ...(typeof raw.waitMs === "number" && raw.waitMs > 0 ? { waitMs: Math.min(raw.waitMs, 5_000) } : {}),
+    state: string(raw.state, "unknown") as HostOperation["state"], createdAt: string(raw.createdAt), updatedAt: string(raw.updatedAt), expiresAt: string(raw.expiresAt) || undefined, result: raw.result ? record(raw.result) : null, error: raw.error ? { code: string(record(raw.error).code), message: string(record(raw.error).message) } : null };
 }
 
 function toolResultText(value: unknown): string {
@@ -396,6 +442,8 @@ function toolResultText(value: unknown): string {
 }
 
 function eventBody(type: string, item: JsonObject, payload: JsonObject): string | null {
+  if (type === "approval.resolved" && payload.resolution === "expired") return t("等待审批超过 10 分钟，待批准操作已取消。此前已完成的操作不会回滚。");
+  if (string(record(record(payload.turn).error).code) === "APPROVAL_EXPIRED") return t("审批等待超时，本轮未确认完成。请检查实际结果后再继续，系统不会自动重发任务。");
   if (item.type === "imageGeneration") return list(item.content).map(record).filter(entry => entry.type === "text").map(entry => string(entry.text)).filter(Boolean).join("\n") || null;
   if (item.type === "userMessage") {
     const body = list(item.content)
@@ -406,12 +454,18 @@ function eventBody(type: string, item: JsonObject, payload: JsonObject): string 
   }
   if (item.type === "agentMessage" || item.type === "plan") return string(item.text) || null;
   if (item.type === "reasoning") return list(item.summary).map((entry) => string(entry)).filter(Boolean).join("\n") || string(item.text) || null;
+  if (type === "turn.failed" && string(record(record(payload.turn).error).code).startsWith("ANTIGRAVITY_")) return t(string(payload.message)) || null;
   if (typeof payload.message === "string") return payload.message;
   if (type === "agent.warning" && typeof payload.detail === "string") return payload.detail || null;
   return null;
 }
 
-function eventTitle(type: string, item: JsonObject): string {
+function eventTitle(type: string, item: JsonObject, payload: JsonObject): string {
+  if (type === "command.result" && payload.operation === "approval.decide_once" && payload.assistedAuto === true && payload.delivered === true) return t("面板已自动允许本次操作");
+  if (type === "approval.resolved" && payload.resolution === "expired") return t("审批已超时");
+  if (string(record(record(payload.turn).error).code) === "APPROVAL_EXPIRED") return t("本轮因审批超时结束");
+  if (type === "turn.completed" && record(payload.turn).status === "interrupted") return t("Turn 已取消");
+  if (type === "turn.completed" && record(payload.turn).status === "failed") return t("Turn 失败");
   if (item.type === "imageGeneration") return t("图片生成");
   if (item.type === "userMessage") return t("你");
   if (item.type === "agentMessage") return "Codex";
@@ -426,7 +480,7 @@ function eventTitle(type: string, item: JsonObject): string {
   const titles: Record<string, string> = {
     "thread.started": t("受管 Thread 已创建"),
     "turn.started": t("Turn 开始"),
-    "turn.completed": t("Turn 完成"),
+    "turn.completed": t("本轮结束"),
     "turn.failed": t("Turn 失败"),
     "turn.interrupted": t("Turn 已取消"),
     "turn.error": t("任务错误"),
@@ -448,6 +502,48 @@ function diffSummary(diff: string): TimelineEvent["diff"] {
     deletions: lines.filter((line) => line.startsWith("-") && !line.startsWith("---")).length,
     files: new Set(lines.filter((line) => line.startsWith("diff --git "))).size || 1,
   };
+}
+
+function codexStatus(type: string, payload: JsonObject): Pick<TimelineEvent, "title" | "body" | "routineCodexStatus" | "mcpStartupFailure"> | undefined {
+  if (type === "thread.status_changed") {
+    const {type: state, activeFlags} = record(payload.status);
+    const flags = list(activeFlags);
+    const title = t("会话状态");
+    if (state === "systemError") return {title, body: t("会话出错")};
+    if (state === "active" && flags.length) {
+      const labels: string[] = [];
+      if (flags.includes("waitingOnApproval")) labels.push(t("等待一次性审批"));
+      if (flags.includes("waitingOnUserInput")) labels.push(t("等待回答"));
+      return {title, body: labels.join(" · ") || t("状态待确认")};
+    }
+    const body = state === "active" ? t("执行中") : state === "idle" ? t("空闲") : state === "notLoaded" ? t("会话未加载") : null;
+    return {title, body, routineCodexStatus: Boolean(body) || !state};
+  }
+  if (type !== "codex.mcp_status") return;
+  const legacy = string(payload.message).match(/^(.+) · (starting|ready|failed|cancelled)$/);
+  const name = string(payload.serverName) || legacy?.[1] || null;
+  const status = string(payload.status) || legacy?.[2];
+  if (status === "failed") {
+    const reauth = payload.failureReason === "reauthenticationRequired";
+    const category = reauth ? "reauthenticationRequired" : string(payload.failureCategory);
+    const reason = category === "timeout" ? t("MCP 启动超时")
+      : category === "authentication" ? t("MCP 认证失败")
+      : category === "permissionDenied" ? t("MCP 启动权限不足")
+      : category === "notFound" ? t("MCP 命令或文件找不到")
+      : category === "connectionRefused" ? t("MCP 连接被拒绝")
+      : category === "connectionClosed" ? t("MCP 进程或连接提前关闭")
+      : category === "handshake" ? t("MCP 握手失败")
+      : category === "other" ? t("MCP 原生报错，请查看宿主机日志")
+      : t("原生未上报");
+    return {
+      title: reauth ? t("MCP 需要重新授权") : t("MCP 连接失败"),
+      body: name && !reauth ? `${name} · ${reason}` : name,
+      ...(name ? { mcpStartupFailure: { serverName: name, category } } : {}),
+    };
+  }
+  if (status === "cancelled") return {title: t("MCP 连接已取消"), body: name};
+  const label = status === "starting" ? t("正在连接") : status === "ready" ? t("已连接") : null;
+  return {title: t("MCP 连接状态"), body: [name, label].filter(Boolean).join(" · ") || null, routineCodexStatus: Boolean(label) || !status};
 }
 
 export function mapEvent(rawValue: unknown): TimelineEvent {
@@ -500,7 +596,9 @@ export function mapEvent(rawValue: unknown): TimelineEvent {
     : undefined;
   return {
     id: string(raw.eventId, `${integer(raw.sessionSeq)}-${type}`),
-    commandId: type === "command.result" ? string(payload.commandId) || undefined : undefined,
+    commandId: type === "command.result" || type === "turn.started" ? string(payload.commandId) || undefined : undefined,
+    ...(type === "turn.completed" && Array.isArray(payload.pendingCommandIds) ? {pendingCommandIds:payload.pendingCommandIds.filter((id):id is string=>typeof id==="string")} : {}),
+    ...(payload.backgroundResultReceipt === true ? {backgroundResultReceipt:true} : {}),
     nativeThreadId: string(raw.nativeThreadId) || undefined,
     nativeTurnId: string(raw.nativeTurnId) || undefined,
     nativeItemId: string(raw.nativeItemId, string(item.id)) || undefined,
@@ -511,7 +609,7 @@ export function mapEvent(rawValue: unknown): TimelineEvent {
     actor,
     itemType: itemType || undefined,
     ...(item.source === "workspace_snapshot" ? {changeSource:"workspace_snapshot",changeLimited:item.limited===true,changeSupported:item.supported===true}:{}),
-    title: commandFailure ? t("请求未执行成功") : eventTitle(type, item),
+    title: commandFailure ? t("请求未执行成功") : eventTitle(type, item, payload),
     ...(type === "thread.history.order" ? {historyOrder:list(payload.items).map(record).filter(x=>typeof x.itemId === "string" && Number.isSafeInteger(x.index)).map(x=>({itemId:String(x.itemId),index:Number(x.index),...(typeof x.occurredAt === "string" ? {occurredAt:x.occurredAt} : {})}))} : {}),
     images: raw.payloadState === "deleted" || raw.payloadState === "suppressed" ? [] : streamedImage ? [streamedImage] : list(item.content).map(record).filter(entry => entry.type === "image" && (itemType === "imageGeneration" ? isGeneratedImage(entry.url) : (isInlineImage(entry.url) || isStoredEventImage(entry.url)))).slice(0, 4).map(entry => entry.url as string),
     body: commandFailureBody ?? eventBody(type, item, payload),
@@ -522,6 +620,7 @@ export function mapEvent(rawValue: unknown): TimelineEvent {
     diff: diffSummary(diffText),
     fileChanges: itemType === "fileChange" ? list(item.changes).map(record).map(change=>({path:string(change.path),diff:string(change.diff)})) : undefined,
     nativeUsage,
+    ...codexStatus(type, raw.payloadState === "deleted" || raw.payloadState === "suppressed" ? {} : payload),
   };
 }
 
@@ -565,6 +664,7 @@ export function mapApproval(rawValue: unknown, sessions: FleetSession[], machine
   const expiresAt = string(context.expiresAt, new Date(Date.parse(string(raw.createdAt, new Date().toISOString())) + 5 * 60_000).toISOString());
   return {
     id: string(raw.approvalId),
+    assistedAuto: typeof action.assistedAutoTurnId === "string" && session?.provider === "antigravity",
     planExit,
     grokPlan: session?.provider === "grok" && action.kind === "user_input" && action.toolName === "exit_plan_mode" && typeof action.planContent === "string" && action.planContent.length <= 64000 ? action.planContent : undefined,
     networkTarget: string(network.host) ? `${string(network.protocol, "network")} · ${string(network.host)}` : undefined,
@@ -645,33 +745,138 @@ export function mapEnrollment(rawValue: unknown): Enrollment {
   };
 }
 
-async function loadDashboard(): Promise<Dashboard> {
-  const signal = timeoutSignal(undefined, 30_000);
-  const read = { cache: "no-store" as const, signal };
-  const rawStatus = await request<JsonObject>("/api/auth/status", read);
-  if (typeof rawStatus.authenticated !== "boolean") {
-    throw new ApiError(t("控制面返回了无效响应，请重试"), 502, "INVALID_RESPONSE");
+let loginAppleWeb: boolean | undefined;
+let inlineSession: JsonObject | undefined;
+let inlineSessionReceivedAt = 0;
+interface PanelSections {
+  version: string;
+  clientSessionId: string;
+  userId: string;
+  machines: unknown[];
+  projects: unknown[];
+  sessionCatalogs: unknown[];
+  recentSessions: unknown[];
+  activitySessions: unknown[];
+}
+let panelSections: PanelSections | undefined;
+// Each poller owns its signal. Closing the panel releases its receipts.
+let operationReads = new WeakMap<AbortSignal, Map<string, ValidatedRead<JsonObject>>>();
+
+// Only keep the last opted-in response in memory. Never reuse auth, CSRF,
+// approvals or deep-link history. The server indexes heartbeats by the exact
+// ordered machine list covered by the catalog digest.
+function restorePanelSections(body: JsonObject, prior?: PanelSections): PanelSections | undefined {
+  if (!("panelSections" in body)) return undefined;
+  const version = string(body.panelSections);
+  const auth = record(body.auth);
+  const clientSessionId = string(auth.clientSessionId);
+  const userId = string(record(auth.user).userId);
+  const invalid = () => new ApiError(t("控制面返回了无效响应，请重试"), 502, "INVALID_RESPONSE");
+  if (!/^v1(?:\.[\w-]{43}){2}$/.test(version) || !clientSessionId || !userId) throw invalid();
+  const [, catalog, sessions] = version.split(".");
+  const cached = prior?.clientSessionId === clientSessionId && prior.userId === userId ? prior : undefined;
+  if ("machineHeartbeats" in body) {
+    const timestamps = body.machineHeartbeats;
+    if (!cached || cached.version.split(".")[1] !== catalog || !Array.isArray(timestamps) || timestamps.length !== cached.machines.length) throw invalid();
+    body.machines = cached.machines.map((machine, index) => ({ ...record(machine), lastHeartbeatAt: timestamps[index] }));
+    body.projects = cached.projects;
+    body.sessionCatalogs = cached.sessionCatalogs;
   }
-  if (!rawStatus.authenticated) {
+  if (!("recentSessions" in body) && cached && cached.version.split(".")[2] === sessions) {
+    body.recentSessions = cached.recentSessions;
+    body.activitySessions = cached.activitySessions;
+  }
+  const { machines, projects, sessionCatalogs, recentSessions, activitySessions } = body;
+  if (!Array.isArray(machines) || !Array.isArray(projects) || !Array.isArray(sessionCatalogs)
+    || !Array.isArray(recentSessions) || !Array.isArray(activitySessions)) throw invalid();
+  return { version, clientSessionId, userId, machines, projects, sessionCatalogs, recentSessions, activitySessions };
+}
+
+function clearPanelSession() {
+  panelGeneration++;
+  csrfSessionId = "";
+  rememberCsrf("");
+  dashboardCache = undefined;
+  panelSections = undefined;
+  operationReads = new WeakMap();
+  inlineSession = undefined;
+  activeDetailReads.clear();
+  detailBodies = new WeakMap();
+}
+
+async function loadDashboard(): Promise<Dashboard> {
+  const generation = panelGeneration;
+  const signal = timeoutSignal(undefined, 30_000);
+  const prior = panelSections;
+  const result = await requestPanelBootstrap(signal, undefined, dashboardCache ? prior?.version ?? "v1" : undefined);
+  requirePanelGeneration(generation);
+  if (!result.authenticated) {
+    loginAppleWeb = result.appleWeb;
+    clearPanelSession();
     throw new ApiError("Authentication is required", 401, "AUTH_REQUIRED");
   }
-  const [rawDashboard, rawProjects, rawApprovals] = await Promise.all([
-    request<JsonObject>("/api/dashboard", read),
-    request<JsonObject>("/api/projects?limit=100", read),
-    request<JsonObject>("/api/approvals?state=pending", read),
+  // Drop an invalid baseline so the next normal retry obtains a complete copy.
+  if (prior === panelSections) panelSections = undefined;
+  const sections = restorePanelSections(result.body, prior);
+  const dashboard = await decodePanelBootstrap(result, signal);
+  if (dashboard === dashboardCache) panelSections = sections;
+  return dashboard;
+}
+
+export async function decodePanelBootstrap(result: Extract<PanelBootstrap, { authenticated: true }>, signal = timeoutSignal(undefined, 30_000)): Promise<Dashboard> {
+  const generation = panelGeneration;
+  const read = { cache: "no-store" as const, signal };
+  let rawDashboard = result.body;
+  let rawStatus = record(rawDashboard.auth);
+  if (!("auth" in rawDashboard)) {
+    // A preceding release ignores bootstrap=1. Verify the identity, then read
+    // its dashboard rather than associating an earlier response with a new login.
+    rawStatus = await request<JsonObject>("/api/auth/status", read);
+    if (rawStatus.authenticated === true) rawDashboard = await request<JsonObject>("/api/dashboard?view=panel", read);
+  } else {
+    if (typeof rawStatus.clientSessionId !== "string" || !rawStatus.clientSessionId || !result.csrfToken || !string(record(rawStatus.user).userId)) {
+      throw new ApiError(t("控制面返回了无效响应，请重试"), 502, "INVALID_RESPONSE");
+    }
+  }
+  if (rawStatus.authenticated !== true) {
+    if (rawStatus.authenticated === false) {
+      clearPanelSession();
+      throw new ApiError("Authentication is required", 401, "AUTH_REQUIRED");
+    }
+    throw new ApiError(t("控制面返回了无效响应，请重试"), 502, "INVALID_RESPONSE");
+  }
+  // Older control planes ignore the view parameter. Read their separate endpoints
+  // only when the dashboard lacks the corresponding data.
+  const [projectRows, approvalRows, sessionRows] = await Promise.all([
+    Array.isArray(rawDashboard.projects) ? rawDashboard.projects :
+      request<JsonObject>("/api/projects?limit=100&compact=1", read).then(raw => list(raw.items ?? raw.projects)),
+    Array.isArray(rawDashboard.approvals) ? rawDashboard.approvals :
+      request<JsonObject>("/api/approvals?state=pending", read).then(raw => list(raw.approvals)),
+    Array.isArray(rawDashboard.recentSessions) ? rawDashboard.recentSessions :
+      request<JsonObject>("/api/sessions?limit=100&compact=1", read).then(raw => list(raw.items ?? raw.sessions)),
   ]);
-  // The dashboard already contains recent and active session summaries. Do not
-  // repeat their expensive reads in a second global 100-session request.
-  const rawSessions = Array.isArray(rawDashboard.recentSessions)
-    ? { items: [...new Map([...list(rawDashboard.recentSessions), ...list(rawDashboard.activitySessions)]
-      .map(value => [string(record(value).logicalSessionId), value])).values()] }
-    : await request<JsonObject>("/api/sessions?limit=100", read);
   const me = record(rawStatus.user);
   const clientSessionId = string(rawStatus.clientSessionId);
-  const projects = list(rawProjects.items ?? rawProjects.projects).map(mapProject);
+  const projects = projectRows.map(mapProject);
   const machines = list(rawDashboard.machines).map((machine) => mapMachine(machine, projects));
-  const sessions = list(rawSessions.items ?? rawSessions.sessions).map((session) => mapSession(session, machines, projects, clientSessionId));
-  const approvals = list(rawApprovals.approvals).map((approval) => mapApproval(approval, sessions, machines, projects));
+  const mapSummary = (row: unknown) => mapSession(expandSessionCatalog(row, rawDashboard.sessionCatalogs), machines, projects, clientSessionId);
+  const sessionById = new Map<string, FleetSession>();
+  for (const row of sessionRows) {
+    const session = mapSummary(row);
+    sessionById.set(session.id, session);
+  }
+  const activitySessions = list(rawDashboard.activitySessions).map(row => {
+    if (typeof row === "string") {
+      const session = sessionById.get(row);
+      if (!session) throw new ApiError(t("控制面返回了无效响应，请重试"), 502, "INVALID_RESPONSE");
+      return session;
+    }
+    const session = mapSummary(row);
+    if (Array.isArray(rawDashboard.recentSessions)) sessionById.set(session.id, session);
+    return session;
+  });
+  const sessions = [...sessionById.values()];
+  const approvals = approvalRows.map((approval) => mapApproval(approval, sessions, machines, projects));
   const counts = record(rawDashboard.counts);
   const rawProfile = record(rawDashboard.compatibilityProfile);
   const email = string(me.email);
@@ -688,12 +893,10 @@ async function loadDashboard(): Promise<Dashboard> {
     pendingApprovals: approvals,
     pendingCommits: list(rawDashboard.pendingCommits).flatMap(value => {
       const item = record(value);
-      if (!string(item.id) || !string(item.logicalSessionId)) return [];
-      return [{ id: string(item.id), logicalSessionId: string(item.logicalSessionId), title: string(item.title),
-        machineId: string(item.machineId), machineName: string(item.machineName), projectAlias: string(item.projectAlias),
-        path: string(item.path), provider: isProviderId(item.provider) ? item.provider : "codex" as const, checkedAt: string(item.checkedAt), dismissalToken: string(item.dismissalToken) || undefined }];
+      if (!string(item.id) || !string(item.projectId)) return [];
+      return [{id:string(item.id),projectId:string(item.projectId),machineId:string(item.machineId),machineName:string(item.machineName),projectAlias:string(item.projectAlias),path:string(item.path),checkedAt:string(item.checkedAt),dismissalToken:string(item.dismissalToken)||undefined,previewSupported:boolean(item.previewSupported),projects:list(item.projects).map(value=>{const p=record(value);return {id:string(p.id),alias:string(p.alias),provider:isProviderId(p.provider)?p.provider:"codex" as const,cwd:string(p.cwd),worktree:boolean(p.worktree),canCreate:boolean(p.canCreate)};})}];
     }),
-    activitySessions: Array.isArray(rawDashboard.activitySessions) ? rawDashboard.activitySessions.map(session => mapSession(session, machines, projects, clientSessionId)) : sessions,
+    activitySessions: Array.isArray(rawDashboard.activitySessions) ? activitySessions : sessions,
     compatibilityProfile: {
       profileVersion: string(rawProfile.profileVersion, t("未发布")),
       validationStatus: rawProfile.validationStatus === "verified" ? "verified" : "unknown",
@@ -711,7 +914,17 @@ async function loadDashboard(): Promise<Dashboard> {
     },
     serverTime: new Date().toISOString(),
   };
+  requirePanelGeneration(generation);
+  if (result.csrfToken && "auth" in rawDashboard) {
+    if (csrfSessionId && csrfSessionId !== clientSessionId) clearPanelSession();
+    csrfSessionId = clientSessionId;
+    rememberCsrf(result.csrfToken);
+    loginAppleWeb = typeof rawStatus.appleWeb === "boolean" ? rawStatus.appleWeb : undefined;
+  }
+  inlineSession = rawDashboard.openSession ? record(rawDashboard.openSession) : undefined;
+  inlineSessionReceivedAt = result.receivedAt;
   dashboardCache = dashboard;
+  notifyNetworkReachable();
   return dashboard;
 }
 
@@ -724,172 +937,36 @@ export interface RuntimeReleaseStatus {
   history: { at: string; version: string; result: string; message: string }[];
 }
 
-export const api = {
-  videoStorage: (cursor?: string, signal?: AbortSignal) => request<VideoStoragePage>(`/api/settings/video-storage${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`, {signal}),
-  downloadVideo: (key:string) => request<{url:string;expiresIn:number}>("/api/settings/video-storage/download", {method:"POST",body:JSON.stringify({key})}),
-  deleteVideo: (item:VideoObject) => request<{deleted:boolean}>("/api/settings/video-storage/delete", {method:"POST",body:JSON.stringify({key:item.key,etag:item.etag,bytes:item.bytes,modifiedAt:item.modifiedAt,confirm:true})}),
-  storeLiveChat:(messages:import('./live-interactions').LiveEvent[],signal:AbortSignal)=>request('/api/live-chat',{method:'POST',body:JSON.stringify({messages}),signal:timeoutSignal(signal,10000)}),
-  voiceDirectory:(filters:Record<string,string>,signal?:AbortSignal)=>request<VoiceDirectoryPage>('/api/voice-directory?'+new URLSearchParams(Object.entries(filters).filter(([,v])=>v)),{signal}),
-  voiceTranscriptSettings:()=>request<{enabled:boolean;revision:number;retentionDays:number}>('/api/voice-transcript-settings'),
-  saveVoiceTranscriptSettings:(input:{enabled:boolean;revision:number})=>request<{enabled:boolean;revision:number;retentionDays:number}>('/api/voice-transcript-settings',{method:'PUT',body:JSON.stringify(input)}),
-  agentReleaseStatus: (signal?: AbortSignal) => request<{status:string;expectedVersion:string|null;publicVersion:string|null;checkedAt:string}>("/api/agent-release-status", {signal}),
-  async voiceTasks(view='recover',cursor?:string,signal?:AbortSignal):Promise<import('./types').VoiceTaskPage> {
-    const query=new URLSearchParams({view,...(cursor?{cursor}:{})});return request(`/api/voice-tasks?${query}`,{signal});
-  },
-  async cancelVoiceTodo(todoId:string,revision:number):Promise<import('./types').VoiceTaskRecord> {
-    return request(`/api/voice-tasks/${encodeURIComponent(todoId)}`,{method:'PATCH',body:JSON.stringify({revision,state:'cancelled'})});
-  },
-  async acknowledgeVoiceTodo(todoId:string):Promise<import('./types').VoiceTaskRecord> {
-    return request(`/api/voice-tasks/${encodeURIComponent(todoId)}/acknowledge`,{method:'POST',body:'{}'});
-  },
 
-  scheduledTasks: (projectId?: string) => request<{tasks: import("./types").ScheduledTask[]}>(`/api/scheduled-tasks${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`),
-  scheduledHistory: () => request<{runs:import("./types").ScheduledHistoryRun[]}>("/api/scheduled-runs"),
-  scheduledTask: (id: string) => request<{task: import("./types").ScheduledTask; runs: import("./types").ScheduledRun[]}>(`/api/scheduled-tasks/${encodeURIComponent(id)}`),
-  createScheduledTask: (input: {projectId:string;title:string;prompt:string;destinationSessionId?:string|null;schedule:import("./types").ScheduledTaskSchedule;timezone:string}) => request<{task:import("./types").ScheduledTask}>("/api/scheduled-tasks",{method:"POST",body:JSON.stringify(input)}),
-  updateScheduledTask: (id:string,input:{projectId:string;title:string;prompt:string;destinationSessionId?:string|null;schedule:import("./types").ScheduledTaskSchedule;timezone:string;enabled:boolean}) => request<{task:import("./types").ScheduledTask}>(`/api/scheduled-tasks/${encodeURIComponent(id)}`,{method:"PUT",body:JSON.stringify(input)}),
-  setScheduledTaskEnabled: (id:string,enabled:boolean) => request<{task:import("./types").ScheduledTask}>(`/api/scheduled-tasks/${encodeURIComponent(id)}/enabled`,{method:"POST",body:JSON.stringify({enabled})}),
-  deleteScheduledTask: (id:string) => request<{ok:true}>(`/api/scheduled-tasks/${encodeURIComponent(id)}`,{method:"DELETE"}),
-  scheduledNotifications: () => request<{notifications:import("./types").ScheduledNotification[];unread:number}>("/api/scheduled-notifications"),
-  readScheduledNotifications: (id?:string) => request<{ok:true}>("/api/scheduled-notifications/read",{method:"POST",body:JSON.stringify(id?{id}:{})}),
-  dismissPendingCommit: (id: string, token: string) => request<{ok: boolean}>("/api/pending-commits/dismiss", {method: "POST", body: JSON.stringify({id, token})}),
-  writingPreferences: (id?:string,signal?:AbortSignal) => request<WritingPreferencesState>(id ? `/api/sessions/${encodeURIComponent(id)}/writing-preferences` : '/api/settings/writing',{signal}),
-  saveWritingPreferences: (settings:Partial<CompletionPreferences>|null,id?:string,signal?:AbortSignal) => request<WritingPreferencesState>(id ? `/api/sessions/${encodeURIComponent(id)}/writing-preferences` : '/api/settings/writing',{method:'PUT',body:JSON.stringify({settings}),signal}),
-  writingMemory: (id: string, signal?: AbortSignal) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory`, { signal }),
-  writingLearning: (id: string, enabled: boolean, scope: string) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory/preferences`, { method: "PUT", body: JSON.stringify({enabled,scope}) }),
-  saveWritingEntry: (id: string, entry: {phrase:string;replacement:string;scope:string}, entryId?: string) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory${entryId ? `/${encodeURIComponent(entryId)}` : ""}`, {method:entryId ? "PUT" : "POST",body:JSON.stringify(entry)}),
-  deleteWritingEntry: (id: string, entryId: string) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory/${encodeURIComponent(entryId)}`, {method:"DELETE"}),
-  acceptWritingEntry: (id: string, entryId: string) => request<{ok:boolean}>(`/api/sessions/${encodeURIComponent(id)}/writing-memory/${encodeURIComponent(entryId)}/accepted`, {method:"POST"}),
-  writingAI: () => request<WritingAISettings>("/api/settings/writing-ai"),
-  saveWritingAI: (value: {endpoint:string;model:string;enabled:boolean;apiKey:string;clearKey:boolean}) => request<WritingAISettings>("/api/settings/writing-ai", {method:"PUT",body:JSON.stringify(value)}),
-  writingSuggestions: (id: string, draft: string, signal: AbortSignal) => request<{suggestions:string[]}>(`/api/sessions/${encodeURIComponent(id)}/writing-suggestions`, {method:"POST",body:JSON.stringify({draft}),signal}),
-  createSessionReference: (sourceId: string, signal?: AbortSignal) => request<SessionReferenceJob>("/api/session-references", { method: "POST", body: JSON.stringify({ sourceId }), signal }),
-  sessionReferenceIdentity: (sourceId: string, signal?: AbortSignal) => request<SessionReferenceIdentity>("/api/session-references/identity", { method: "POST", body: JSON.stringify({ sourceId }), signal }),
-  sessionReference: (id: string, signal?: AbortSignal) => request<SessionReferenceJob>(`/api/session-references/${encodeURIComponent(id)}`, { signal }),
-  cancelSessionReference: (id: string) => request<{cancelled:boolean}>(`/api/session-references/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  writingNLP: (id: string, draft: string, signal: AbortSignal) => request<{suggestions:NLPSuggestion[]}>(`/api/sessions/${encodeURIComponent(id)}/writing-nlp`, {method:"POST",body:JSON.stringify({draft}),signal}),
-  refreshQuota: (id:string) => request<{requested:boolean}>(`/api/machines/${encodeURIComponent(id)}/usage/refresh`,{method:"POST",body:"{}"}),
-  usage: (scope: "session" | "project" | "machine", id: string, signal?: AbortSignal, provider: ProviderId = "codex", includeWorktrees = false) => request<UsageSummary>(`/api/${scope === "session" ? "sessions" : scope === "project" ? "projects" : "machines"}/${encodeURIComponent(id)}/usage?provider=${provider}${includeWorktrees ? "&includeWorktrees=true" : ""}`, { signal }),
-  imageSessions: (id: string, cursor = "", signal?: AbortSignal) => request<{sessions: import("./types").ImageSessionUsage[]; nextCursor: string | null}>(`/api/machines/${encodeURIComponent(id)}/images/sessions?cursor=${encodeURIComponent(cursor)}`, { signal }),
-  async imageOperation(machineId: string, logicalSessionId: string, previewOperationId?: string): Promise<HostOperation> {
-    const raw = await request<JsonObject>(`/api/machines/${encodeURIComponent(machineId)}/operations`, { method: "POST", body: JSON.stringify({type: previewOperationId ? "images.clean" : "images.preview", logicalSessionId, previewOperationId, clientMutationId: crypto.randomUUID()}) });
-    return mapHostOperation(raw.operation);
-  },
-  async readImageOperation(operationId: string): Promise<HostOperation> {
-    return mapHostOperation((await request<JsonObject>(`/api/operations/${encodeURIComponent(operationId)}`)).operation);
-  },
-  machineImages: (id: string, signal?: AbortSignal) => request<import("./types").CloudImageUsage>(`/api/machines/${encodeURIComponent(id)}/images`, { signal }),
-  clearMachineImages: (id: string, revision: number) => request<import("./types").CloudImageUsage>(`/api/machines/${encodeURIComponent(id)}/images/clear`, { method: "POST", body: JSON.stringify({ revision, confirmCloudOnly: true }) }),
-  adminUsers: (page: number, search: string, signal?: AbortSignal) => request<{ page: number; pages: number; total: number; users: AdminUser[] }>(`/api/admin/users?page=${page}&search=${encodeURIComponent(search)}`, { signal }),
-  adminUserAction: (id: string, action: "disable" | "enable" | "revoke-sessions") => request<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}/actions`, { method: "POST", body: JSON.stringify({ action }) }),
-  adminSystem: () => request<{ authMode: string; registration: string }>("/api/admin/system"),
-  managedHosts: async(signal?:AbortSignal)=>{const result=await request<{machines:unknown[]}>('/api/machines',{signal});return result.machines.map(value=>mapMachine(value,[]));},
-  managedReleases: (signal?:AbortSignal)=>request<{configured:boolean;channels:ManagedChannel[]}>('/api/managed-releases',{signal}),
-  managedReleaseControl: (id:'claude'|'grok',body:{action:'check'}|{action:'publish'|'rollback';revision:number;releaseId:string})=>request<ManagedChannel>(`/api/managed-releases/${id}/control`,{method:'POST',body:JSON.stringify(body)}),
-  runtimeRelease: (signal?: AbortSignal) => request<RuntimeReleaseStatus>("/api/runtime-release", { signal }),
-  runtimeReleaseControl: (action: "check" | "pause" | "resume" | "rollback") => request<RuntimeReleaseStatus>("/api/runtime-release/control", { method: "POST", body: JSON.stringify({ action }) }),
-  longTermPreferences: (signal?:AbortSignal)=>request<LongTermPreferenceList>('/api/long-term-preferences',{signal}),
-  saveLongTermPreference: (input:Record<string,unknown>,id?:string)=>request<LongTermPreferenceList>('/api/long-term-preferences'+(id?'/'+encodeURIComponent(id):''),{method:id?'PATCH':'POST',body:JSON.stringify(input)}),
-  deleteLongTermPreference: (id:string,revision:number)=>request<LongTermPreferenceList>('/api/long-term-preferences/'+encodeURIComponent(id),{method:'DELETE',body:JSON.stringify({revision})}),
-  voicePreferences: (signal?: AbortSignal) => request<VoicePreferences>("/api/settings/codex/voice", { signal }),
-  saveVoicePreferences: (input: { voice: string; revision: number }) => request<VoicePreferences>("/api/settings/codex/voice", { method: "PUT", body: JSON.stringify(input) }),
-  runtimePreferences: (scope: import("./codex-settings").SettingsScope, id: string, signal?: AbortSignal) => request<import("./codex-settings").CodexPreferences>(scope === "workspace" ? "/api/settings/codex" : `/api/${scope === "machine" ? "machines" : scope === "project" ? "projects" : "sessions"}/${encodeURIComponent(id)}/codex-settings`, { signal }),
-  saveRuntimePreferences: (scope: import("./codex-settings").SettingsScope, id: string, input: { scope: string; overrides: import("./codex-settings").FieldOverrides; revision: number }) => request<import("./codex-settings").CodexPreferences>(scope === "workspace" ? "/api/settings/codex" : `/api/${scope === "machine" ? "machines" : scope === "project" ? "projects" : "sessions"}/${encodeURIComponent(id)}/codex-settings`, { method: "PUT", body: JSON.stringify(input) }),
-  codexPreferences: (id: string, signal?: AbortSignal) => request<import("./codex-settings").CodexPreferences>(`/api/sessions/${encodeURIComponent(id)}/codex-settings`, { signal }),
-  machineCodexPreferences: (id: string, signal?: AbortSignal) => request<import("./codex-settings").CodexPreferences>(`/api/machines/${encodeURIComponent(id)}/codex-settings`, { signal }),
-  saveMachineCodexPreferences: (id: string, input: { settings: import("./codex-settings").CodexSettings | null; revision: number }) => request<import("./codex-settings").CodexPreferences>(`/api/machines/${encodeURIComponent(id)}/codex-settings`, { method: "PUT", body: JSON.stringify(input) }),
-  claudePreferences: (id:string,signal?:AbortSignal)=>request<import("./claude-preferences").ClaudePreferences>(`/api/sessions/${encodeURIComponent(id)}/claude-settings`,{signal}),
-  saveClaudePreferences: (id:string,input:{settings:import("./claude-preferences").ClaudeSettings;revision:number})=>request<import("./claude-preferences").ClaudePreferences>(`/api/sessions/${encodeURIComponent(id)}/claude-settings`,{method:"PUT",body:JSON.stringify(input)}),
-  cursorPreferences: (id:string,signal?:AbortSignal)=>request<import("./cursor-preferences").CursorPreferences>(`/api/sessions/${encodeURIComponent(id)}/cursor-settings`,{signal}),
-  saveCursorPreferences: (id:string,input:{settings:import("./cursor-settings").CursorSettings;revision:number})=>request<import("./cursor-preferences").CursorPreferences>(`/api/sessions/${encodeURIComponent(id)}/cursor-settings`,{method:"PUT",body:JSON.stringify(input)}),
-  grokPreferences: (id:string,signal?:AbortSignal)=>request<import("./grok-preferences").GrokPreferences>(`/api/sessions/${encodeURIComponent(id)}/grok-settings`,{signal}),
-  saveGrokPreferences: (id:string,input:{settings:import("./grok-preferences").GrokSettings;revision:number})=>request<import("./grok-preferences").GrokPreferences>(`/api/sessions/${encodeURIComponent(id)}/grok-settings`,{method:"PUT",body:JSON.stringify(input)}),
-  saveCodexPreferences: (id: string, input: { scope: string; settings: import("./codex-settings").CodexSettings | null; revision: number }) => request<import("./codex-settings").CodexPreferences>(`/api/sessions/${encodeURIComponent(id)}/codex-settings`, { method: "PUT", body: JSON.stringify(input) }),
-  requestLoginCode: (email: string, locale: Locale | "zh") => request<{ challengeId: string; expiresIn: number; resendAfter: number }>(
-    "/api/auth/request-code", { method: "POST", body: JSON.stringify({ email, locale }) }),
-  async verifyLoginCode(challengeId: string, code: string) {
-    dashboardCache = undefined;
-    await request<JsonObject>("/api/auth/verify-code", {
-      method: "POST",
-      body: JSON.stringify({ challengeId, code }),
-    });
-    return { dashboard: await loadDashboard() };
-  },
-  async logout() {
-    try {
-      await request<JsonObject>("/api/auth/logout", { method: "POST" });
-    } catch (error) {
-      // An expired cookie is already logged out. A failed live-session logout must
-      // keep its credentials so the user can retry instead of becoming stuck.
-      if (!(error instanceof ApiError && error.status === 401)) throw error;
-    }
-    rememberCsrf("");
-    csrfSessionId = "";
-    dashboardCache = undefined;
-  },
-  dashboard: loadDashboard,
-  permissions(kind: "workspace" | "machines" | "projects" | "sessions", id: string, signal?: AbortSignal) {
-    return request<import("./permissions").PermissionPreferences>(kind === "workspace" ? "/api/settings/permissions" : `/api/${kind}/${encodeURIComponent(id)}/permissions`, { signal });
-  },
-  savePermissions(kind: "workspace" | "machines" | "projects" | "sessions", id: string, input: { scope: import("./permissions").PermissionScope; profile: import("./permissions").PermissionProfile | null; revision: number; confirmFullAccess?: boolean }) {
-    return request<import("./permissions").PermissionPreferences>(kind === "workspace" ? "/api/settings/permissions" : `/api/${kind}/${encodeURIComponent(id)}/permissions`, { method: "PUT", body: JSON.stringify(input) });
-  },
-  async release() {
-    const raw = await request<JsonObject>("/api/release");
-    return { build: string(raw.controlPlaneBuild, t("未上报")), schema: integer(raw.dbSchemaVersion), agentVersion: string(raw.agentVersion, t("未确认")), manifestStatus: string(record(raw.agentManifest).status, "unavailable") };
-  },
-  async projects(options: { provider?: ProviderId; machineId?: string; cursor?: string | null; q?: string; limit?: number; offset?: number; groupWorktrees?: boolean; includeProjectId?: string }, signal?: AbortSignal): Promise<Page<Project>> {
-    const query = new URLSearchParams({ limit: String(options.limit ?? 8) });
-    for (const [key, value] of Object.entries(options)) if (value !== undefined && value !== null && value !== "") query.set(key, String(value));
-    const raw = await request<JsonObject>(`/api/projects?${query}`, { signal });
-    return { items: list(raw.items ?? raw.projects).map(mapProject), nextCursor: typeof raw.nextCursor === "string" ? raw.nextCursor : null, total: integer(raw.total) };
-  },
-  searchSessions: (options: {q:string;machineId?:string;provider?:string;managed?:boolean;offset?:number},signal?:AbortSignal) => {
-    const query=new URLSearchParams({q:options.q,limit:'20',offset:String(options.offset??0)});
-    if(options.machineId)query.set('machineId',options.machineId);
-    if(options.provider)query.set('provider',options.provider);
-    if(options.managed)query.set('managed','true');
-    return request<SessionSearchPage>(`/api/session-search?${query}`,{signal});
-  },
-  async sessions(options: { provider?: ProviderId; machineId?: string; projectId?: string; cursor?: string | null; q?: string; executionState?: string; managed?: boolean; limit?: number }, signal?: AbortSignal): Promise<Page<FleetSession>> {
-    const query = new URLSearchParams({ limit: String(options.limit ?? 30) });
-    for (const [key, value] of Object.entries(options)) if (value !== undefined && value !== null && value !== "") query.set(key, String(value));
-    const raw = await request<JsonObject>(`/api/sessions?${query}`, { signal });
-    const cached = dashboardCache;
-    return { items: list(raw.items ?? raw.sessions).map((item) => mapSession(item, cached?.machines ?? [], cached?.machines.flatMap((machine) => machine.projects) ?? [], cached?.user.clientSessionId ?? "")), nextCursor: typeof raw.nextCursor === "string" ? raw.nextCursor : null, total: integer(raw.total) };
-  },
-  async searchContext(id: string, eventId: string, signal?: AbortSignal) {
-    const query = new URLSearchParams({aroundEventId:eventId, compact:"1", images:"links"});
-    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, {signal});
-    return {events:list(raw.items).map(mapEvent), nextBeforeSeq:typeof raw.nextBeforeSeq === "number" ? raw.nextBeforeSeq : null,
-      nextAfterSeq:typeof raw.nextAfterSeq === "number" ? raw.nextAfterSeq : null, projectionEpoch:integer(raw.projectionEpoch), contentEpoch:integer(raw.contentEpoch)};
-  },
-  async historyForward(id: string, afterSeq: number, projectionEpoch: number, contentEpoch: number, signal?: AbortSignal) {
-    const query = new URLSearchParams({afterSeq:String(afterSeq),projectionEpoch:String(projectionEpoch),contentEpoch:String(contentEpoch),limit:"30",compact:"1",images:"links"});
-    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, {signal});
-    return {events:list(raw.items).map(mapEvent),nextAfterSeq:typeof raw.nextAfterSeq === "number" ? raw.nextAfterSeq : null};
-  },
-  async history(id: string, beforeSeq?: number | null, signal?: AbortSignal) {
-    const query = new URLSearchParams({ limit: "100", compact: "1", images: "links" });
-    if (beforeSeq !== undefined && beforeSeq !== null) query.set("beforeSeq", String(beforeSeq));
-    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, { signal });
-    return { events: list(raw.items ?? raw.events).map(mapEvent), nextBeforeSeq: typeof raw.nextBeforeSeq === "number" ? raw.nextBeforeSeq : null, projectionEpoch: integer(raw.projectionEpoch), contentEpoch: integer(raw.contentEpoch), throughSeq: integer(raw.throughSeq) };
-  },
-  async codexManagementContext(id: string, signal?: AbortSignal) {
-    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}`, { signal: timeoutSignal(signal, 15_000) });
-    const cached = dashboardCache;
-    return { session: mapSession(raw.session, cached?.machines ?? [], cached?.machines.flatMap(m => m.projects) ?? [], cached?.user.clientSessionId ?? ""), commands: list(raw.commands).map(mapCommandReceipt) };
-  },
-  async commandReceipts(id: string, signal?: AbortSignal): Promise<CommandReceipt[]> {
-    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}`, { signal: timeoutSignal(signal, 15_000) });
-    return list(raw.commands).map(mapCommandReceipt);
-  },
-  async session(id: string, signal?: AbortSignal, previous?: SessionDetail): Promise<SessionDetail> {
+export interface ConclusionPage {
+  title: string;
+  provider: string;
+  next: string | null;
+  backfilling: boolean;
+  items: Array<{ id: string; at: string; body: string }>;
+}
+const activeDetailReads = new Map<string, Promise<SessionDetail>>();
+// The UI can merge newer command receipts and older pages into a SessionDetail.
+// Revalidate its original server body, never those mutable presentation fields.
+let detailBodies = new WeakMap<FleetSession, JsonObject>();
+function historyPage(raw: JsonObject) {
+  return { events: list(raw.items ?? raw.events).map(mapEvent), nextBeforeSeq: typeof raw.nextBeforeSeq === "number" ? raw.nextBeforeSeq : null, projectionEpoch: integer(raw.projectionEpoch), contentEpoch: integer(raw.contentEpoch), throughSeq: integer(raw.throughSeq) };
+}
+async function readSession(id: string, signal?: AbortSignal, previous?: SessionDetail): Promise<SessionDetail> {
     const initialHistory = previous?.session.id !== id;
-    const [rawDetail, rawApprovals, firstHistory] = await Promise.all([
-      request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}`, { signal }),
-      request<JsonObject>("/api/approvals?state=pending", { signal }),
-      initialHistory ? api.history(id, undefined, signal) : Promise.resolve(undefined),
+    const recent = inlineSession?.id === id && initialHistory && performance.now() - inlineSessionReceivedAt < 15_000 ? inlineSession : undefined;
+    inlineSession = undefined;
+    if (recent?.error) {
+      const denied = record(recent.error);
+      throw new ApiError(string(denied.message), integer(denied.status), string(denied.code));
+    }
+    const suppliedDetail = record(recent?.detail);
+    const inline = record(suppliedDetail.session).logicalSessionId === id && Array.isArray(record(recent?.history).items) ? recent : undefined;
+    const prior = previous?.session.id === id ? detailBodies.get(previous.session) : undefined;
+    const validator = prior && typeof prior.detailRevision === "string" ? { tag: `W/"${prior.detailRevision}"`, body: prior } : undefined;
+    const [rawDetail, firstHistory] = await Promise.all([
+      inline?.detail ? record(inline.detail) : request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}?receiptPayload=summary&approvals=pending`, { signal, cache: "no-store" }, true, { prior: validator }),
+      inline?.history ? historyPage(record(inline.history)) : initialHistory ? api.history(id, undefined, signal) : Promise.resolve(undefined),
     ]);
     const cached = dashboardCache;
     const machines = cached?.machines ?? [];
@@ -901,27 +978,47 @@ export const api = {
     // A concurrent deletion/reprojection invalidates the speculative snapshot.
     let history = firstHistory?.projectionEpoch === session.projectionEpoch && firstHistory?.contentEpoch === session.contentEpoch ? firstHistory : undefined;
     const page = previous?.session.id === id ? previous.historyPage : undefined;
-    if (page && page.projectionEpoch === session.projectionEpoch && page.contentEpoch === session.contentEpoch
-      && previous?.session.cloudImageRevision === session.cloudImageRevision) {
-      try {
-        let cursor = page.throughSeq;
-        const events = previous!.events.filter(event => !event.id.startsWith("volatile-"));
-        for (let count = 0; count < 20; count++) {
-          const query = new URLSearchParams({ limit: "100", compact: "1", images: "links", afterSeq: String(cursor), projectionEpoch: String(page.projectionEpoch), contentEpoch: String(page.contentEpoch) });
-          const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, { signal });
-          events.push(...list(raw.items).map(mapEvent));
-          const next = typeof raw.nextAfterSeq === "number" ? raw.nextAfterSeq : null;
-          if (next === null) { history = { ...page, events, throughSeq: integer(raw.throughSeq) }; break; }
-          if (next <= cursor) break;
-          cursor = next;
+    const pagesPerRefresh = 3, eventsPerPage = 100;
+    const headKnown = Number.isSafeInteger(rawSession.latestSessionSeq);
+    if (previous && page && page.projectionEpoch === session.projectionEpoch && page.contentEpoch === session.contentEpoch
+      && previous.session.cloudImageRevision === session.cloudImageRevision) {
+      if (headKnown && session.sessionSeq === page.throughSeq) {
+        history = { ...page, events: previous.events.filter(event => !event.id.startsWith("volatile-")) };
+      } else if (!headKnown || session.sessionSeq - page.throughSeq <= pagesPerRefresh * eventsPerPage) {
+        try {
+          let cursor = page.throughSeq;
+          const events = previous.events.filter(event => !event.id.startsWith("volatile-"));
+          for (let count = 0; count < pagesPerRefresh; count++) {
+            const query = new URLSearchParams({ limit: String(eventsPerPage), compact: "1", images: "links", afterSeq: String(cursor), projectionEpoch: String(page.projectionEpoch), contentEpoch: String(page.contentEpoch) });
+            const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, { signal });
+            events.push(...list(raw.items).map(mapEvent));
+            const next = typeof raw.nextAfterSeq === "number" ? raw.nextAfterSeq : null;
+            if (next === null) { history = { ...page, events, throughSeq: integer(raw.throughSeq) }; break; }
+            if (next <= cursor) break;
+            cursor = next;
+          }
+        } catch (error) {
+          if (!(error instanceof ApiError && ["PROJECTION_EPOCH_CHANGED", "CONTENT_EPOCH_CHANGED", "INVALID_CURSOR"].includes(error.code ?? ""))) throw error;
         }
-      } catch (error) {
-        if (!(error instanceof ApiError && ["PROJECTION_EPOCH_CHANGED", "CONTENT_EPOCH_CHANGED", "INVALID_CURSOR"].includes(error.code ?? ""))) throw error;
       }
     }
-    history ??= await api.history(id, undefined, signal);
-
-    const approvals = list(rawApprovals.approvals).map((approval) => mapApproval(approval, [session], machines, projects));
+    // A long gap opens on the latest snapshot. Its backward cursor can still
+    // reach the skipped range without downloading it on reconnect.
+    // Older servers ignore the opt-in field. Keep their approval contract while
+    // reading any required history in parallel.
+    const [finalHistory, rawApprovals] = await Promise.all([
+      history ? Promise.resolve(history) : api.history(id, undefined, signal),
+      Array.isArray(rawDetail.approvals) ? Promise.resolve(rawDetail.approvals)
+        : request<JsonObject>("/api/approvals?state=pending", { signal }).then(result => result.approvals),
+    ]);
+    history = finalHistory;
+    if (typeof rawDetail.detailRevision === "string") {
+      detailBodies.set(session, rawDetail);
+      // Parallel history can finish just before the final event. Let the first
+      // socket snapshot request that missing tail even if detail itself is current.
+      if (!headKnown || history.throughSeq >= session.sessionSeq) session.detailRevision = rawDetail.detailRevision;
+    }
+    const approvals = list(rawApprovals).map((approval) => mapApproval(approval, [session], machines, projects));
     const machine = machines.find((item) => item.id === session.machineId);
     const releaseManagementSupported = session.actions?.release?.reasonCode !== "UNSUPPORTED_COMMAND" && (session.actions?.release !== undefined || versionAtLeast(machine?.agentVersion, "0.16.2"));
     const commands = list(rawDetail.commands).map(record);
@@ -974,6 +1071,279 @@ export const api = {
       queue,
       commands: commands.map(mapCommandReceipt),
     };
+}
+
+export interface SwarmBoardData {
+  title: string;
+  members: {name: string; role: string; model: string; stopped: boolean}[];
+  posts: {seq: number; author: string; time: string; text: string}[];
+  partial: boolean;
+}
+export const api = {
+  swarmBoard(id: string, signal?: AbortSignal) {
+    return request<{provider: "antigravity"; board: SwarmBoardData | null}>(`/api/sessions/${encodeURIComponent(id)}/subagents`, {
+      method: "POST", body: JSON.stringify({view: "swarm"}), signal,
+    });
+  },
+  loginAppleWeb: () => loginAppleWeb,
+  setFavorite(id: string, enabled: boolean) {
+    return request(`/api/sessions/${encodeURIComponent(id)}/favorite`, { method: "PUT", body: JSON.stringify({enabled}) });
+  },
+  conclusions(id: string, before?: string, signal?: AbortSignal) {
+    const path = `/api/sessions/${encodeURIComponent(id)}/conclusions`;
+    return request<ConclusionPage>(before ? path + "?" + new URLSearchParams({ before }) : path, { signal });
+  },
+  totpStatus: () => request<{bound:boolean;recoveryCodesRemaining:number}>('/api/settings/totp/status'),
+  totpBegin: (input: {code?:string;recoveryCode?:string;pendingId?:string}) => request<{id:string;secret:string;uri:string;expiresAt:string}>('/api/settings/totp/begin',{method:'POST',body:JSON.stringify(input)}),
+  totpConfirm: (id:string,code:string) => request<{recoveryCodes:string[]}>('/api/settings/totp/confirm',{method:'POST',body:JSON.stringify({id,code})}),
+  archives: (input:{kind:ArchiveKind;q?:string;machineId?:string;projectId?:string;offset?:number}) => request<ArchivePage>(`/api/archives?${new URLSearchParams(Object.entries(input).map(([k,v])=>[k,String(v)]))}`),
+  archivePreview: (kind:ArchiveKind,id:string) => request<ArchivePreview>(`/api/${kind}s/${encodeURIComponent(id)}/delete-preview`),
+  archiveMutation: (kind:ArchiveKind,id:string,action:ArchiveAction,input:{code:string;name?:string;version:string;requestId:string}) => request<{ok:boolean;cleanupState:string}>(`/api/${kind}s/${encodeURIComponent(id)}/${action}`,{method:'POST',body:JSON.stringify(input)}),
+  videoStorage: (cursor?: string, signal?: AbortSignal) => request<VideoStoragePage>(`/api/settings/video-storage${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`, {signal}),
+  downloadVideo: (key:string) => request<{url:string;expiresIn:number}>("/api/settings/video-storage/download", {method:"POST",body:JSON.stringify({key})}),
+  deleteVideo: (item:VideoObject) => request<{deleted:boolean}>("/api/settings/video-storage/delete", {method:"POST",body:JSON.stringify({key:item.key,etag:item.etag,bytes:item.bytes,modifiedAt:item.modifiedAt,confirm:true})}),
+  storeLiveChat:(messages:import('./live-interactions').LiveEvent[],signal:AbortSignal)=>request('/api/live-chat',{method:'POST',body:JSON.stringify({messages}),signal:timeoutSignal(signal,10000)}),
+  voiceDirectory:(filters:Record<string,string>,signal?:AbortSignal)=>request<VoiceDirectoryPage>('/api/voice-directory?'+new URLSearchParams(Object.entries(filters).filter(([,v])=>v)),{signal}),
+  voiceTranscriptSettings:()=>request<{enabled:boolean;revision:number;retentionDays:number}>('/api/voice-transcript-settings'),
+  saveVoiceTranscriptSettings:(input:{enabled:boolean;revision:number})=>request<{enabled:boolean;revision:number;retentionDays:number}>('/api/voice-transcript-settings',{method:'PUT',body:JSON.stringify(input)}),
+  agentReleaseStatus: (signal?: AbortSignal) => request<{status:string;expectedVersion:string|null;publicVersion:string|null;checkedAt:string}>("/api/agent-release-status", {signal}),
+  async voiceTasks(view='recover',cursor?:string,signal?:AbortSignal):Promise<import('./types').VoiceTaskPage> {
+    const query=new URLSearchParams({view,...(cursor?{cursor}:{})});return request(`/api/voice-tasks?${query}`,{signal});
+  },
+  async cancelVoiceTodo(todoId:string,revision:number):Promise<import('./types').VoiceTaskRecord> {
+    return request(`/api/voice-tasks/${encodeURIComponent(todoId)}`,{method:'PATCH',body:JSON.stringify({revision,state:'cancelled'})});
+  },
+  async acknowledgeVoiceTodo(todoId:string):Promise<import('./types').VoiceTaskRecord> {
+    return request(`/api/voice-tasks/${encodeURIComponent(todoId)}/acknowledge`,{method:'POST',body:'{}'});
+  },
+
+  scheduledTasks: (projectId?: string) => request<{tasks: import("./types").ScheduledTask[]}>(`/api/scheduled-tasks${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`),
+  scheduledHistory: () => request<{runs:import("./types").ScheduledHistoryRun[]}>("/api/scheduled-runs"),
+  scheduledTask: (id: string) => request<{task: import("./types").ScheduledTask; runs: import("./types").ScheduledRun[]}>(`/api/scheduled-tasks/${encodeURIComponent(id)}`),
+  createScheduledTask: (input: {projectId:string;title:string;prompt:string;destinationSessionId?:string|null;schedule:import("./types").ScheduledTaskSchedule;timezone:string}) => request<{task:import("./types").ScheduledTask}>("/api/scheduled-tasks",{method:"POST",body:JSON.stringify(input)}),
+  updateScheduledTask: (id:string,input:{projectId:string;title:string;prompt:string;destinationSessionId?:string|null;schedule:import("./types").ScheduledTaskSchedule;timezone:string;enabled:boolean}) => request<{task:import("./types").ScheduledTask}>(`/api/scheduled-tasks/${encodeURIComponent(id)}`,{method:"PUT",body:JSON.stringify(input)}),
+  setScheduledTaskEnabled: (id:string,enabled:boolean) => request<{task:import("./types").ScheduledTask}>(`/api/scheduled-tasks/${encodeURIComponent(id)}/enabled`,{method:"POST",body:JSON.stringify({enabled})}),
+  deleteScheduledTask: (id:string) => request<{ok:true}>(`/api/scheduled-tasks/${encodeURIComponent(id)}`,{method:"DELETE"}),
+  scheduledNotifications: () => request<{notifications:import("./types").ScheduledNotification[];unread:number}>("/api/scheduled-notifications"),
+  readScheduledNotifications: (id?:string) => request<{ok:true}>("/api/scheduled-notifications/read",{method:"POST",body:JSON.stringify(id?{id}:{})}),
+  setDirectoryReminderEnabled: (id:string,enabled:boolean)=>request<{ok:boolean}>("/api/change-reminders/preference",{method:"PUT",body:JSON.stringify({id,enabled})}),
+  directoryReminderSettings: (projectId:string,signal?:AbortSignal)=>request<{disabled:Array<{machineId:string;path:string}>}>(`/api/projects/${encodeURIComponent(projectId)}/change-reminders`,{signal}),
+  directorySessions: (id:string,signal?:AbortSignal)=>request<{sessions:Array<{id:string;title:string;projectId:string;provider:string}>}>(`/api/change-reminders/sessions?id=${encodeURIComponent(id)}`,{signal}),
+  async previewDirectoryChanges(id:string,mutationId:string,signal?:AbortSignal) {
+    const r=await request<JsonObject>("/api/change-reminders/preview",{method:"POST",body:JSON.stringify({id,clientMutationId:mutationId}),signal});return mapHostOperation(r.operation);
+  },
+  dismissPendingCommit: (id: string, token: string) => request<{ok: boolean}>("/api/pending-commits/dismiss", {method: "POST", body: JSON.stringify({id, token})}),
+  writingPreferences: (id?:string,signal?:AbortSignal) => request<WritingPreferencesState>(id ? `/api/sessions/${encodeURIComponent(id)}/writing-preferences` : '/api/settings/writing',{signal}),
+  saveWritingPreferences: (settings:Partial<CompletionPreferences>|null,id?:string,signal?:AbortSignal) => request<WritingPreferencesState>(id ? `/api/sessions/${encodeURIComponent(id)}/writing-preferences` : '/api/settings/writing',{method:'PUT',body:JSON.stringify({settings}),signal}),
+  writingMemory: (id: string, signal?: AbortSignal) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory`, { signal }),
+  writingLearning: (id: string, enabled: boolean, scope: string) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory/preferences`, { method: "PUT", body: JSON.stringify({enabled,scope}) }),
+  saveWritingEntry: (id: string, entry: {phrase:string;replacement:string;scope:string}, entryId?: string) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory${entryId ? `/${encodeURIComponent(entryId)}` : ""}`, {method:entryId ? "PUT" : "POST",body:JSON.stringify(entry)}),
+  deleteWritingEntry: (id: string, entryId: string) => request<WritingMemoryState>(`/api/sessions/${encodeURIComponent(id)}/writing-memory/${encodeURIComponent(entryId)}`, {method:"DELETE"}),
+  acceptWritingEntry: (id: string, entryId: string) => request<{ok:boolean}>(`/api/sessions/${encodeURIComponent(id)}/writing-memory/${encodeURIComponent(entryId)}/accepted`, {method:"POST"}),
+  writingAI: () => request<WritingAISettings>("/api/settings/writing-ai"),
+  saveWritingAI: (value: {endpoint:string;model:string;enabled:boolean;apiKey:string;clearKey:boolean}) => request<WritingAISettings>("/api/settings/writing-ai", {method:"PUT",body:JSON.stringify(value)}),
+  writingSuggestions: (id: string, draft: string, signal: AbortSignal) => request<{suggestions:string[]}>(`/api/sessions/${encodeURIComponent(id)}/writing-suggestions`, {method:"POST",body:JSON.stringify({draft}),signal}),
+  createSessionReference: (sourceId: string, signal?: AbortSignal) => request<SessionReferenceJob>("/api/session-references", { method: "POST", body: JSON.stringify({ sourceId }), signal }),
+  sessionReferenceIdentity: (sourceId: string, signal?: AbortSignal) => request<SessionReferenceIdentity>("/api/session-references/identity", { method: "POST", body: JSON.stringify({ sourceId }), signal }),
+  sessionReference: (id: string, signal?: AbortSignal) => request<SessionReferenceJob>(`/api/session-references/${encodeURIComponent(id)}`, { signal }),
+  cancelSessionReference: (id: string) => request<{cancelled:boolean}>(`/api/session-references/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  writingNLP: (id: string, draft: string, signal: AbortSignal) => request<{suggestions:NLPSuggestion[]}>(`/api/sessions/${encodeURIComponent(id)}/writing-nlp`, {method:"POST",body:JSON.stringify({draft}),signal}),
+  refreshQuota: (id:string) => request<{requested:boolean}>(`/api/machines/${encodeURIComponent(id)}/usage/refresh`,{method:"POST",body:"{}"}),
+  usage: (scope: "session" | "project" | "machine", id: string, signal?: AbortSignal, provider: ProviderId = "codex", includeWorktrees = false, summaryOnly = false) => request<UsageSummary>(`/api/${scope === "session" ? "sessions" : scope === "project" ? "projects" : "machines"}/${encodeURIComponent(id)}/usage?provider=${provider}${includeWorktrees ? "&includeWorktrees=true" : ""}${summaryOnly ? "&view=summary" : ""}`, { signal }),
+  async projectUsageSummaries(projects: {id: string; includeWorktrees: boolean}[], signal?: AbortSignal) {
+    if (!projects.length) return [];
+    const query = new URLSearchParams();
+    for (const project of projects) query.append(project.includeWorktrees ? "family" : "project", project.id);
+    try {
+      const result = await request<{summaries: {id: string; includeWorktrees: boolean; usage: UsageSummary}[]}>(`/api/projects/usage-summaries?${query}`, { signal });
+      if (!Array.isArray(result.summaries)) throw new ApiError("Invalid usage response", 502, "INVALID_RESPONSE");
+      return result.summaries;
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 404 && error.code === "ROUTE_NOT_FOUND")) throw error;
+      const results = await Promise.allSettled(projects.map(async project => ({
+        ...project, usage: await api.usage("project", project.id, signal, "codex", project.includeWorktrees, true),
+      })));
+      if (signal?.aborted) throw signal.reason;
+      if (results.every(result => result.status === "rejected")) throw (results[0] as PromiseRejectedResult).reason;
+      return results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+    }
+  },
+  imageSessions: (id: string, cursor = "", signal?: AbortSignal) => request<{sessions: import("./types").ImageSessionUsage[]; nextCursor: string | null}>(`/api/machines/${encodeURIComponent(id)}/images/sessions?cursor=${encodeURIComponent(cursor)}`, { signal }),
+  async imageOperation(machineId: string, logicalSessionId: string, previewOperationId?: string): Promise<HostOperation> {
+    const raw = await request<JsonObject>(`/api/machines/${encodeURIComponent(machineId)}/operations`, { method: "POST", body: JSON.stringify({type: previewOperationId ? "images.clean" : "images.preview", logicalSessionId, previewOperationId, clientMutationId: crypto.randomUUID()}) });
+    return mapHostOperation(raw.operation);
+  },
+  async readImageOperation(operationId: string): Promise<HostOperation> {
+    return mapHostOperation((await request<JsonObject>(`/api/operations/${encodeURIComponent(operationId)}`)).operation);
+  },
+  machineImages: (id: string, signal?: AbortSignal) => request<import("./types").CloudImageUsage>(`/api/machines/${encodeURIComponent(id)}/images`, { signal }),
+  clearMachineImages: (id: string, revision: number) => request<import("./types").CloudImageUsage>(`/api/machines/${encodeURIComponent(id)}/images/clear`, { method: "POST", body: JSON.stringify({ revision, confirmCloudOnly: true }) }),
+  adminUsers: (page: number, search: string, signal?: AbortSignal) => request<{ page: number; pages: number; total: number; users: AdminUser[] }>(`/api/admin/users?page=${page}&search=${encodeURIComponent(search)}`, { signal }),
+  adminUserAction: (id: string, action: "disable" | "enable" | "revoke-sessions") => request<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}/actions`, { method: "POST", body: JSON.stringify({ action }) }),
+  adminSystem: () => request<{ authMode: string; registration: string }>("/api/admin/system"),
+  managedHosts: async(signal?:AbortSignal)=>{const result=await request<{machines:unknown[]}>('/api/machines',{signal});return result.machines.map(value=>mapMachine(value,[]));},
+  managedReleases: (signal?:AbortSignal)=>request<{configured:boolean;channels:ManagedChannel[]}>('/api/managed-releases',{signal}),
+  managedReleaseControl: (id:'claude'|'grok',body:{action:'check'}|{action:'publish'|'rollback';revision:number;releaseId:string})=>request<ManagedChannel>(`/api/managed-releases/${id}/control`,{method:'POST',body:JSON.stringify(body)}),
+  runtimeRelease: (signal?: AbortSignal) => request<RuntimeReleaseStatus>("/api/runtime-release", { signal }),
+  runtimeReleaseControl: (action: "check" | "pause" | "resume" | "rollback") => request<RuntimeReleaseStatus>("/api/runtime-release/control", { method: "POST", body: JSON.stringify({ action }) }),
+  longTermPreferences: (signal?:AbortSignal)=>request<LongTermPreferenceList>('/api/long-term-preferences',{signal}),
+  saveLongTermPreference: (input:Record<string,unknown>,id?:string)=>request<LongTermPreferenceList>('/api/long-term-preferences'+(id?'/'+encodeURIComponent(id):''),{method:id?'PATCH':'POST',body:JSON.stringify(input)}),
+  deleteLongTermPreference: (id:string,revision:number)=>request<LongTermPreferenceList>('/api/long-term-preferences/'+encodeURIComponent(id),{method:'DELETE',body:JSON.stringify({revision})}),
+  voicePreferences: (signal?: AbortSignal) => request<VoicePreferences>("/api/settings/codex/voice", { signal }),
+  accountVoice: (machineId: string, signal?: AbortSignal) =>
+    request<{ voice: string }>(`/api/settings/codex/voice/hosts/${encodeURIComponent(machineId)}`, { signal }),
+  saveVoicePreferences: (input: { voice: string; revision: number }) => request<VoicePreferences>("/api/settings/codex/voice", { method: "PUT", body: JSON.stringify(input) }),
+  runtimePreferences: (scope: import("./codex-settings").SettingsScope, id: string, signal?: AbortSignal) => request<import("./codex-settings").CodexPreferences>(scope === "workspace" ? "/api/settings/codex" : `/api/${scope === "machine" ? "machines" : scope === "project" ? "projects" : "sessions"}/${encodeURIComponent(id)}/codex-settings`, { signal }),
+  saveRuntimePreferences: (scope: import("./codex-settings").SettingsScope, id: string, input: { scope: string; overrides: import("./codex-settings").FieldOverrides; revision: number }) => request<import("./codex-settings").CodexPreferences>(scope === "workspace" ? "/api/settings/codex" : `/api/${scope === "machine" ? "machines" : scope === "project" ? "projects" : "sessions"}/${encodeURIComponent(id)}/codex-settings`, { method: "PUT", body: JSON.stringify(input) }),
+  codexPreferences: (id: string, signal?: AbortSignal) => request<import("./codex-settings").CodexPreferences>(`/api/sessions/${encodeURIComponent(id)}/codex-settings`, { signal }),
+  machineCodexPreferences: (id: string, signal?: AbortSignal) => request<import("./codex-settings").CodexPreferences>(`/api/machines/${encodeURIComponent(id)}/codex-settings`, { signal }),
+  saveMachineCodexPreferences: (id: string, input: { settings: import("./codex-settings").CodexSettings | null; revision: number }) => request<import("./codex-settings").CodexPreferences>(`/api/machines/${encodeURIComponent(id)}/codex-settings`, { method: "PUT", body: JSON.stringify(input) }),
+  claudePreferences: (id:string,signal?:AbortSignal)=>request<import("./claude-preferences").ClaudePreferences>(`/api/sessions/${encodeURIComponent(id)}/claude-settings`,{signal}),
+  saveClaudePreferences: (id:string,input:{settings:import("./claude-preferences").ClaudeSettings;revision:number})=>request<import("./claude-preferences").ClaudePreferences>(`/api/sessions/${encodeURIComponent(id)}/claude-settings`,{method:"PUT",body:JSON.stringify(input)}),
+  antigravityPreferences: (id:string,signal?:AbortSignal)=>request<import("./antigravity-preferences").AntigravityPreferences>(`/api/sessions/${encodeURIComponent(id)}/antigravity-settings`,{signal}),
+  saveAntigravityPreferences: (id:string,input:{settings:import("./antigravity-settings").AntigravitySettings;revision:number})=>request<import("./antigravity-preferences").AntigravityPreferences>(`/api/sessions/${encodeURIComponent(id)}/antigravity-settings`,{method:"PUT",body:JSON.stringify(input)}),
+  devinPreferences: (id:string,signal?:AbortSignal)=>request<import("./antigravity-preferences").AntigravityPreferences>(`/api/sessions/${encodeURIComponent(id)}/devin-settings`,{signal}),
+  saveDevinPreferences: (id:string,input:{settings:import("./devin-settings").DevinSettings;revision:number})=>request<import("./antigravity-preferences").AntigravityPreferences>(`/api/sessions/${encodeURIComponent(id)}/devin-settings`,{method:"PUT",body:JSON.stringify(input)}),
+  grokPreferences: (id:string,signal?:AbortSignal)=>request<import("./grok-preferences").GrokPreferences>(`/api/sessions/${encodeURIComponent(id)}/grok-settings`,{signal}),
+  saveGrokPreferences: (id:string,input:{settings:import("./grok-preferences").GrokSettings;revision:number})=>request<import("./grok-preferences").GrokPreferences>(`/api/sessions/${encodeURIComponent(id)}/grok-settings`,{method:"PUT",body:JSON.stringify(input)}),
+  saveCodexPreferences: (id: string, input: { scope: string; settings: import("./codex-settings").CodexSettings | null; revision: number }) => request<import("./codex-settings").CodexPreferences>(`/api/sessions/${encodeURIComponent(id)}/codex-settings`, { method: "PUT", body: JSON.stringify(input) }),
+  requestLoginCode: (email: string, locale: Locale | "zh", purpose?: "register") => request<{ challengeId: string; expiresIn: number; resendAfter: number }>(
+    "/api/auth/request-code", { method: "POST", body: JSON.stringify({ email, locale, purpose }) }),
+  async verifyLoginCode(challengeId: string, code: string) {
+    clearPanelSession();
+    await request<JsonObject>("/api/auth/verify-code", {
+      method: "POST",
+      body: JSON.stringify({ challengeId, code }),
+    });
+    return { dashboard: await loadDashboard() };
+  },
+  async registerAccount(challengeId: string, code: string, username: string, password: string) {
+    clearPanelSession();
+    await request<JsonObject>("/api/auth/register", {
+      method: "POST", body: JSON.stringify({ challengeId, code, username, password }),
+    });
+    return { dashboard: await loadDashboard() };
+  },
+  async passwordLogin(username: string, password: string) {
+    clearPanelSession();
+    await request<JsonObject>("/api/auth/password/login", {
+      method: "POST", body: JSON.stringify({ username, password }),
+    });
+    return { dashboard: await loadDashboard() };
+  },
+  async logout() {
+    try {
+      await request<JsonObject>("/api/auth/logout", { method: "POST" });
+    } catch (error) {
+      // An expired cookie is already logged out. A failed live-session logout must
+      // keep its credentials so the user can retry instead of becoming stuck.
+      if (!(error instanceof ApiError && error.status === 401)) throw error;
+    }
+    clearPanelSession();
+  },
+  dashboard: loadDashboard,
+  permissions(kind: "workspace" | "machines" | "projects" | "sessions", id: string, signal?: AbortSignal) {
+    return request<import("./permissions").PermissionPreferences>(kind === "workspace" ? "/api/settings/permissions" : `/api/${kind}/${encodeURIComponent(id)}/permissions`, { signal });
+  },
+  savePermissions(kind: "workspace" | "machines" | "projects" | "sessions", id: string, input: { scope: import("./permissions").PermissionScope; profile: import("./permissions").PermissionProfile | null; revision: number; confirmFullAccess?: boolean }) {
+    return request<import("./permissions").PermissionPreferences>(kind === "workspace" ? "/api/settings/permissions" : `/api/${kind}/${encodeURIComponent(id)}/permissions`, { method: "PUT", body: JSON.stringify(input) });
+  },
+  async release() {
+    const raw = await request<JsonObject>("/api/release");
+    return { build: string(raw.controlPlaneBuild, t("未上报")), schema: integer(raw.dbSchemaVersion), agentVersion: string(raw.agentVersion, t("未确认")), manifestStatus: string(record(raw.agentManifest).status, "unavailable") };
+  },
+  async projects(options: { provider?: ProviderId; machineId?: string; cursor?: string | null; q?: string; limit?: number; offset?: number; groupWorktrees?: boolean; includeProjectId?: string }, signal?: AbortSignal): Promise<Page<Project>> {
+    const query = new URLSearchParams({ limit: String(options.limit ?? 8), compact: "1" });
+    for (const [key, value] of Object.entries(options)) if (value !== undefined && value !== null && value !== "") query.set(key, String(value));
+    const raw = await request<JsonObject>(`/api/projects?${query}`, { signal });
+    return { items: list(raw.items ?? raw.projects).map(mapProject), nextCursor: typeof raw.nextCursor === "string" ? raw.nextCursor : null, total: integer(raw.total) };
+  },
+  async handoffProjects(sourceProjectId: string, provider: ProviderId, cursor?: string | null, signal?: AbortSignal): Promise<Page<Project> & { providers: ProviderId[] }> {
+    const query = new URLSearchParams({ provider, limit: "20" });
+    if (cursor) query.set("cursor", cursor);
+    const raw = await request<JsonObject>(`/api/projects/${encodeURIComponent(sourceProjectId)}/handoff-targets?${query}`, { signal: timeoutSignal(signal, 12_000) });
+    return {
+      items: list(raw.items).map(mapProject),
+      nextCursor: typeof raw.nextCursor === "string" ? raw.nextCursor : null,
+      providers: list(raw.providers).filter(isProviderId),
+    };
+  },
+  async sessionSummary(id: string, signal?: AbortSignal): Promise<FleetSession> {
+    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/summary`, { signal: timeoutSignal(signal, 12_000) });
+    const machines = dashboardCache?.machines ?? [];
+    return mapSession(raw.session, machines, machines.flatMap(machine => machine.projects), dashboardCache?.user.clientSessionId ?? "");
+  },
+  searchSessions: (options: {q:string;machineId?:string;provider?:string;managed?:boolean;offset?:number},signal?:AbortSignal) => {
+    const query=new URLSearchParams({q:options.q,limit:'20',offset:String(options.offset??0)});
+    if(options.machineId)query.set('machineId',options.machineId);
+    if(options.provider)query.set('provider',options.provider);
+    if(options.managed)query.set('managed','true');
+    return request<SessionSearchPage>(`/api/session-search?${query}`,{signal});
+  },
+  async sessions(options: { provider?: ProviderId; machineId?: string; projectId?: string; cursor?: string | null; q?: string; executionState?: string; managed?: boolean; favorite?: boolean; limit?: number }, signal?: AbortSignal): Promise<Page<FleetSession>> {
+    const query = new URLSearchParams({ limit: String(options.limit ?? 30), compact: "1", catalogs: "shared" });
+    for (const [key, value] of Object.entries(options)) if (value !== undefined && value !== null && value !== "") query.set(key, String(value));
+    const raw = await request<JsonObject>(`/api/sessions?${query}`, { signal });
+    const cached = dashboardCache;
+    const machines = cached?.machines ?? [];
+    const projects = machines.flatMap(machine => machine.projects);
+    return { items: list(raw.items ?? raw.sessions).map(item => mapSession(expandSessionCatalog(item,raw.sessionCatalogs), machines, projects, cached?.user.clientSessionId ?? "")), nextCursor: typeof raw.nextCursor === "string" ? raw.nextCursor : null, total: integer(raw.total) };
+  },
+  async searchContext(id: string, eventId: string, signal?: AbortSignal) {
+    const query = new URLSearchParams({aroundEventId:eventId, compact:"1", images:"links"});
+    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, {signal});
+    return {events:list(raw.items).map(mapEvent), nextBeforeSeq:typeof raw.nextBeforeSeq === "number" ? raw.nextBeforeSeq : null,
+      nextAfterSeq:typeof raw.nextAfterSeq === "number" ? raw.nextAfterSeq : null, projectionEpoch:integer(raw.projectionEpoch), contentEpoch:integer(raw.contentEpoch)};
+  },
+  async historyForward(id: string, afterSeq: number, projectionEpoch: number, contentEpoch: number, signal?: AbortSignal) {
+    const query = new URLSearchParams({afterSeq:String(afterSeq),projectionEpoch:String(projectionEpoch),contentEpoch:String(contentEpoch),limit:"30",compact:"1",images:"links"});
+    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, {signal});
+    return {events:list(raw.items).map(mapEvent),nextAfterSeq:typeof raw.nextAfterSeq === "number" ? raw.nextAfterSeq : null};
+  },
+  async history(id: string, beforeSeq?: number | null, signal?: AbortSignal) {
+    // A phone on a slow or metered link opens with a smaller first page; older pages load on demand.
+    const limit = beforeSeq == null ? initialHistoryLimit() : 100;
+    const query = new URLSearchParams({ limit: String(limit), compact: "1", images: "links" });
+    if (beforeSeq !== undefined && beforeSeq !== null) query.set("beforeSeq", String(beforeSeq));
+    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}/events?${query}`, { signal });
+    return historyPage(raw);
+  },
+  async codexManagementContext(id: string, signal?: AbortSignal) {
+    const raw = await request<JsonObject>(`/api/sessions/${encodeURIComponent(id)}?receiptPayload=summary`, { signal: timeoutSignal(signal, 15_000) });
+    const cached = dashboardCache;
+    return { session: mapSession(raw.session, cached?.machines ?? [], cached?.machines.flatMap(m => m.projects) ?? [], cached?.user.clientSessionId ?? ""), commands: list(raw.commands).map(mapCommandReceipt) };
+  },
+  async commandReceipts(sessionId: string, commandIds: string[], signal?: AbortSignal): Promise<CommandReceipt[]> {
+    const ids = [...new Set(commandIds)];
+    if (!ids.length) return [];
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
+    if (Date.now() >= retryReceiptRouteAt) {
+      try {
+        const receipts: CommandReceipt[] = [];
+        // Read sequential batches when a session has many unresolved operations.
+        for (let start = 0; start < ids.length; start += 64) {
+          const query = new URLSearchParams();
+          for (const id of ids.slice(start, start + 64)) query.append("id", id);
+          const raw = await request<JsonObject>(`${path}/receipts?${query}`, { signal: timeoutSignal(signal, 15_000) });
+          receipts.push(...list(raw.commands).map(mapCommandReceipt));
+        }
+        return receipts;
+      } catch (error) {
+        // A cached new client may be talking to a rolled-back server.
+        if (!(error instanceof ApiError && error.status === 404 && error.code === "ROUTE_NOT_FOUND")) throw error;
+        retryReceiptRouteAt = Date.now() + 60_000;
+      }
+    }
+    const raw = await request<JsonObject>(`${path}?receiptPayload=summary`, { signal: timeoutSignal(signal, 15_000) });
+    const wanted = new Set(ids);
+    return list(raw.commands).map(mapCommandReceipt).filter(command => wanted.has(command.id));
+  },
+  session(id: string, signal?: AbortSignal, previous?: SessionDetail): Promise<SessionDetail> {
+    const read = readSession(id, signal, previous);
+    activeDetailReads.set(id, read);
+    const done = () => { if (activeDetailReads.get(id) === read) activeDetailReads.delete(id); };
+    void read.then(done, done);
+    return read;
   },
   async sessionProgress(id:string,signal?:AbortSignal,activity=false):Promise<SessionProgress> {
     return request<SessionProgress>(`/api/sessions/${encodeURIComponent(id)}/progress${activity?"?activity=1":""}`,{signal});
@@ -1050,8 +1420,18 @@ export const api = {
     const raw = await request<JsonObject>(`/api/machines/${encodeURIComponent(machineId)}/operations`, { method: "POST", body: JSON.stringify({ type: "codex.host", clientMutationId, nativeRequest }) });
     return mapHostOperation(raw.operation);
   },
+  async refreshHostModels(machineId: string, signal?: AbortSignal, provider?: "antigravity"|"cursor"): Promise<HostOperation> {
+    const raw = await request<JsonObject>(`/api/machines/${encodeURIComponent(machineId)}/operations`, { method: "POST", signal, body: JSON.stringify({type:"catalog.refresh",clientMutationId:crypto.randomUUID(),nativeRequest:{modelsOnly:true,...(provider?{provider}:{})}}) });
+    return mapHostOperation(raw.operation);
+  },
   async hostOperations(machineId: string, signal?: AbortSignal): Promise<HostOperation[]> {
-    const raw = await request<JsonObject>(`/api/machines/${encodeURIComponent(machineId)}/operations`, { signal });
+    const path = `/api/machines/${encodeURIComponent(machineId)}/operations`;
+    if (signal && !operationReads.has(signal)) operationReads.set(signal, new Map());
+    const reads = signal && operationReads.get(signal);
+    const raw = await request<JsonObject>(path, { signal, cache: "no-store" }, true, {
+      prior: reads?.get(machineId),
+      remember: entry => { if (!signal?.aborted) reads?.set(machineId, entry); },
+    });
     return list(raw.operations).map(mapHostOperation);
   },
   async retrySessionRecovery(sessionId: string): Promise<HostOperation> {
@@ -1065,10 +1445,10 @@ export const api = {
     const raw = await request<JsonObject>(`/api/machines/${encodeURIComponent(machineId)}/operations`, { method: "POST", body: JSON.stringify({ type, clientMutationId, ...(logicalSessionId ? {logicalSessionId} : {}) }) });
     return mapHostOperation(raw.operation);
   },
-  async createProject(machineId: string, path: string, alias: string, createDirectory: boolean, provider: ProviderId = "codex"): Promise<HostOperation> {
+  async createProject(machineId: string, path: string, alias: string, createDirectory: boolean, providers: ProviderId[], clientMutationId: string): Promise<HostOperation> {
     const raw = await request<JsonObject>("/api/projects", {
       method: "POST",
-      body: JSON.stringify({ machineId, path, alias, createDirectory, provider, clientMutationId: crypto.randomUUID() }),
+      body: JSON.stringify({ machineId, path, alias, createDirectory, providers, clientMutationId }),
     });
     return mapHostOperation(raw.operation);
   },
@@ -1083,15 +1463,30 @@ export const api = {
   async removeWorktree(laneProjectId: string, input: { deleteBranch: boolean; force: boolean }, clientMutationId: string): Promise<HostOperation> {
     return mapHostOperation((await request<JsonObject>(`/api/projects/${encodeURIComponent(laneProjectId)}/worktrees/remove`, { method: "POST", body: JSON.stringify({ ...input, clientMutationId }) })).operation);
   },
-  async readHostOperation(operationId: string, signal?: AbortSignal): Promise<HostOperation> {
-    return mapHostOperation((await request<JsonObject>(`/api/operations/${encodeURIComponent(operationId)}`, {signal})).operation);
+  async readHostOperation(operationId: string, signal?: AbortSignal, waitMs?: number): Promise<HostOperation> {
+    const wait = waitMs ? `?waitMs=${waitMs}` : "";
+    return mapHostOperation((await request<JsonObject>(`/api/operations/${encodeURIComponent(operationId)}${wait}`, {signal})).operation);
   },
   takeoverPolicy: (signal?: AbortSignal) => request<{idleDays:number;revision:number}>("/api/settings/takeover-policy", {signal}),
   saveTakeoverPolicy: (input:{idleDays:number;revision:number}) => request<{idleDays:number;revision:number}>("/api/settings/takeover-policy", {method:"PUT",body:JSON.stringify(input)}),
+  projectImagePolicy(projectId: string) {
+    return request<{loading: "on-demand" | "automatic"}>(`/api/projects/${encodeURIComponent(projectId)}/image-policy`);
+  },
+  saveProjectImagePolicy(projectId: string, loading: "on-demand" | "automatic") {
+    return request<{loading: "on-demand" | "automatic"}>(`/api/projects/${encodeURIComponent(projectId)}/image-policy`, { method: "PUT", body: JSON.stringify({ loading }) });
+  },
   updateProjectContentPolicy(projectId: string, syncContent: boolean, retentionDays: Project["retentionDays"]) {
     return request<{ project: JsonObject }>(`/api/projects/${encodeURIComponent(projectId)}/content-policy`, {
       method: "PATCH",
       body: JSON.stringify({ syncContent, retentionDays }),
+    });
+  },
+  renameSession(session: FleetSession, name: string) {
+    return api.command(session.id, {
+      type: "thread.rename", clientMutationId: crypto.randomUUID(), payload: { name: name.trim() },
+      precondition: { nativeThreadId: session.nativeThreadId, executionSegmentId: session.executionSegmentId,
+        threadControlVersion: session.threadControlVersion, expectedActiveTurnId: null, projectLeaseVersion: session.projectLeaseVersion,
+        expectedTitle: session.title },
     });
   },
   async command(
@@ -1104,18 +1499,37 @@ export const api = {
       clientMutationId: string;
       expiresInSeconds?: number;
     },
+    heldLease?: ControlLease | null,
   ) {
-    // Acquire/refresh just before an explicit action. Merely viewing a session
-    // never holds or renews operation access, and another browser needs no handoff.
-    if (["thread.claim", "thread.release", "thread.rename", "thread.archive", "thread.unarchive", "thread.fork", "thread.delete.preview", "thread.delete", "turn.start", "turn.compact", "turn.review", "turn.cancel", "thread.terminals.stop", "codex.manage", "grok.manage"].includes(input.type)) {
-      const { lease } = await api.acquireLease(logicalSessionId);
-      input = { ...input, controlLeaseId: lease.id };
+    const clientSessionId = csrfSessionId;
+    // An explicit send can reuse a recent lease from this account and session.
+    // Merely viewing a session still neither acquires nor renews it.
+    const reuseLease = input.type === "turn.start" && heldLease?.isMine &&
+      heldLease.logicalSessionId === logicalSessionId && Date.parse(heldLease.expiresAt) > Date.now() + 10_000;
+    const requiresLease = ["thread.claim", "thread.release", "thread.rename", "thread.archive", "thread.unarchive", "thread.fork", "thread.delete.preview", "thread.delete", "turn.start", "turn.compact", "turn.review", "turn.cancel", "thread.terminals.stop", "codex.manage", "grok.manage"].includes(input.type);
+    const sensitive = ["thread.rename", "thread.archive", "thread.unarchive", "thread.delete"].includes(input.type);
+    const acquire = async () => (await api.acquireLease(logicalSessionId)).lease.id;
+    const code = sensitive ? await requestPanelCode() : undefined;
+    const leaseId = reuseLease ? heldLease.id : requiresLease ? await acquire() : input.controlLeaseId;
+    const post = (controlLeaseId: string | undefined) => {
+      if (clientSessionId !== csrfSessionId) throw new ApiError(t("会话已切换，请在当前会话重试"), 409, "CLIENT_SESSION_CHANGED");
+      return request<JsonObject>(`/api/sessions/${encodeURIComponent(logicalSessionId)}/commands`, {
+        method: "POST",
+        body: JSON.stringify({ ...input, controlLeaseId }),
+        ...(code ? { headers: { "x-panel-totp": code } } : {}),
+      });
+    };
+    let response;
+    try {
+      response = await post(leaseId);
+    } catch (error) {
+      // This exact rejection occurs before admission. Keep the same mutation ID.
+      if (!reuseLease || clientSessionId !== csrfSessionId || !(error instanceof ApiError) || error.code !== "CONTROL_LEASE_EXPIRED") throw error;
+      response = await post(await acquire());
     }
-    const response = await request<JsonObject>(`/api/sessions/${encodeURIComponent(logicalSessionId)}/commands`, {
-      method: "POST",
-      body: JSON.stringify(input),
-    });
-    return { command: mapCommandReceipt(response.command) };
+    const command = mapCommandReceipt(response.command);
+    if (!command.id) throw new ApiError(t("控制面返回了不完整的响应，请重试"), 502, "INVALID_RESPONSE");
+    return { command };
   },
   editQueuedTurn(logicalSessionId: string, queueItemId: string, queueVersion: number, prompt: string, clientMutationId: string) {
     return request<JsonObject>(`/api/sessions/${encodeURIComponent(logicalSessionId)}/queue/${encodeURIComponent(queueItemId)}`, { method: "PUT", body: JSON.stringify({ queueVersion, prompt, clientMutationId }) });
@@ -1129,7 +1543,7 @@ export const api = {
       { method: "DELETE" },
     );
   },
-  decideApproval(id: string, input: { decision: "accept" | "decline"; approvalVersion: number; actionHash: string }) {
+  decideApproval(id: string, input: { decision: "accept" | "decline"; approvalVersion: number; actionHash: string; appServerEpoch?: string }) {
     const approval = dashboardCache?.pendingApprovals.find((item) => item.id === id);
     return request<JsonObject>(`/api/approvals/${encodeURIComponent(id)}/decision`, {
       method: "POST",
@@ -1137,7 +1551,7 @@ export const api = {
         decision: input.decision === "accept" ? "approve" : "reject",
         approvalVersion: input.approvalVersion,
         actionHash: input.actionHash,
-        appServerEpoch: approval?.appServerEpoch,
+        appServerEpoch: input.appServerEpoch ?? approval?.appServerEpoch,
         scope: "once",
         clientMutationId: crypto.randomUUID(),
       }),
@@ -1206,26 +1620,29 @@ export function subscribeToFleet(
   onChange: (change?: { type: string; machine?: Machine; logicalSessionId?: string }) => void,
   onConnection: (connected: boolean) => void,
   onVolatile?: (update: VolatileUpdate) => void,
-): () => void {
+): (() => void) & { syncSubscriptions: () => void } {
   let socket: WebSocket | null = null;
   let stopped = false;
   let offline = navigator.onLine === false;
   let retry = 500;
+  let connectStartedAt = 0;
   let reconnectTimer: number | undefined;
   let connectTimer: number | undefined;
   let pongTimer: number | undefined;
   let pingTimer: number | undefined;
-  let subscriptionTimer: number | undefined;
   const subscribed = new Set<string>();
   const machineSnapshots = new Map<string, Record<string, unknown>>();
   let fleetVisible = document.visibilityState !== "hidden";
+
+  function isSocketClosed(current: WebSocket): boolean {
+    return current.readyState >= (WebSocket.CLOSING ?? 2);
+  }
 
   function clearSocketTimers() {
     window.clearTimeout(connectTimer);
     window.clearTimeout(pongTimer);
     window.clearInterval(pingTimer);
-    window.clearInterval(subscriptionTimer);
-    connectTimer = pongTimer = pingTimer = subscriptionTimer = undefined;
+    connectTimer = pongTimer = pingTimer = undefined;
   }
 
   function scheduleReconnect(immediate = false) {
@@ -1268,14 +1685,19 @@ export function subscribeToFleet(
     }
     for (const session of focused) {
       if (subscribed.has(session.id)) continue;
-      if (!send(current, { type: "subscribe", logicalSessionId: session.id, lastAppliedSeq: session.sessionSeq, projectionEpoch: session.projectionEpoch, notificationsOnly: true })) return;
+      if (!send(current, { type: "subscribe", logicalSessionId: session.id, lastAppliedSeq: session.sessionSeq, projectionEpoch: session.projectionEpoch, notificationsOnly: true, snapshot: "revision-v1" })) return;
       subscribed.add(session.id);
     }
   }
 
   function probe() {
     const current = socket;
-    if (!current || current.readyState !== WebSocket.OPEN || pongTimer !== undefined) return;
+    if (!current) return;
+    if (isSocketClosed(current)) {
+      disconnect(current, document.visibilityState !== "hidden");
+      return;
+    }
+    if (current.readyState !== WebSocket.OPEN || pongTimer !== undefined) return;
     // TCP can remain OPEN after VPN changes; require an application reply.
     pongTimer = window.setTimeout(() => disconnect(current, true), 10_000);
     send(current, { type: "ping" });
@@ -1291,6 +1713,7 @@ export function subscribeToFleet(
     try { current = new WebSocket(`${protocol}//${location.host}/ws/client?machineUpdates=delta-v1&visible=${fleetVisible}`); }
     catch { onConnection(false); scheduleReconnect(); return; }
     socket = current;
+    connectStartedAt = Date.now();
     connectTimer = window.setTimeout(() => disconnect(current), 10_000);
     current.addEventListener("open", () => {
       if (stopped || socket !== current) return;
@@ -1302,7 +1725,6 @@ export function subscribeToFleet(
       syncSubscriptions();
       if (socket !== current) return;
       onChange();
-      subscriptionTimer = window.setInterval(syncSubscriptions, 1_000);
       pingTimer = window.setInterval(probe, 25_000);
       probe();
     });
@@ -1349,6 +1771,18 @@ export function subscribeToFleet(
             if (document.visibilityState === "hidden") return;
             const id = string(message.logicalSessionId, string(record(message.event).logicalSessionId, string(record(message.session).logicalSessionId)));
             if (id && !subscribed.has(id)) return;
+            if (type === "snapshot" && id && typeof message.detailRevision === "string") {
+              const pending = activeDetailReads.get(id);
+              if (pending) {
+                const reconcile = (detail?: SessionDetail) => {
+                  if (!stopped && socket === current && subscribed.has(id) && document.visibilityState !== "hidden" && detail?.session.detailRevision !== message.detailRevision) onChange({ type, logicalSessionId: id });
+                };
+                void pending.then(reconcile, () => reconcile());
+                return;
+              }
+              const focused = typeof sessions === "function" ? sessions() : sessions;
+              if (focused.find(item => item.id === id)?.detailRevision === message.detailRevision) return;
+            }
             onChange({ type, logicalSessionId: id || undefined });
           }
         }
@@ -1361,37 +1795,68 @@ export function subscribeToFleet(
   }
 
   function resume() {
-    if (stopped || offline) return;
+    if (stopped) return;
+    // Mobile browsers (notably iOS Safari) can drop the "online" event while a
+    // tab is suspended across a sleep or Wi-Fi/cellular transition.
+    if (offline && navigator.onLine !== false) offline = false;
+    if (offline) return;
     syncSubscriptions();
     if (document.visibilityState === "hidden") return;
-    if (!socket) scheduleReconnect(true);
-    else probe();
+    if (!socket) {
+      scheduleReconnect(true);
+    } else if (isSocketClosed(socket)) {
+      disconnect(socket, true);
+    } else if (socket.readyState === WebSocket.OPEN) {
+      probe();
+    } else if (Date.now() - connectStartedAt >= 10_000) {
+      disconnect(socket, true);
+    }
+  }
+  function onNetworkReachable() {
+    if (stopped) return;
+    const wasOffline = offline;
+    offline = false;
+    if (document.visibilityState === "hidden") return;
+    if (socket && isSocketClosed(socket)) {
+      disconnect(socket, true);
+    } else if (!socket && (wasOffline || reconnectTimer === undefined)) {
+      scheduleReconnect(true);
+    }
   }
   function onOffline() {
     offline = true;
     window.clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
     if (socket) disconnect(socket);
     else onConnection(false);
   }
   function onOnline() { offline = false; resume(); }
+  networkReachableListeners.add(onNetworkReachable);
   window.addEventListener("online", onOnline);
   window.addEventListener("offline", onOffline);
   window.addEventListener("focus", resume);
+  window.addEventListener("pageshow", resume);
   document.addEventListener("visibilitychange", resume);
   if (offline) onConnection(false);
   else connect();
-  return () => {
+  function unsubscribe() {
     stopped = true;
+    networkReachableListeners.delete(onNetworkReachable);
     window.clearTimeout(reconnectTimer);
     clearSocketTimers();
     window.removeEventListener("online", onOnline);
     window.removeEventListener("offline", onOffline);
     window.removeEventListener("focus", resume);
+    window.removeEventListener("pageshow", resume);
     document.removeEventListener("visibilitychange", resume);
     const current = socket;
     socket = null;
     try { current?.close(); } catch { /* Cleanup never reconnects. */ }
-  };
+  }
+  return Object.assign(unsubscribe, { syncSubscriptions });
 }
 
 export interface AdminUser { id: string; email: string; platformAdmin: boolean; disabled: boolean; createdAt: string; lastLoginAt: string | null; machineCount: number }
+
+// Reuses authenticated requests and CSRF renewal for bounded binary upload chunks.
+export const fileTransferRequest = request;

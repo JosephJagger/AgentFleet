@@ -112,15 +112,13 @@ RUN tar -xzf /build/bwrap-validated.tar.gz -C /build/codex-smoke --no-same-owner
 
 RUN node /build/packaging/prepare-code-mode.mjs /build/release
 
-FROM ${BASE_IMAGE} AS previous-downloads
+# Merge into the pinned image's disposable build layer. Historical archives
+# stay in their original layer until the single copy into the clean runtime.
+FROM ${BASE_IMAGE} AS release-downloads
 USER root
-RUN mkdir -p /app/web/downloads
-
-FROM node:24-bookworm-slim AS release-downloads
-COPY --from=previous-downloads /app/web/downloads/ /build/downloads/
-COPY --from=local-agent-release /build/release/ /build/new-release/
-COPY packaging/merge-release-downloads.mjs /build/merge-release-downloads.mjs
-RUN node /build/merge-release-downloads.mjs /build/downloads /build/new-release
+RUN --mount=type=bind,from=local-agent-release,source=/build/release,target=/build/new-release,ro \
+    --mount=type=bind,source=packaging/merge-release-downloads.mjs,target=/build/merge-release-downloads.mjs,ro \
+    mkdir -p /app/web/downloads && node /build/merge-release-downloads.mjs /app/web/downloads /build/new-release
 
 FROM node:24-bookworm-slim AS runtime
 ARG AGENTFLEET_BUILD_SHA=unknown
@@ -141,7 +139,7 @@ COPY --from=control-plane-build --chown=agentfleet:agentfleet /build/apps/contro
 COPY --from=control-plane-deps --chown=agentfleet:agentfleet /build/apps/control-plane/node_modules ./control-plane/node_modules
 COPY --from=control-plane-build --chown=agentfleet:agentfleet /build/apps/control-plane/dist ./control-plane/dist
 COPY --from=web-build --chown=agentfleet:agentfleet /build/apps/web/dist ./web
-COPY --from=release-downloads --chown=agentfleet:agentfleet /build/downloads/ ./web/downloads/
+COPY --from=release-downloads --chown=agentfleet:agentfleet /app/web/downloads/ ./web/downloads/
 COPY --chown=agentfleet:agentfleet --chmod=0555 packaging/install.sh ./web/install
 COPY --chown=agentfleet:agentfleet --chmod=0555 packaging/install-macos.sh ./web/install-macos
 COPY --chown=agentfleet:agentfleet packaging/install.ps1 ./web/install.ps1

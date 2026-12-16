@@ -1,13 +1,20 @@
+import { Users } from "lucide-react";
+import { projectSessionBlockReason } from "./lib/project-availability";
+import { RouteLoadBoundary } from "./components/RouteLoadBoundary";
+import { CodexOperationsPanel } from "./components/CodexOperationsPanel";
+import { History as HistoryIcon } from "lucide-react";
+import {AntigravityControls,AntigravityShortcut} from './components/AntigravityControls';
+import {useAntigravityPreferences} from './lib/antigravity-preferences';
+import { FileAttachmentDraft } from "./components/FileAttachmentDraft";
+import { ProjectImagePolicy } from "./components/ProjectImagePolicy";
+import { DirectoryReminders } from "./components/DirectoryReminders";
+import type { DirectoryProject } from "./lib/types";
+import { ArchiveProvider } from "./components/PanelArchives";
 import { SearchMessageContext } from "./components/SearchMessageContext";
-import { GlobalSessionSearch } from './components/GlobalSessionSearch';
 import { TurnUsage } from "./components/TurnUsage";
 import { isWorktree, sessionLocation } from "./lib/project-tree";
-import {GrokNativePanel} from "./components/GrokNativePanel";
 import {ComposerCommandPalette,type CommandPaletteHandle} from "./components/ComposerCommandPalette";
-import {claudeComposerCommands,grokComposerCommands,cursorComposerCommands,parseComposerCommand,type ComposerCommand} from "./lib/composer-commands";
-import {CursorSettingsShortcut} from './components/CursorSettingsShortcut';
-import {CursorControls} from "./components/CursorControls";
-import {useCursorPreferences} from "./lib/cursor-preferences";
+import {antigravityComposerCommands,claudeComposerCommands,grokComposerCommands,parseComposerCommand,type ComposerCommand} from "./lib/composer-commands";
 import {sessionConnectionHint,useSessionSyncRefresh} from "./lib/session-connectivity";
 import { isAcpProvider, type ProviderId } from "./lib/provider-catalog";
 import { matchesRuntimeTarget, runtimeRollout } from "./lib/runtime-rollout";
@@ -19,16 +26,15 @@ import { BuzhoushanBroadcastControl, BuzhoushanBroadcastStatus } from "./compone
 import { displayName } from "./lib/display-name";
 import { useBuzhoushanDesktop } from "./lib/buzhoushan";
 import { useTheme } from "./lib/theme";
-import { BuzhoushanActivity } from "./components/BuzhoushanActivity";
-import { BuzhoushanScreensaver } from "./components/BuzhoushanScreensaver";
-import { RuntimeProgress } from "./components/RuntimeProgress";
+import { createProgressPolls } from "./lib/progress-poll";
+import { ProgressScope, RuntimeProgress } from "./components/RuntimeProgress";
 import { QueuedPromptEditor } from "./components/QueuedPromptEditor";
-import { PanelVoiceControl } from "./components/PanelVoiceControl";
+import { PanelVoiceLauncher as PanelVoiceControl } from "./components/PanelVoiceLauncher";
 import { UserMessage } from "./components/UserMessage";
-import { NativeVoicePanel } from "./components/NativeVoicePanel";
+import type { ComponentProps } from "react";
 import { parseOutputSchema } from "./lib/output-schema";
 import { CodexOutputPanel } from "./components/CodexOutputPanel";
-import { SessionWorkspace } from "./components/SessionWorkspace";
+import { SessionWorkspace, type WorkspaceShortcut } from "./components/SessionWorkspace";
 import { WorktreeFields, worktreeBranchError, worktreeBranchInput } from "./components/WorktreeFields";
 import { ProjectWorktrees } from "./components/ProjectWorktrees";
 import { startLaneSession } from "./lib/worktrees";
@@ -38,15 +44,14 @@ import { ClaudeControls } from "./components/ClaudeControls";
 import { GrokControls } from "./components/GrokControls";
 import { agentName } from "./lib/agent-provider";
 import { AgentPicker } from "./components/AgentPicker";
-import { AdminView } from "./components/AdminView";
-import { LoginPage } from "./components/LoginPage";
 import { writingAIErrorMessage } from "./lib/writing-assistance";
 import { WorldClocks } from "./components/WorldClocks";
 import { hasLiveTransport, onlineFirst } from "./lib/machine-order";
-import { MarkdownMessage } from "./components/MarkdownMessage";
-import { SessionActions } from "./components/SessionActions";
+import { MarkdownMessage, preloadMarkdownMessage } from "./components/LazyMessage";
+import { allowAssetPreload } from "./lib/panel-bootstrap";
+import { SessionActions, useSessionActionsVisited } from "./components/SessionActions";
 import { useMobileViewport } from "./lib/mobile-viewport";
-import { ATTACHMENT_ACCEPT, useFileDraft } from "./lib/file-drafts";
+import { ATTACHMENT_ACCEPT, createFileDraftStore, FileDraftContext, useFileDraft } from "./lib/file-drafts";
 import { RuntimeModeSelect } from "./components/RuntimeModeSelect";
 import { RuntimeSettingsShortcut } from "./components/RuntimeSettingsShortcut";
 import type { RuntimeSummary } from "./components/CodexSettingsPanel";
@@ -55,10 +60,8 @@ import { LanguageSwitcher } from "./components/LanguageSwitcher";
 import { ThemeEmblem, ThemeSwitcher } from "./components/ThemeSwitcher";
 import { wordSpace, count, t, locale, systemText, useLocale } from "./i18n";
 import { SessionConfiguration, type ConfigurationRequest } from "./components/SessionConfiguration";
-import { FleetStatus } from "./components/FleetStatus";
-import { SettingsView } from "./components/SettingsView";
-import { UsageView } from "./components/UsageView";
-import { ScheduledTasksView } from "./components/ScheduledTasksView";
+import { FavoriteAction } from "./components/SessionFavorite";
+import { FleetStatus, RelayState } from "./components/FleetStatus";
 import { NativeSessionDeletion } from "./components/NativeSessionDeletion";
 import {
   Activity,
@@ -98,6 +101,7 @@ import {
   Send,
   Search,
   Server,
+  Settings,
   Settings2,
   Share2,
   ShieldCheck,
@@ -109,24 +113,24 @@ import {
   UserRoundCheck,
   X,
 } from "lucide-react";
-import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, subscribeToFleet } from "./lib/api";
+import { FormEvent, ReactNode, createContext, lazy, memo, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { api, subscribeToFleet, versionAtLeast } from "./lib/api";
 import type { VolatileUpdate } from "./lib/api";
-import { PairMachineDialog } from "./components/PairMachineDialog";
 import { SessionRecovery } from "./components/SessionRecovery";
-import { OperationReceipts, commandPending } from "./components/OperationReceipts";
+import { OperationReceipts, commandPending, receiptStatus } from "./components/OperationReceipts";
 import { WorkspaceCatalog } from "./components/WorkspaceCatalog";
-import { HostsView } from "./components/HostsView";
+import { SessionOwnershipBadge } from "./components/SessionOwnershipBadge";
 import { DiscoveryStatus } from "./components/DiscoveryStatus";
 import { CodexSettingsPanel, type RuntimeChoice } from "./components/CodexSettingsPanel";
-import { PermissionPanel } from "./components/PermissionPanel";
+import { SessionPermissions } from "./components/PermissionPanel";
 import { CommandExecution } from "./components/CommandExecution";
 import { MessageImages } from "./components/MessageImages";
 import { GeneratedImage } from "./components/GeneratedImage";
 import { useImageDraft } from "./lib/image-drafts";
-import { timelineItems } from "./lib/timeline-items";
+import { conversationTimelineItems, createTimelineProjection, sendPreviewState, type SendPreview } from "./lib/timeline-items";
 import { pageItems } from "./lib/pagination";
-import { commandMutationId, mergeCommandReceipts, rememberCommandReceipt } from "./lib/command-mutation";
+import { commandMutationId, mergeCommandReceipts, mergePolledReceipts, rememberCommandReceipt } from "./lib/command-mutation";
+import { useTimelineWindow } from "./lib/timeline-window";
 import { ConversationViewport } from "./components/ConversationViewport";
 import { CodexInputCard } from "./components/CodexInputCard";
 import { NativeSessionActions, type NativeOperation } from "./components/NativeSessionActions";
@@ -143,7 +147,7 @@ import { useWritingMemory } from "./lib/writing-assistance";
 import { mergeWritingSuggestions, useChineseNLP } from "./lib/writing-nlp";
 import { CompletionSurface } from "./components/CompletionSurface";
 import { SessionWritingPreferencesPanel } from "./components/WritingPreferencesPanel";
-import { applyPromptCompletion, pluginCompletions, promptCompletions, type PromptCompletion } from "./lib/prompt-completions";
+import type { PromptCompletion } from "./lib/prompt-completions";
 import { routeFromPath, routePath, type AppRoute, type View } from "./lib/navigation";
 import type {
   Approval,
@@ -158,6 +162,32 @@ import type {
   TimelineEvent,
 } from "./lib/types";
 import { ApiError } from "./lib/types";
+
+let cachedCompletions: typeof import("./lib/prompt-completions") | undefined;
+const LoginPage = lazy(async () => {
+  const [module] = await Promise.all([import("./components/LoginPage"), import("virtual:login-base.css")]);
+  return { default: module.LoginPage };
+});
+const CreateProjectDialog = lazy(() => import("./components/CreateProjectDialog").then(module => ({ default: module.CreateProjectDialog })));
+const GlobalSessionSearch = lazy(() => import("./components/GlobalSessionSearch").then(module => ({default: module.GlobalSessionSearch})));
+const PairMachineDialog = lazy(() => import("./components/PairMachineDialog").then(module => ({default: module.PairMachineDialog})));
+const GrokNativePanel = lazy(() => import("./components/GrokNativePanel").then(module => ({ default: module.GrokNativePanel })));
+const BuzhoushanActivity = lazy(() => import("./components/BuzhoushanActivity").then(module => ({ default: module.BuzhoushanActivity })));
+const BuzhoushanScreensaver = lazy(() => import("./components/BuzhoushanScreensaver").then(module => ({default: module.BuzhoushanScreensaver})));
+const NativeVoice = lazy(() => import("./components/NativeVoicePanel").then(m => ({default:m.NativeVoicePanel})));
+function NativeVoicePanel(props: ComponentProps<typeof NativeVoice>) {
+  const visited = useSessionActionsVisited();
+  return visited ? <RouteLoadBoundary><Suspense fallback={null}><NativeVoice {...props}/></Suspense></RouteLoadBoundary> : null;
+}
+const HandoffContext = createContext<((body: string) => void) | undefined>(undefined);
+const SessionHandoffDialog = lazy(() => import("./components/SessionHandoff").then(module => ({ default: module.SessionHandoffDialog })));
+const SwarmBoard = lazy(() => import("./components/SwarmBoard").then(module => ({ default: module.SwarmBoard })));
+const ConclusionTimeline = lazy(() => import("./components/ConclusionTimeline").then(module => ({ default: module.ConclusionTimeline })));
+const AdminView = lazy(() => import("./components/AdminView").then(module => ({ default: module.AdminView })));
+const SettingsView = lazy(() => import("./components/SettingsView").then(module => ({ default: module.SettingsView })));
+const UsageView = lazy(() => import("./components/UsageView").then(module => ({ default: module.UsageView })));
+const ScheduledTasksView = lazy(() => import("./components/ScheduledTasksView").then(module => ({ default: module.ScheduledTasksView })));
+const HostsView = lazy(() => import("./components/HostsView").then(module => ({ default: module.HostsView })));
 
 type Toast = { id: string; tone: "info" | "success" | "danger"; message: string };
 const PROJECTS_PER_PAGE = 8;
@@ -298,6 +328,7 @@ export function MachineRail({ machines, sessions, connected, selectedId, onSelec
           <div className="eyebrow">{t("已连接的设备")}</div>
           <h2>{t("我的主机")}</h2>
         </div>
+        <RelayState connected={connected}/>
         <IconButton label={t("配对新主机")} onClick={onPair}><Plus size={17} /></IconButton>
       </div>
       {desktop && edges.overflow && <button className="buzhou-host-scroll" type="button" aria-label={t("向左查看更多主机")} disabled={edges.start} onClick={()=>scrollHosts(-1)}>‹</button>}
@@ -317,13 +348,14 @@ export function MachineRail({ machines, sessions, connected, selectedId, onSelec
               type="button"
               key={machine.id}
               className={`machine-link${selectedId === machine.id ? " machine-link--active" : ""}`}
+              title={displayName(machine.name)}
               aria-pressed={selectedId === machine.id}
               onClick={() => onSelect(machine.id)}
             >
               <span className={`rail-node${transportConnected ? " rail-node--live" : ""}${live && (machine.capacity === "busy" || machine.capacity === "saturated") ? " rail-node--running" : ""}`}><Server size={15} /></span>
               <span className="machine-link__copy">
                 <strong>{displayName(machine.name)}</strong>
-                <small>{live ? machine.maintenance ? t("维护中 · 等待安全重启") : machine.capacity === "busy" || machine.capacity === "saturated" ? t("正在执行") : t("在线可用") : machine.reachability === "reconciling" ? t("正在同步") : machine.reachability === "reconnecting" ? t("正在重连") : t("不可达 · {0}", timeAgo(machine.lastSeenAt))}</small>
+                <small>{live ? machine.maintenance ? t("维护中 · 等待安全重启") : machine.capacity === "busy" || machine.capacity === "saturated" ? t("正在执行") : t("在线可用") : machine.reachability === "connecting" ? t("正在初始化") : machine.reachability === "reconciling" ? t("正在同步") : machine.reachability === "reconnecting" ? t("正在重连") : t("不可达 · {0}", timeAgo(machine.lastSeenAt))}</small>
               </span>
               {warning ? <AlertTriangle className="machine-warning" size={15} /> : <StatusDot tone={transportConnected ? "live" : "muted"} pulse={live && (machine.capacity === "busy" || machine.capacity === "saturated")} />}
             </button>
@@ -409,7 +441,9 @@ export function CompatibilityProfileCard({ machine, profile }: { machine: Machin
   );
 }
 
-export function MachineSummaryHeader({ machine, onAliasChange, provider = "codex", onProviderChange }: {
+export function MachineSummaryHeader({ machine, onAliasChange, onConfigure, provider = "codex", onProviderChange, showUsage = true }: {
+  showUsage?: boolean;
+  onConfigure?: () => void;
   machine: Machine;
   onAliasChange: (alias: string | null) => Promise<void>;
   provider?: ProviderId;
@@ -447,28 +481,31 @@ export function MachineSummaryHeader({ machine, onAliasChange, provider = "codex
           </form>
         ) : (
           <div className="machine-name-line">
-            <h1>{displayName(machine.name)}</h1>
+            <h1 title={displayName(machine.name)}>{displayName(machine.name)}</h1>
             <IconButton label={t("修改主机显示名称")} onClick={() => setEditing(true)}><Pencil size={14} /></IconButton>
-            {onProviderChange && <AgentPicker value={provider} claudeInstalled={machine.agentRuntimes?.claude?.installed === true} runtimes={machine.agentRuntimes} onChange={onProviderChange} />}
+            {onProviderChange && <AgentPicker value={provider} claudeInstalled={machine.agentRuntimes?.claude?.installed === true} runtimes={machine.agentRuntimes} allowInstalledCatalogs onChange={onProviderChange} />}
+            {onConfigure && <IconButton label={t("主机设置")} onClick={onConfigure}><Settings size={17} /></IconButton>}
           </div>
         )}
         {machine.displayAlias && <span className="machine-hostname">hostname · {displayName(machine.hostname)}</span>}
       </div>
       <div className="machine-summary__actions">
-        <UsageButton scope="machine" id={machine.id} provider={provider}/>
-        <div className="machine-summary__facts"><span><GitBranch size={14} />{count(machine.discovery?.discoveredProjects ?? machine.projects.length, "个项目")} </span><span>{machine.reachability === "live" ? t("在线") : machine.reachability === "reconciling" ? t("正在同步") : machine.reachability === "reconnecting" ? t("正在重连") : t("等待连接")}</span></div>
+        {showUsage && <UsageButton scope="machine" id={machine.id} provider={provider}/>}
+        <div className="machine-summary__facts"><span><GitBranch size={14} />{count(machine.discovery?.discoveredProjects ?? machine.projects.length, "个项目")} </span><span>{machine.reachability === "live" ? t("在线") : machine.reachability === "connecting" ? t("正在初始化") : machine.reachability === "reconciling" ? t("正在同步") : machine.reachability === "reconnecting" ? t("正在重连") : t("等待连接")}</span></div>
       </div>
     </section>
   );
 }
 
 
-function StatePill({ session }: { session: FleetSession }) {
+function StatePill({ session, machine }: { session: FleetSession; machine?: Machine | undefined }) {
   const { state } = session;
   if (state.unknownFreeze) return <span className="state-pill state-pill--danger"><AlertTriangle size={13} />{t("结果待核验")}</span>;
   if (state.waitReason === "approval") return <span className="state-pill state-pill--warning"><KeyRound size={13} />{t("等待确认")}</span>;
   if (state.waitReason === "user_input") return <span className="state-pill state-pill--warning"><MessageSquareText size={13} />{t("等待回答")}</span>;
   if (state.currentTurn === "in_progress") return <span className="state-pill state-pill--live"><Activity size={13} />{t("执行中")}</span>;
+  if (machine?.reachability === "connecting") return <span className="state-pill">{t("正在初始化")}</span>;
+  if (machine?.reachability === "reconciling" && state.reachability === "unreachable") return <span className="state-pill">{t("正在同步")}</span>;
   if (state.reachability === "unreachable") return <span className="state-pill"><Unplug size={13} />{t("主机不可达")}</span>;
   if (state.threadRuntime === "idle") return <span className="state-pill"><CircleDot size={13} />{t("空闲")}</span>;
   return <span className="state-pill">{{ none: t("尚未开始"), in_progress: t("执行中"), completed: t("已完成"), interrupted: t("已停止"), failed: t("未完成"), unknown: t("状态待确认") }[state.currentTurn]}</span>;
@@ -566,7 +603,7 @@ export function SessionList({ sessions, projects, selectedId, machineId, onSelec
                         <span className="session-time">{timeAgo(session.lastActivityAt)}</span>
                       </div>
                       <div className="session-row__meta"><span>{displayName(session.machineName)}</span><span>·</span><span className="mono">{shortId(session.nativeThreadId)}</span></div>
-                      <div className="session-row__bottom"><StatePill session={session} /><span className={`history-mark history-mark--${session.state.history}`}>{session.state.history.replace("_", " ")}</span></div>
+                      <div className="session-row__bottom"><StatePill session={session} /><span className={`history-mark history-mark--${session.state.history}`}>{session.state.history.replace("_", " ")}</span><SessionOwnershipBadge ownership={session.state.ownership} /></div>
                       <ChevronRight className="row-chevron" size={17} />
                     </button>
                   ))}
@@ -602,29 +639,64 @@ function EventIcon({ event }: { event: TimelineEvent }) {
   return <Activity size={15} />;
 }
 
-export function Timeline({ events, sessionId, provider, targetEventId }: { events: TimelineEvent[]; sessionId: string; provider?: string; targetEventId?: string }) {
+export const Timeline = memo(function Timeline({ events, sessionId, provider, targetEventId, deferOlder = false }: {
+  events: TimelineEvent[]; sessionId: string; provider?: string; targetEventId?: string; deferOlder?: boolean;
+}) {
+  const language = useLocale();
+  const clock = useMemo(() => new Intl.DateTimeFormat(language, { hour: "2-digit", minute: "2-digit" }), [language]);
   if (events.length === 0) return <div className="timeline-empty"><Clock3 size={19} />{t("发送消息后，{0} 的回复和操作进度会显示在这里。", agentName(provider))}</div>;
-  return (
-    <div className="timeline">
-      {events.map((event) => (
-        <article className={`timeline-event timeline-event--${event.actor ?? "system"}`} key={event.id} data-search-hit={event.id === targetEventId || undefined} data-scroll-anchor={event.id}>
-          <span className="timeline-event__node"><EventIcon event={event} /></span>
-          <div className="timeline-event__head">
-            <strong>{displayName((event.title === "Codex" ? agentName(provider) : systemText(event.title?.replace(/^Codex/, agentName(provider)))) || (event.actor === "user" ? t("你") : event.actor === "agent" ? agentName(provider) : event.type))}</strong>
-            <time>{new Date(event.occurredAt).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" })}</time>
-            {event.type === "turn.completed" && <TurnUsage tokens={event.turnTokens} cacheHitRate={event.turnCacheHitRate} />}
-          </div>
-          {event.payloadState === "deleted" ? <p className="deleted-copy">{t("正文已按保留策略删除")}</p> : event.itemType === "imageGeneration" ? <GeneratedImage event={event} /> : event.body ? event.actor === "agent" ? <MarkdownMessage body={event.body} sessionId={sessionId} /> : event.actor === "user" ? <UserMessage body={event.body} /> : <p>{event.body}</p> : null}
-          {event.payloadState !== "deleted" && event.itemType !== "imageGeneration" && Boolean(event.images?.length) && <MessageImages images={event.images!} />}
-          {event.payloadState !== "deleted" && <CommandExecution command={event.command} output={event.output} />}
-          {event.diff && <div className="diff-summary"><FileDiff size={14} />{count(event.diff.files, "个文件")} <b>+{event.diff.additions}</b> <i>−{event.diff.deletions}</i></div>}
-        </article>
-      ))}
-    </div>
-  );
-}
+  return <div className="timeline">{events.map((event, index) => <TimelineRow key={event.id}
+    event={event} sessionId={sessionId} provider={provider} clock={clock} target={event.id === targetEventId}
+    defer={deferOlder && !targetEventId && index < events.length - 40} />)}</div>;
+});
 
-export function ApprovalCard({ approval, provider, onDecide, busy }: { approval: Approval; provider?: string; onDecide: (decision: "accept" | "decline") => void; busy: boolean }) {
+const TimelineRow = memo(function TimelineRow({ event, sessionId, provider, clock, target, defer }: {
+  event: TimelineEvent; sessionId: string; provider?: string; clock: Intl.DateTimeFormat; target: boolean; defer: boolean;
+}) {
+  const handoff = useContext(HandoffContext);
+  const windowed = useTimelineWindow(defer && !event.diagnosticGroup && event.payloadState !== "deleted" &&
+    !event.images?.length && event.itemType !== "imageGeneration" && !event.type.endsWith(".delta") &&
+    Boolean((event.actor === "agent" && event.body) || event.command || event.output));
+  const className = `timeline-event timeline-event--${event.actor ?? "system"}`;
+  if (windowed.height !== undefined) return <article ref={windowed.ref} className={className} data-scroll-anchor={event.id}
+    data-windowed="" style={{ height: windowed.height, boxSizing: "border-box", overflow: "clip" }}>
+    <span className="timeline-window-text">{event.title} {event.body} {event.command} {event.output}</span>
+  </article>;
+  const timestamp = Date.parse(event.occurredAt);
+  const time = Number.isFinite(timestamp) ? clock.format(timestamp) : "";
+  const group = event.diagnosticGroup;
+  if (group) return <article className="timeline-event timeline-event--system" data-scroll-anchor={event.id}
+    data-diagnostic-first={event.sessionSeq} data-diagnostic-last={group.lastSeq}>
+    <span className="timeline-event__node"><EventIcon event={event} /></span>
+    <details className="timeline-diagnostics">
+      <summary><strong>{event.title} ({(group.lines.length + group.unreported).toLocaleString(locale())})</strong><time>{time}</time></summary>
+      <ul>{group.lines.map((line, index) => <li key={index}>{line}</li>)}
+        {group.unreported > 0 && <li>{t("未记录")} ({group.unreported.toLocaleString(locale())})</li>}
+      </ul>
+    </details>
+  </article>;
+  const deleted = event.payloadState === "deleted";
+  const generatedImage = event.itemType === "imageGeneration";
+  const markdown = !deleted && !generatedImage && event.actor === "agent" && event.body;
+  return <article ref={windowed.ref} onClickCapture={windowed.retainControls} className={className} data-search-hit={target || undefined} data-scroll-anchor={event.id}>
+    <span className="timeline-event__node"><EventIcon event={event} /></span>
+    <div className="timeline-event__head">
+      <strong>{displayName((event.title === "Codex" ? agentName(provider) : systemText(event.title?.replace(/^Codex/, agentName(provider)))) || (event.actor === "user" ? t("你") : event.actor === "agent" ? agentName(provider) : event.type))}</strong>
+      {event.localSendStatus && <small role="status">{event.localSendStatus}</small>}
+      <time>{time}</time>
+      {handoff && markdown && event.itemType === "agentMessage" && <button type="button" className="icon-button handoff-trigger" aria-label={t("转交任务")} title={t("转交给其他智能体会话")} onClick={() => handoff(event.body!)}><Send size={14} /></button>}
+      {event.type === "turn.completed" && <TurnUsage tokens={event.turnTokens} cacheHitRate={event.turnCacheHitRate} />}
+    </div>
+    {deleted ? <p className="deleted-copy">{t("正文已按保留策略删除")}</p> : generatedImage ? <GeneratedImage event={event} /> : markdown ?
+      <div className={defer && typeof IntersectionObserver === "undefined" ? "timeline-deferred-body" : undefined}><MarkdownMessage body={markdown} sessionId={sessionId} streaming={event.type === "agent_message.delta"} /></div>
+      : event.body ? event.actor === "user" ? <UserMessage body={event.body} /> : <p>{event.body}</p> : null}
+    {!deleted && !generatedImage && Boolean(event.images?.length) && <MessageImages images={event.images!} />}
+    {!deleted && (event.command || event.output) && <div className={defer && typeof IntersectionObserver === "undefined" ? "timeline-deferred-body" : undefined}><CommandExecution command={event.command} output={event.output} /></div>}
+    {event.diff && <div className="diff-summary"><FileDiff size={14} />{count(event.diff.files, "个文件")} <b>+{event.diff.additions}</b> <i>−{event.diff.deletions}</i></div>}
+  </article>;
+});
+
+export function ApprovalCard({ approval, provider, onDecide, busy, delayed }: { delayed?:boolean; approval: Approval; provider?: string; onDecide: (decision: "accept" | "decline") => void; busy: boolean }) {
   return (
     <section className={`approval-card approval-card--${approval.risk}`}>
       <div className="approval-card__head">
@@ -647,24 +719,25 @@ export function ApprovalCard({ approval, provider, onDecide, busy }: { approval:
         <button className="button button--danger-quiet" type="button" disabled={busy} onClick={() => onDecide("decline")}><X size={16} />{approval.planExit ? t("暂不执行，继续计划") : t("拒绝")}</button>
         <button className="button button--primary" type="button" disabled={busy} onClick={() => onDecide("accept")}><Check size={16} />{approval.planExit ? t("批准计划并开始执行") : approval.grantScope === "turn" ? t("仅本轮允许") : t("仅本次允许")}</button>
       </div>
-      <p className="approval-foot">{approval.planExit ? t("这是开始执行计划的授权，不是单次工具放行；后续工具仍受本轮权限和原生规则约束。") : t("只允许本次请求，不会保存长期放行规则。需要持续联网或部署，可在主机、项目或会话的执行权限中配置。")}</p>
+      <p className="approval-foot">{delayed?t("此工具审批等待 5 秒后自动允许一次"):approval.planExit ? t("这是开始执行计划的授权，不是单次工具放行；后续工具仍受本轮权限和原生规则约束。") : t("只允许本次请求，不会保存长期放行规则。需要持续联网或部署，可在主机、项目或会话的执行权限中配置。")}</p>
     </section>
   );
 }
 
 type TurnAdditions = {
   outputSchema?: Record<string, unknown>;
-  attachments?: Array<{ name: string; relativePath: string; mimeType: string; data: string }>;
+  attachmentRefs?: string[];
   references?: Array<{ id: string; version: string }>;
   plugins?: Array<{ pluginId: string; pluginName: string }>;
   goal?: string;
 };
 
-export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLatest, machine, onOpenSession, detail, loading, onBrowseSessions, catalogExpanded, draftOwner, referenceCandidates = [], onLoadHistory, historyLoading, onRefresh, onClaim, onReleaseManagement,  onSend, onQueue, onSteer, onCancelQueued, onCancel, onApproval, onClose, onNewSession, onSchedule }: { machine?: Machine; onOpenSession?: (id: string) => void;
+export function SessionInspector({ onOpenSwarm, onOpenConclusions, onSearchSessions, searchVisit = 0, searchEventId, onReturnToLatest, machine, onOpenSession, detail, sendPreview, loading, onBrowseSessions, catalogExpanded, draftOwner, referenceCandidates = [], onLoadHistory, historyLoading, onRefresh, onClaim, onReleaseManagement,  onSend, onQueue, onSteer, onCancelQueued, onCancel, onApproval, onClose, onNewSession, onSchedule }: { onOpenSwarm?: (id:string)=>void; onOpenConclusions?: (id:string)=>void; onSearchSessions?: (query: string) => void; machine?: Machine; onOpenSession?: (id: string) => void;
   searchVisit?: number;
   searchEventId?: string;
   onReturnToLatest?: () => void;
   detail?: SessionDetail;
+  sendPreview?: SendPreview;
   loading: boolean;
   draftOwner?: string;
   referenceCandidates?: FleetSession[];
@@ -690,9 +763,10 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
   useSessionSyncRefresh(detail,onRefresh);
   const [voiceActive, setVoiceActive] = useState(false);
   const [prompt, setPrompt] = useSessionDraft(draftOwner ?? "preview", detail?.session.id);
-  const writingSettings = useCompletionPreferences(draftOwner ?? "preview", detail?.session.id);
+  const [completionFocused, setCompletionFocused] = useState(false);
+  const writingSettings = useCompletionPreferences(draftOwner ?? "preview", detail?.session.id, Boolean(detail));
   const [completionPreferences] = writingSettings;
-  const writingMemory = useWritingMemory(draftOwner ?? "preview", detail?.session.id, detail?.events.at(-1)?.id);
+  const writingMemory = useWritingMemory(draftOwner ?? "preview", completionFocused ? detail?.session.id : undefined, detail?.events.at(-1)?.id);
   const [aiResult, setAIResult] = useState<{session:string;draft:string;suggestions:string[]}>();
   const [aiBusy, setAIBusy] = useState(false);
   const [aiMessage, setAIMessage] = useState("");
@@ -795,16 +869,25 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
   }
 
   const [configuration, setConfiguration] = useState<ConfigurationRequest>();
+  const [workspaceShortcut, setWorkspaceShortcut] = useState<WorkspaceShortcut & { sessionId: string }>();
+  const goalInput = useRef<HTMLInputElement>(null);
   const [runtimeChoice, setRuntimeChoice] = useState<RuntimeChoice>();
   const claudePrefs=useClaudePreferences(detail?.session.provider === "claude" ? detail.session.id : undefined,detail?.session.sessionSeq);
   const grokPrefs=useGrokPreferences(detail?.session.provider === "grok" ? detail.session.id : undefined, detail?.session.sessionSeq);
-  const cursorPrefs=useCursorPreferences(detail?.session.provider === "cursor" ? detail.session.id : undefined,detail?.session.sessionSeq);
+  const antigravityRuntime=machine?.agentRuntimes?.antigravity;
+  const antigravityPrefs=useAntigravityPreferences((detail?.session.provider === "antigravity"||detail?.session.provider === "devin") ? detail.session.id : undefined,detail?.session.sessionSeq,detail?.session.provider=== "devin"?"devin":"antigravity",detail?.session.provider==="antigravity" && !detail.session.nativeThreadId && (antigravityRuntime?.modelCatalogReadAt ?? antigravityRuntime?.capabilities.models === true));
   const claudePlan=claudePrefs.settings.mode === "plan";
   const [claudeSettingsOpen,setClaudeSettingsOpen]=useState(0);
   const [grokSettingsOpen,setGrokSettingsOpen]=useState(0);
   const [modeSettingsRevision, setModeSettingsRevision] = useState(0);
   const [runtimeSummary, setRuntimeSummary] = useState<RuntimeSummary>();
   const [commandMessage, setCommandMessage] = useState("");
+  const [handoff, setHandoff] = useState<{ sessionId: string; body: string }>();
+  const sourceSessionId = detail?.session.id;
+  const openHandoff = useCallback((body: string) => {
+    if (sourceSessionId) setHandoff({ sessionId: sourceSessionId, body });
+  }, [sourceSessionId]);
+  useEffect(() => { setHandoff(current => current?.sessionId === sourceSessionId ? current : undefined); }, [sourceSessionId]);
   const [rawView, setRawView] = useState(false);
   const [nativeRequest, setNativeRequest] = useState<{ sessionId: string; action: NativeOperation; args: string; nonce: number }>();
   const [inspectionRequest, setInspectionRequest] = useState<{ sessionId: string; section: string; nonce: number }>();
@@ -825,7 +908,6 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
   const [completionCaret, setCompletionCaret] = useState(0);
   const [activeCompletion, setActiveCompletion] = useState(0);
   const [dismissedCompletion, setDismissedCompletion] = useState("");
-  const [completionFocused, setCompletionFocused] = useState(false);
   const [composingPrompt, setComposingPrompt] = useState(false);
   const [completionSelectionEnd, setCompletionSelectionEnd] = useState(0);
   const closeAddMenu = () => {
@@ -838,12 +920,20 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
   const completionKey = `${prompt}\u0000${completionCaret}`;
   const completionVisible = !loading && !busy && completionFocused && !composingPrompt && completionSelectionEnd === completionCaret && dismissedCompletion !== completionKey;
   const chineseSuggestions = useChineseNLP(draftOwner ?? "preview", detail?.session.id, prompt, completionVisible && completionCaret === prompt.length && completionPreferences.suggestions && completionPreferences.nlp);
+  const [completionEngine, setCompletionEngine] = useState(() => cachedCompletions);
+  useEffect(() => {
+    if (!completionFocused || completionEngine) return;
+    let mounted = true;
+    void import("./lib/prompt-completions").then(engine => { cachedCompletions = engine; if (mounted) setCompletionEngine(engine); }).catch(() => {});
+    return () => { mounted = false; };
+  }, [completionFocused, completionEngine]);
   const completions = useMemo(() => {
-    if (!completionVisible) return [];
+    if (!completionVisible || !completionEngine) return [];
+    const { pluginCompletions, promptCompletions } = completionEngine;
     const plugins = pluginCompletions(prompt, completionCaret, detail?.session.plugins, selectedPlugins);
     if (plugins) return plugins;
     return mergeWritingSuggestions(promptCompletions(prompt, completionCaret, 10, writingMemory.value?.entries).filter(item => item.kind === "term" ? completionPreferences.terms : completionPreferences.suggestions), chineseSuggestions);
-  }, [completionVisible, completionCaret, prompt, completionPreferences.terms, completionPreferences.suggestions, writingMemory.value, chineseSuggestions, detail?.session.plugins, selectedPlugins]);
+  }, [completionEngine, completionVisible, completionCaret, prompt, completionPreferences.terms, completionPreferences.suggestions, writingMemory.value, chineseSuggestions, detail?.session.plugins, selectedPlugins]);
   useAutoSizeTextarea(textArea, prompt, `${detail?.session.id ?? ""}:${loading}`);
   const lastSessionId = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -852,6 +942,7 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
     lastSessionId.current = nextId;
     setConfiguration(undefined); setReleaseConfirming(false); setRawView(false); setCommandMessage(""); setSelectedPlugins([]); setClaudeSettingsOpen(0); setGrokSettingsOpen(0);
   }, [detail?.session.id, draftOwner]);
+  useEffect(() => { setWorkspaceShortcut(undefined); }, [detail?.session.id]);
   useEffect(() => { setActiveCompletion(0); }, [completionKey, completionPreferences.terms, completionPreferences.suggestions]);
   useEffect(() => { setActiveCompletion(current => Math.min(current, Math.max(0, completions.length - 1))); }, [completions.length]);
   useEffect(() => { setCompletionFocused(false); setComposingPrompt(false); setCompletionCaret(0); setCompletionSelectionEnd(0); }, [detail?.session.id, draftOwner, loading]);
@@ -872,7 +963,8 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
   function acceptCompletion(completion: PromptCompletion) {
     if (completion.memoryId && detail) void api.acceptWritingEntry(detail.session.id, completion.memoryId).catch(() => undefined);
     if (completion.plugin) setSelectedPlugins(current => current.some(item => item.pluginId === completion.plugin!.pluginId) ? current : [...current, completion.plugin!]);
-    const next = applyPromptCompletion(prompt, completion);
+    if (!completionEngine) return;
+    const next = completionEngine.applyPromptCompletion(prompt, completion);
     setPrompt(next.value);
     setCompletionCaret(next.caret);
     setCompletionSelectionEnd(next.caret);
@@ -888,14 +980,32 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
 
   // Typing and command-receipt updates do not change the conversation projection.
   const rawEvents = useMemo(() => rawView ? (detail?.events ?? []).filter(event => event.payloadState !== "deleted" && event.body) : [], [detail?.events, rawView]);
-  const projectedEvents = useMemo(() => timelineItems(detail?.events ?? []), [detail?.events]);
-  const conversationEvents = useMemo(() => projectedEvents.filter(isConversationEvent), [projectedEvents]);
+  const language = locale();
+  const projectTimeline = useMemo(() => createTimelineProjection(conversationTimelineItems), [detail?.session.id, language]);
+  const projectedEvents = useMemo(() => projectTimeline(detail?.events ?? []), [projectTimeline, detail?.events]);
+  const previewSeq = detail?.session.sessionSeq;
+  const previewState = useMemo(() => sendPreview && detail ? sendPreviewState(sendPreview, detail) : undefined, [sendPreview, detail]);
+  const visibleEvents = useMemo(() => {
+    if (!sendPreview || !previewState || previewState.resolved || previewSeq === undefined) return projectedEvents;
+    return [...projectedEvents, {
+      id: `local-send-${sendPreview.mutationId}`,
+      sessionSeq: previewSeq,
+      type: "local.user.send",
+      itemType: "userMessage",
+      actor: "user",
+      body: sendPreview.prompt,
+      occurredAt: sendPreview.occurredAt,
+      localSendStatus: previewState.receipt ? receiptStatus(previewState.receipt).label : t("正在发送"),
+    } satisfies TimelineEvent];
+  }, [projectedEvents, sendPreview, previewState, previewSeq, language]);
+  const conversationEvents = useMemo(() => visibleEvents.filter(isConversationEvent), [visibleEvents]);
 
   if (loading && (!buzhouDesktop || !detail)) return <aside className="inspector inspector--loading"><IconButton label={t("关闭会话详情")} className="inspector-back" onClick={onClose}><ChevronLeft size={22} /></IconButton><LoaderCircle className="spin" size={22} /><span>{t("正在读取会话")}</span></aside>;
   if (!detail) return <aside className="inspector inspector--empty"><MonitorDot size={27} /><h2>{onBrowseSessions ? <button type="button" className="buzhou-empty-select" aria-expanded={catalogExpanded} aria-controls="workbench-catalog" onClick={onBrowseSessions}>{t("选择一个会话")}</button> : t("选择一个会话")}</h2><p>{t("打开已有会话，或新建会话开始。")}</p></aside>;
 
   const { session, approval } = detail;
-  const visibleEvents = projectedEvents;
+  const waitingForChoice = (session.provider ?? "codex") === "codex" && approval?.type === "user_input" &&
+    approval.status === "pending";
   const lease = session.controlLease;
   const managed = session.state.ownership === "agentfleet_owned";
   const pendingCommand = (detail.commands ?? []).some(commandPending);
@@ -907,23 +1017,39 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
   const hasActiveTurn = Boolean(session.activeTurnId);
   const canSend = !hasActiveTurn && !pendingCommand && (session.actions?.start?.allowed ?? Boolean(detail.writable && (!lease || lease.isMine) && session.state.threadRuntime === "idle" && !session.state.unknownFreeze));
   const canCancel = !pendingCommand && (session.actions?.cancel?.allowed ?? Boolean(detail.writable && (!lease || lease.isMine) && session.state.currentTurn === "in_progress" && session.activeTurnId));
-  const supportsSteer = (session.provider ?? "codex") === "codex" || session.actions?.steer?.allowed === true;
+  // The command endpoint can wait for a routine sync, then validate the original turn.
+  const waitingForTurnSync = managed && !needsRecovery && !machine?.maintenance &&
+    session.state.reachability === "reconciling" && (detail.runtimeSyncUntil ?? 0) > Date.now() &&
+    detail.writeBlockedReason === t("等待主机恢复在线并完成对账") && session.state.currentTurn === "in_progress" && hasActiveTurn;
+  const mayWaitForSync = (action: "queue" | "steer") => waitingForTurnSync &&
+    ["MACHINE_OFFLINE", "SESSION_RECONCILING"].includes(session.actions?.[action]?.reasonCode ?? "");
+  const queueAfterSync = mayWaitForSync("queue");
+  const steerAfterSync = mayWaitForSync("steer");
+  const supportsSteer = (session.provider ?? "codex") === "codex" || session.actions?.steer?.allowed === true || steerAfterSync;
   const canQueueOrSteer = session.actions?.queue?.reasonCode !== "MACHINE_DRAINING" && Boolean(detail.writable && session.state.reachability === "live" && session.state.currentTurn === "in_progress" && session.activeTurnId);
   const connectionHint = sessionConnectionHint(detail);
-  const composerHint = connectionHint && (!detail.writeBlockedReason || detail.writeBlockedReason === t("等待主机恢复在线并完成对账")) ? connectionHint : detail.writeBlockedReason;
-  const slashCommand = (session.provider ?? "codex") === "codex" ? parseCodexCommand(prompt) : undefined;
+  const composerHint = (queueAfterSync || steerAfterSync) ? t("提交后等待同步，轮次变化时保留草稿") : connectionHint && (!detail.writeBlockedReason || detail.writeBlockedReason === t("等待主机恢复在线并完成对账")) ? connectionHint : detail.writeBlockedReason;
+  const provider = session.provider ?? "codex";
+  const worktree = Boolean(session.projectPath && session.projectRepoRoot && session.projectPath !== session.projectRepoRoot);
+  const slashCommand = parseComposerCommand(prompt) ?? parseCodexCommand(prompt);
+  const manageUnavailable = session.actions?.manage?.allowed ? undefined : session.actions?.manage?.message ?? t("当前会话无法使用项目工具");
+  const diffUnavailable = worktree
+    ? session.state.reachability === "live" ? undefined : t("等待主机恢复在线并完成对账")
+    : manageUnavailable;
   let outputSchema: Record<string, unknown> | undefined;
   let outputSchemaError = false;
   if ((session.provider ?? "codex") === "codex" && outputSchemaDraft.trim()) { try { outputSchema = parseOutputSchema(JSON.parse(outputSchemaDraft)); } catch { outputSchemaError = true; } }
-  const additions: TurnAdditions | undefined = fileDraft.files.length || selectedPlugins.length || goal.trim() || referenceCards.length || outputSchema ? { ...(outputSchema ? { outputSchema } : {}), ...(fileDraft.files.length ? { attachments: fileDraft.files.map(({ name, relativePath, mimeType, data }) => ({ name, relativePath, mimeType, data })) } : {}), ...(referenceCards.length ? { references: referenceCards.filter(card => card.identity).map(card => ({ id: card.sourceId, version: card.identity!.version })) } : {}), ...(selectedPlugins.length ? { plugins: selectedPlugins } : {}), ...(goal.trim() ? { goal: goal.trim() } : {}) } : undefined;
+  const additions: TurnAdditions | undefined = fileDraft.files.length || selectedPlugins.length || goal.trim() || referenceCards.length || outputSchema ? { ...(outputSchema ? { outputSchema } : {}), ...(fileDraft.files.length ? { attachmentRefs: fileDraft.files.map(file => file.uploadId!) } : {}), ...(referenceCards.length ? { references: referenceCards.filter(card => card.identity).map(card => ({ id: card.sourceId, version: card.identity!.version })) } : {}), ...(selectedPlugins.length ? { plugins: selectedPlugins } : {}), ...(goal.trim() ? { goal: goal.trim() } : {}) } : undefined;
   const referencesBlocked = referenceCards.some(card => card.error || !card.identity) || (referenceCards.length > 0 && !prompt.trim());
   const sendText = () => prompt.trim();
   const hasInput = Boolean(prompt.trim() || imageDraft.images.length || fileDraft.files.length || selectedPlugins.length);
-  const imageBlocked = imageDraft.processing || fileDraft.processing || (imageDraft.images.length > 0 && (!session.imageInputSupported || Boolean(slashCommand))) || (fileDraft.files.length > 0 && (!session.fileInputSupported || Boolean(slashCommand)));
+  const imageBlocked = imageDraft.processing || fileDraft.blocked || (imageDraft.images.length > 0 && (!session.imageInputSupported || Boolean(slashCommand))) || (fileDraft.files.length > 0 && (!session.fileInputSupported || Boolean(slashCommand)));
   const sendSettings = session.provider === "claude" && claudePrefs.ready && session.collaborationModes?.includes("plan") ? claudePrefs.settings : session.provider === "grok" ? grokTurnSettings(grokPrefs) : undefined;
-  const modeBlocked = (session.provider === "claude" && !claudePrefs.ready) || (session.provider === "grok" && !grokPrefs.ready);
-  const modeHint = session.provider === "grok" ? t("请先读取 Grok 会话配置") : t("计划模式需要先确认模型配置");
-  const inputStatusHint = modeBlocked ? modeHint : referencesBlocked ? t("请写明任务并等待引用核验；失败时重试或删除卡片") : composerHint;
+  const pendingAntigravitySettings = session.provider === "antigravity" && settingsEditing;
+  const modeBlocked = pendingAntigravitySettings || (session.provider === "claude" && !claudePrefs.ready) || (session.provider === "grok" && !grokPrefs.ready);
+  const modeHint = pendingAntigravitySettings ? t("请先保存或取消会话配置中的修改") : session.provider === "grok" ? t("请先读取 Grok 会话配置") : t("计划模式需要先确认模型配置");
+  const needsImageSteerUpdate = session.provider === "antigravity" && (canQueueOrSteer || steerAfterSync) && supportsSteer && imageDraft.images.length > 0 && !versionAtLeast(machine?.agentVersion, "0.30.195");
+  const inputStatusHint = waitingForChoice ? t("等待回答") : modeBlocked ? modeHint : referencesBlocked ? t("请写明任务并等待引用核验；失败时重试或删除卡片") : needsImageSteerUpdate ? t("带图追加需要更新主机连接服务。也可以将文字和图片一起加入队列。") : composerHint;
 
   async function runSlash(name: string, args = "") {
     setCommandMessage("");
@@ -931,10 +1057,10 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
     if (!command) { setCommandMessage(t("/{0} 未识别，未向宿主机发送。", name)); return; }
     if (command.action === "pending" || command.action === "terminal") { setCommandMessage(t("/{0} · {1}：{2} 未向宿主机发送。", name, coverageLabels[command.coverage], command.note)); return; }
     name = command.canonical ?? name;
+    if (args.trim() && ["inspect", "copy", "diff", "subagents", "close", "help", "new"].includes(command.action)) { setCommandMessage(t("/{0} 当前只支持不带参数的面板入口。{1} 未发送附加参数。", name, command.note)); return; }
     if (["native", "inspect", "help"].includes(command.action)) {
       setConfiguration({ section: command.action === "help" ? "help" : "tools", nonce: Date.now() });
     }
-    if (args.trim() && ["inspect", "copy", "diff", "close", "help", "new"].includes(command.action)) { setCommandMessage(t("/{0} 当前只支持不带参数的面板入口。{1} 未发送附加参数。", name, command.note)); return; }
     if (command.action === "help") {
       setPrompt(""); return;
     } else if (command.action === "draft") { setPrompt(`${t(initInstructions)}${args.trim() ? t("\n补充要求：{0}", args.trim()) : ""}`); setCommandMessage(t("项目指令任务已填入草稿；检查后点击发送才会执行，可能消耗模型额度。")); return;
@@ -954,10 +1080,21 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
       if (!body) { setCommandMessage(t("当前已加载历史中没有可复制的回复。")); return; }
       try { await navigator.clipboard.writeText(body); setCommandMessage(t("已复制最后一条已同步回复。")); }
       catch { setCommandMessage(t("浏览器未允许复制，请手动选择回复内容。")); return; }
-    } else if (command.action === "diff") {
-      const diff = textArea.current?.closest(".inspector")?.querySelector<HTMLElement>(".diff-summary");
-      if (!diff) { setCommandMessage(t("当前已加载历史中没有代码差异；这不代表项目没有未提交修改。")); return; }
-      diff.scrollIntoView({ block: "center" }); setCommandMessage(t("已定位到已同步的差异摘要。"));
+    } else if (command.action === "search") {
+      onSearchSessions?.(args.trim());
+      setPrompt(""); return;
+    } else if (command.action === "diff" || command.action === "subagents") {
+      const action = command.action;
+      setWorkspaceShortcut(current => ({ sessionId: session.id, action, nonce: (current?.nonce ?? 0) + 1 }));
+      setPrompt(""); return;
+    } else if (command.action === "goal") {
+      const objective = args.trim();
+      if (objective.length > 2000) { setCommandMessage(t("目标最多 2000 个字符")); return; }
+      if (objective) setGoal(objective);
+      setAddMenuOpen(true);
+      if (addMenu.current) addMenu.current.open = true;
+      goalInput.current?.focus();
+      setPrompt(""); return;
     } else if (command.action === "new") {
       if (!onNewSession) { setCommandMessage(t("请使用项目列表的新会话按钮。")); return; }
       onNewSession();
@@ -972,25 +1109,58 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
     setPrompt(args);
   }
 
-  const quickCommands=session.provider==="claude"?claudeComposerCommands({settings:claudePrefs.settings,models:session.claudeModels??[],permissionModes:session.claudePermissionModes??[],ready:claudePrefs.ready,supported:!!session.collaborationModes?.includes("plan"),save:claudePrefs.save})
+  const quickCommands: ComposerCommand[] = session.provider==="claude"?claudeComposerCommands({settings:claudePrefs.settings,models:session.claudeModels??[],permissionModes:session.claudePermissionModes??[],ready:claudePrefs.ready,supported:!!session.collaborationModes?.includes("plan"),save:claudePrefs.save})
     :session.provider==="grok"?grokComposerCommands({settings:grokPrefs.settings,models:grokPrefs.models,options:grokPrefs.options,ready:grokPrefs.ready,save:grokPrefs.save})
-    :session.provider==="cursor"?cursorComposerCommands({settings:cursorPrefs.settings,models:cursorPrefs.models,options:cursorPrefs.options,ready:cursorPrefs.ready,supported:cursorPrefs.supported,save:cursorPrefs.save})
+    :session.provider==="antigravity"?antigravityComposerCommands({settings:antigravityPrefs.settings,options:antigravityPrefs.options,ready:antigravityPrefs.ready,supported:antigravityPrefs.supported,save:antigravityPrefs.save})
     :(session.provider??"codex")==="codex"?(codexQuick?.sessionId===session.id?codexQuick.commands:["model","effort","plan","fast","personality","summary"].map(name=>({name,description:name,choices:[],unavailable:t("会话配置尚未读取，请重试。")}))):[];
-  const nativeCommands:ComposerCommand[]=session.provider==="grok"?grokPrefs.commands:(session.provider??"codex")==="codex"?codexCommands.map(c=>({name:c.name,description:`${c.label} · ${coverageLabels[c.coverage]}`,hint:c.note})):[];
-  const composerCommands=[...quickCommands.map(c=>settingsEditing?{...c,unavailable:t("请先保存或取消会话配置中的修改")}:c),...nativeCommands.filter(c=>!quickCommands.some(q=>q.name===c.name)&&c.name!=="help"),...(["codex","claude","grok","cursor"].includes(session.provider??"codex")?[{name:"help",description:t("命令清单与支持范围")}]:[])];
-  const parsedQuick=parseComposerCommand(prompt);
-  const isLocalCommand=!!parsedQuick&&!!composerCommands.find(c=>c.name===parsedQuick.name&&(c.choices||c.name==="help"));
-  const paletteActive=!!parsedQuick&&!!composerCommands.length;
+  const providerCommands = provider === "grok" ? grokPrefs.commands : provider === "antigravity" ? antigravityPrefs.commands : [];
+  const panelCommands: ComposerCommand[] = codexCommands.flatMap(command => {
+    const { name, action, label, note, coverage } = command;
+    if (action === "search" ? !onSearchSessions : provider !== "codex") return [];
+    const shortcut = action === "search" || action === "subagents" || action === "diff" || action === "goal";
+    const native = action === "native" ? session.actions?.[name as NativeOperation] : undefined;
+    let unavailable: string | undefined;
+    if (action === "pending" || action === "terminal") unavailable = t("/{0} · {1}：{2} 未向宿主机发送。", name, coverageLabels[coverage], note);
+    if (action === "native" && (!native?.allowed || pendingCommand)) unavailable = native?.message ?? t("当前会话状态无法执行此操作");
+    if (action === "inspect" && !session.actions?.inspect?.allowed) unavailable = session.actions?.inspect?.message ?? t("此主机尚未报告查询能力，请更新连接服务。");
+    if (action === "subagents") unavailable = manageUnavailable;
+    if (action === "diff") unavailable = diffUnavailable;
+    if (action === "new" && !onNewSession) unavailable = t("请使用项目列表的新会话按钮。");
+    if (action === "close" && !onClose) unavailable = t("当前会话状态无法执行此操作");
+    return [{ name, description: `${label} · ${coverageLabels[coverage]}`, hint: note, unavailable, ...(shortcut ? { execute: (args: string) => void runSlash(name, args) } : {}) }];
+  });
+  const nativeCommands: ComposerCommand[] = providerCommands.map(command => ({
+    ...command,
+    unavailable: hasActiveTurn ? t("请等本轮结束后再发送原生命令。") : modeBlocked ? modeHint : !canSend ? composerHint ?? t("请先检查会话连接与执行状态") : undefined,
+  }));
+  const localCommands = [
+    ...quickCommands.map(command => settingsEditing ? { ...command, unavailable: t("请先保存或取消会话配置中的修改") } : command),
+    ...panelCommands.filter(command => command.name !== "help" && !quickCommands.some(quick => quick.name === command.name)),
+    { name: "help", description: t("命令清单与支持范围") },
+  ];
+  const composerCommands = [...localCommands, ...nativeCommands.filter(command => !localCommands.some(local => local.name === command.name))];
+  const currentCommand = composerCommands.find(command => command.name === slashCommand?.name);
+  const forwardsNative = !!currentCommand && nativeCommands.includes(currentCommand) && !currentCommand.unavailable;
+  const isLocalCommand = !!slashCommand && !forwardsNative;
+  const paletteActive = !!slashCommand;
   const keyboardHint = paletteActive ? t("↑ ↓ 选择 · Tab / Enter 确认 · Esc 收起") : inputStatusHint || (canSend ? t("Tab 补全 · Enter 发送 · Ctrl / ⌘ + Enter 换行") : canQueueOrSteer ? (supportsSteer ? t("任务执行中，可追加本轮或加入队列") : t("任务执行中，可加入队列")) : t("请先检查会话连接与执行状态"));
-  const touchHint = isLocalCommand ? t("选择选项后保存，仅用于此会话") : inputStatusHint || (canSend || canQueueOrSteer ? t("回车换行") : t("请先检查会话连接与执行状态"));
+  const touchHint = currentCommand?.choices ? t("选择选项后保存，仅用于此会话") : inputStatusHint || (canSend || canQueueOrSteer ? t("回车换行") : t("请先检查会话连接与执行状态"));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (commandPalette.current?.submit()) return;
-    if (imageBlocked || busy || referencesBlocked || modeBlocked || outputSchemaError) return;
-    if (prompt.trim() === "/") return;
-    if (session.provider === "claude" && prompt.trim().startsWith("/")) {setCommandMessage(t("此 Claude Code 终端命令尚未接入面板，请在宿主机使用；未作为聊天消息发送。"));return;}
-    if ((session.provider ?? "codex") === "codex" && slashCommand) { await runSlash(slashCommand.name, slashCommand.args); return; }
+    if (busy) return;
+    if (slashCommand && !forwardsNative) {
+      if (!slashCommand.name) return;
+      if (currentCommand?.unavailable) { setCommandMessage(currentCommand.unavailable); return; }
+      if (currentCommand?.execute) { currentCommand.execute(slashCommand.args); return; }
+      if (provider === "codex") await runSlash(slashCommand.name, slashCommand.args);
+      else setCommandMessage(provider === "claude"
+        ? t("此 Claude Code 终端命令尚未接入面板，请在宿主机使用；未作为聊天消息发送。")
+        : t("/{0} 未识别，未向宿主机发送。", slashCommand.name));
+      return;
+    }
+    if (imageBlocked || referencesBlocked || modeBlocked || outputSchemaError) return;
     if (!hasInput || !canSend) return;
     setBusy(true);
     try {
@@ -1021,6 +1191,7 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
           }}>{aiBusy ? <LoaderCircle className="spin" size={16} /> : <Sparkles size={16} />}<span className="composer-action-label composer-action-label--full" aria-hidden="true">{aiBusy ? t("正在优化…") : t("优化表达")}</span><span className="composer-action-label composer-action-label--compact" aria-hidden="true">{aiBusy ? t("优化中") : t("优化")}</span></button>;
 
   return (
+    <HandoffContext.Provider value={openHandoff}>
     <aside className="inspector">
       <header className="inspector-head inspector-head--compact">
         <IconButton label={t("关闭会话详情")} className="inspector-back" onClick={onClose}><ChevronLeft size={22} /></IconButton>
@@ -1029,7 +1200,7 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
         <div className="eyebrow inspector-context" title={displayName(`${session.machineName} · ${agentName(session.provider)} · ${sessionLocation(session)}`)}>{displayName(session.machineName)} · {agentName(session.provider)} · {displayName(sessionLocation(session))}</div>
         </div>
           <div className="session-facts">
-            <StatePill session={session} />
+            {waitingForChoice ? <span className="state-pill" role="status">{t("等待回答")}</span> : <StatePill session={session} machine={machine} />}
             <span className={`history-mark history-mark--${session.state.history}`}>{{ complete: t("完整历史"), partial: t("部分历史"), summary_only: t("历史摘要"), metadata_only: t("仅会话信息"), unavailable: t("历史暂不可用") }[session.state.history]}</span>
             {session.actions?.start?.reasonCode === "MACHINE_DRAINING" && <span role="status">{t("主机正在维护，等待安全重启；当前任务可继续，暂不接受新任务")}</span>}
             {buzhouDesktop && <UsageButton key={`header-quota:${session.machineId}:${session.provider}`} scope="machine" id={session.machineId} provider={session.provider} compactQuota/>}
@@ -1050,11 +1221,21 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
       )}
 
 
-      {(session.provider ?? "codex") === "codex" && <SessionWorkspace key={`workspace:${session.id}`} session={session} commands={detail.commands ?? []} onChanged={onRefresh}/> }
+      {(session.provider ?? "codex") === "codex" && <SessionWorkspace key={`workspace:${session.id}`} session={session} commands={detail.commands ?? []} onChanged={onRefresh} worktree={worktree} shortcut={workspaceShortcut?.sessionId === session.id ? workspaceShortcut : undefined}/> }
       {onOpenSession && session.projectId && <ProjectWorktrees key={`worktrees:${session.projectId}`} projectId={session.projectId} machine={machine} currentSession={{ title: session.title, provider: session.provider ?? "codex", id: session.id, ...(session.state.ownership !== "agentfleet_owned" ? { forkBlocked: t("请先接管并同步这个会话，再复制到工作树") } : session.activeTurnId || session.state.currentTurn === "in_progress" ? { forkBlocked: t("当前会话正在执行，完成后才能复制") } : {}) }} title={displayName(`${session.projectAlias ?? ""} · ${session.machineName ?? ""}`)} onOpenSession={onOpenSession} />}
           <button type="button" className="button button--quiet session-config-trigger" aria-haspopup="dialog" aria-label={t("会话配置")} title={t("会话配置")} onClick={() => setConfiguration({ section: "all", nonce: Date.now() })}><Settings2 size={18} /><span className="buzhou-full-label">{t("会话配置")}</span><span className="buzhou-focus-label" aria-hidden="true">{t("配置")}</span></button>
           <SessionActions>
-            {!needsRecovery && !recoverySessionId && (session.nativeThreadId || pendingCommand) && <SessionRecovery key={`manual-recovery:${session.id}`} machineId={session.machineId} sessionId={session.id} online={detail.hostOnline === true} onChanged={onRefresh} />}
+            <a className="button button--quiet" href={routePath({view:"conclusions",sessionId:session.id})} onClick={event=>{
+              if (onOpenConclusions && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                event.preventDefault(); onOpenConclusions(session.id);
+              }
+            }}><HistoryIcon size={16}/>{t("结论时间轴")}</a>
+            {session.provider === "antigravity" && <a className="button button--quiet" href={routePath({view:"swarm",sessionId:session.id})} onClick={event=>{
+              if (onOpenSwarm && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                event.preventDefault(); onOpenSwarm(session.id);
+              }
+            }}><Users size={16}/>{t("Swarm 看板")}</a>}
+            {!needsRecovery && !recoverySessionId && session.state.ownership === "agentfleet_owned" && (session.nativeThreadId || pendingCommand) && <SessionRecovery key={`manual-recovery:${session.id}`} machineId={session.machineId} sessionId={session.id} online={detail.hostOnline === true} onChanged={onRefresh} />}
       {(session.provider ?? "codex") === "codex" && managed && <NativeVoicePanel menuEntry key={`voice:${draftOwner}:${session.id}`} sessionId={session.id} activeTurnId={session.activeTurnId} canStart={session.actions?.start?.allowed !== false && !session.activeTurnId && !busy && !pendingCommand} onActiveChange={setVoiceActive} />}
       {managed && (
         <div title={lease && !lease.isMine ? t("其他账号正在操作") : detail.releaseManagementBlockedReason || t("可从面板继续会话")} className={`lease-strip${releaseConfirming ? " lease-strip--confirming" : ""}${lease?.isMine ? " lease-strip--mine" : ""}${(!lease || lease.isMine) && detail.releaseManagementSupported && !releaseConfirming ? " lease-strip--ready" : ""}`}>
@@ -1084,11 +1265,13 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
         </div>
       </header>
       {(needsRecovery || recoverySessionId) && <div className="freeze-banner"><AlertTriangle size={17} /><div><strong>{recoverySessionId && recoverySessionId!==session.id ? t("同一目录的会话需要处理") : t("上一次任务的结果尚未确认")}</strong><SessionRecovery key={`${draftOwner}:${session.id}`} machineId={session.machineId} sessionId={session.id} online={detail.hostOnline === true} onChanged={onRefresh} relatedSessionId={recoverySessionId} onOpenSession={onOpenSession} /></div></div>}
-      {searchEventId ? <SearchMessageContext key={`${session.id}:${searchEventId}:${searchVisit}`} session={session} eventId={searchEventId} onReturnToLatest={onReturnToLatest!} renderEvents={(events,targetId)=><Timeline events={events} sessionId={session.id} provider={session.provider} targetEventId={targetId}/>} /> : <ConversationViewport key={`${draftOwner}:${session.id}`} events={rawView ? rawEvents : visibleEvents}>{detail.historyPage?.nextBeforeSeq != null && <button className="catalog-more" type="button" disabled={historyLoading} onClick={onLoadHistory}>{historyLoading ? t("正在读取更早记录…") : t("加载更早记录")}</button>}{rawView ? <pre className="codex-raw-view" aria-label={t("已同步内容纯文本")}>{rawEvents.length ? rawEvents.map(event => <span key={event.id} data-scroll-anchor={event.id}>{event.actor}{"\n"}{event.body}{"\n\n"}</span>) : t("尚无已同步正文")}</pre> : <Timeline events={visibleEvents} sessionId={session.id} provider={session.provider} />}</ConversationViewport>}
+      <ProjectImagePolicy key={`${draftOwner}:${session.projectId}`} projectId={session.projectId}>
+      {searchEventId ? <SearchMessageContext key={`${session.id}:${searchEventId}:${searchVisit}`} session={session} eventId={searchEventId} onReturnToLatest={onReturnToLatest!} renderEvents={(events,targetId)=><Timeline events={events} sessionId={session.id} provider={session.provider} targetEventId={targetId}/>} /> : <ConversationViewport key={`${draftOwner}:${session.id}`} events={rawView ? rawEvents : visibleEvents}>{detail.historyPage?.nextBeforeSeq != null && <button className="catalog-more" type="button" disabled={historyLoading} onClick={onLoadHistory}>{historyLoading ? t("正在读取更早记录…") : t("加载更早记录")}</button>}{rawView ? <pre className="codex-raw-view" aria-label={t("已同步内容纯文本")}>{rawEvents.length ? rawEvents.map(event => <span key={event.id} data-scroll-anchor={event.id}>{event.actor}{"\n"}{event.body}{"\n\n"}</span>) : t("尚无已同步正文")}</pre> : <Timeline events={visibleEvents} sessionId={session.id} provider={session.provider} deferOlder />}</ConversationViewport>}
       {approval?.status === "pending" && (approval.type === "user_input"
         ? <CodexInputCard key={`${draftOwner}:${approval.id}`} request={approval} agent={agentName(session.provider)} onChanged={onRefresh} />
-        : <ApprovalCard approval={approval} provider={session.provider} busy={busy} onDecide={async (decision) => { setBusy(true); try { await onApproval(decision); } finally { setBusy(false); } }} />)}
-      {buzhouDesktop ? <BuzhoushanActivity key={`activity:${draftOwner}:${session.id}`} detail={detail} conversation={<ConversationViewport events={conversationEvents}><Timeline events={conversationEvents} sessionId={session.id} provider={session.provider}/></ConversationViewport>}/> : (session.provider??"codex")==="codex" && <RuntimeProgress key={`progress:${session.id}:${session.activeTurnId??"none"}`} sessionId={session.id} active={Boolean(session.activeTurnId)||session.state.currentTurn==="in_progress"||session.state.unknownFreeze} initial={detail.progress}/>}
+        : <ApprovalCard delayed={approval.assistedAuto} approval={approval} provider={session.provider} busy={busy} onDecide={async (decision) => { setBusy(true); try { await onApproval(decision); } finally { setBusy(false); } }} />)}
+      {buzhouDesktop ? <RouteLoadBoundary><Suspense fallback={null}><BuzhoushanActivity key={`activity:${draftOwner}:${session.id}`} detail={detail} conversation={<ConversationViewport events={conversationEvents}><Timeline events={conversationEvents} sessionId={session.id} provider={session.provider} deferOlder/></ConversationViewport>}/></Suspense></RouteLoadBoundary> : (session.provider??"codex")==="codex" && <RuntimeProgress key={`progress:${session.id}:${session.activeTurnId??"none"}`} sessionId={session.id} active={Boolean(session.activeTurnId)||session.state.currentTurn==="in_progress"||session.state.unknownFreeze} initial={detail.progress}/>}
+      </ProjectImagePolicy>
       <OperationReceipts commands={detail.commands ?? []} mode="outstanding" />
 
       {detail.queue.some((item) => item.state === "queued" || item.state === "dispatching" || item.state === "unknown") && (
@@ -1111,13 +1294,15 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
         </section>
       )}
 
+      {(session.provider ?? "codex") === "codex" && session.nativeThreadId && <CodexOperationsPanel key={`native-queue:${session.id}`} session={session} commands={detail.commands ?? []} onChanged={onRefresh} queueOnly initialOperation="nativeQueue.read" title="原生待执行队列（实验）" />}
+
       <SessionConfiguration key={`config:${draftOwner}:${session.id}`} request={configuration} title={displayName(session.title)} onClose={() => setConfiguration(undefined)}>
         {configuration && commandMessage && <p className="codex-command-message" role="status">{systemText(commandMessage)}</p>}
         <OperationReceipts commands={detail.commands ?? []} mode="recent" />
-        {session.provider==="grok"&&<GrokNativePanel key={session.id} session={session} commands={detail.commands??[]} supported={grokPrefs.nativeManagement} onChanged={onRefresh} onCompose={draft=>{setPrompt(prompt.trim()?`${prompt}\n\n${draft}`:draft);setConfiguration(undefined);requestAnimationFrame(()=>textArea.current?.focus());}}/>}
+        {session.provider==="grok"&&<RouteLoadBoundary><Suspense fallback={null}><GrokNativePanel key={session.id} session={session} commands={detail.commands??[]} supported={grokPrefs.nativeManagement} onChanged={onRefresh} onCompose={draft=>{setPrompt(prompt.trim()?`${prompt}\n\n${draft}`:draft);setConfiguration(undefined);requestAnimationFrame(()=>textArea.current?.focus());}}/></Suspense></RouteLoadBoundary>}
         {(session.provider ?? "codex") === "codex" && <CodexSettingsPanel key={`${draftOwner}:${session.id}:${modeSettingsRevision}`} sessionId={session.id} observed={session.runtimeSettings} onChange={setRuntimeChoice} onSummary={setRuntimeSummary} onCommands={setCodexQuick} />}
-        {(session.provider ?? "codex") === "codex" && <PermissionPanel key={`permissions:${session.id}`} sessionId={session.id} observed={session.runtimeSettings} />}
-        {session.provider === "cursor" && <CursorControls key={session.id} sessionId={session.id} options={cursorPrefs.options} models={cursorPrefs.models} settings={cursorPrefs.settings} ready={cursorPrefs.ready} supported={cursorPrefs.supported} error={cursorPrefs.error} onReload={cursorPrefs.reload} onSave={cursorPrefs.save} onEditingChange={setSettingsEditing} disabled={busy} visible={!!configuration} observedAt={cursorPrefs.observedAt}/>}
+        {(session.provider ?? "codex") === "codex" && <SessionPermissions open={!!configuration} key={`permissions:${session.id}`} sessionId={session.id} observed={session.runtimeSettings} />}
+        {(session.provider === "antigravity"||session.provider === "devin") && <AntigravityControls machine={machine} provider={session.provider==="devin"?"Devin":"Antigravity"} key={session.id} newAntigravitySession={session.provider==="antigravity" && !session.nativeThreadId} prefs={antigravityPrefs} disabled={busy} onEditingChange={setSettingsEditing}/>}
         <SessionWritingPreferencesPanel key={`writing:${draftOwner}:${session.id}`} settings={writingSettings} />
         {(session.provider ?? "codex") === "codex" && <details className="composer-tools session-config-section" key={`tools:${draftOwner}:${session.id}`}><summary><span>{t("更多工具与命令")}<small>{t("原生会话操作、环境查询与命令说明")}</small></span></summary><p>{t("重命名、归档、环境查询和 / 命令。日常对话直接在下方发送消息即可。")}</p>
           <NativeSessionActions key={`native:${draftOwner}:${session.id}`} session={session} request={nativeRequest?.sessionId === session.id ? nativeRequest : undefined} pending={pendingCommand} onChanged={onRefresh} />
@@ -1133,7 +1318,7 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
         {voiceActive && <p className="composer-mode" role="status">{t("通话中可直接发送文字和图片；任务执行中可追加本轮，或排队稍后执行。")}</p>}
         {hasActiveTurn && <div className="composer-mode"><Activity size={14} />{supportsSteer ? t("{0} 正在处理：可补充当前任务，或排到下一轮", agentName(session.provider)) : t("{0} 正在处理：可排到下一轮", agentName(session.provider))}</div>}
         {isAcpProvider(session.provider) && session.provider !== "grok" && session.provider !== "cursor" && <p className="composer-mode">{t("权限沿用主机上的原生设置；需要确认时在面板处理。")}</p>}
-        {session.provider === "cursor" && <CursorSettingsShortcut settings={cursorPrefs.settings} options={cursorPrefs.options} models={cursorPrefs.models} ready={cursorPrefs.ready} error={cursorPrefs.error} onOpen={()=>setConfiguration({section:"settings",nonce:Date.now()})}/>}
+        {(session.provider === "antigravity"||session.provider === "devin") && <AntigravityShortcut provider={session.provider==="devin"?"Devin":"Antigravity"} prefs={antigravityPrefs} onOpen={()=>setConfiguration({section:"settings",nonce:Date.now()})}/>}
         {session.provider === "grok" && <GrokControls observed={grokPrefs.observed} controls={grokPrefs.grokControls} xSearchSupported={grokPrefs.xSearchSupported} allowStartup={grokPrefs.canConfigureStartup} key={session.id} options={grokPrefs.options} models={grokPrefs.models} settings={grokPrefs.settings} ready={grokPrefs.ready} error={grokPrefs.error} onReload={grokPrefs.reload} onSave={grokPrefs.save} onEditingChange={setSettingsEditing} disabled={busy} openRequest={grokSettingsOpen}/>}
         {session.provider === "claude" && <ClaudeControls key={session.id} permissionModes={session.claudePermissionModes ?? []} models={session.claudeModels ?? []} settings={claudePrefs.settings} ready={claudePrefs.ready} error={claudePrefs.error} onReload={claudePrefs.reload} onSave={claudePrefs.save} onEditingChange={setSettingsEditing} disabled={busy || !session.collaborationModes?.includes("plan")} openRequest={claudeSettingsOpen}/>}
 
@@ -1159,11 +1344,11 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
         {aiResult?.session === session.id && aiResult.draft === prompt && <div className="writing-ai-results prompt-completions" role="group" aria-label={t("AI 表达建议")}>{aiResult.suggestions.map(suggestion=><button type="button" data-kind="rewrite" key={suggestion} onMouseDown={event=>event.preventDefault()} onClick={()=>{setPrompt(suggestion);setAIResult(undefined);textArea.current?.focus();}}><span className="prompt-completion__kind">{t("表达优化")} · AI</span><code>{suggestion}</code><small>{t("点击采用")}</small></button>)}</div>}
         {imageDraft.images.length > 0 && <MessageImages images={imageDraft.images} onRemove={imageDraft.remove} disabled={busy || imageDraft.processing} />}
         {(fileDraft.files.length > 0 || selectedPlugins.length > 0) && <div className="attachment-drafts" aria-label={t("待发送附件")}>
-          {fileDraft.files.map(file => <span className="attachment-chip" key={file.id}><Paperclip size={14} /><span title={file.relativePath}>{file.relativePath}</span><small>{Math.max(1, Math.ceil(file.size / 1024))} KB</small><button type="button" aria-label={t("移除 {0}", file.relativePath)} onClick={() => fileDraft.remove(file.id)}><X size={13} /></button></span>)}
+          {fileDraft.files.map(file => <FileAttachmentDraft key={file.id} file={file} busy={fileDraft.processing} onRemove={() => fileDraft.remove(file.id)} onRetry={() => void fileDraft.retry(file.id)} />)}
           {selectedPlugins.map(plugin => <span className="attachment-chip attachment-chip--plugin" key={plugin.pluginId}><Puzzle size={14} /><span>{plugin.pluginName}</span><button type="button" aria-label={t("移除 {0}", plugin.pluginName)} onClick={() => setSelectedPlugins(current => current.filter(item => item.pluginId !== plugin.pluginId))}><X size={13} /></button></span>)}
         </div>}
         {imageDraft.processing && <p className="image-draft-notice" role="status">{t("正在处理图片…")}</p>}
-        {fileDraft.processing && <p className="image-draft-notice" role="status">{t("正在读取文件…")}</p>}
+        {fileDraft.processing && <p className="image-draft-notice" role="status">{t("正在上传附件，完成后即可发送。单个文件最多 50 MiB。")}</p>}
         {imageDraft.error && <p className="image-draft-notice" role="alert">{systemText(imageDraft.error)}</p>}
         {fileDraft.error && <p className="image-draft-notice" role="alert">{systemText(fileDraft.error)}</p>}
         {imageDraft.images.length > 0 && <p className="image-draft-notice">{!session.imageInputSupported ? t("当前智能体暂不可接收图片，请检查其原生版本、模型及主机连接服务") : slashCommand ? t("图片请搭配普通消息发送，不与 / 命令一起执行") : t("点击预览 · 最多 4 张")}</p>}
@@ -1239,7 +1424,7 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
               requestAnimationFrame(() => {
                 if (textArea.current === input && input.value === nextPrompt) input.setSelectionRange(caret, caret);
               });
-            } else if (!event.shiftKey && !event.altKey && !event.metaKey && (canSend || (session.provider === "claude" && prompt.trim().startsWith("/")))) {
+            } else if (!event.shiftKey && !event.altKey && !event.metaKey && (canSend)) {
               event.preventDefault();
               if (!event.repeat) event.currentTarget.form?.requestSubmit();
             }
@@ -1261,7 +1446,7 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
             <button type="button" disabled={busy || imageDraft.processing || imageDraft.images.length >= 4} onClick={() => { closeAddMenu(); imageInput.current?.click(); }}><ImagePlus size={17} /><span><b>{t("图片")}</b><small>{t("作为多模态图片发送")}</small></span></button>
             {session.provider === "claude" && <button type="button" onClick={()=>{closeAddMenu();setClaudeSettingsOpen(n=>n+1);}}><Code2 size={17}/><span><b>{t("Claude Code 设置")}</b><small>{t("模型 · 思考强度 · 计划模式")}</small></span></button>}
             {session.provider === "grok" && <button type="button" onClick={()=>{closeAddMenu();setGrokSettingsOpen(n=>n+1);}}><Code2 size={17}/><span><b>{t("Grok Build 设置")}</b><small>{t("模型 · 思考强度 · 工具审批 · 任务模式")}</small></span></button>}
-            <label className="composer-add-field"><Target size={17} /><span><b>{t("目标")}</b><small>{t("设置要持续追求的会话目标")}</small><input value={goal} maxLength={2000} placeholder={t("输入目标…")} onChange={event => setGoal(event.target.value)} /></span></label>
+            <label className="composer-add-field"><Target size={17} /><span><b>{t("目标")}</b><small>{t("设置要持续追求的会话目标")}</small><input ref={goalInput} value={goal} maxLength={2000} placeholder={t("输入目标…")} onChange={event => setGoal(event.target.value)} /></span></label>
             {session.provider === "claude" && session.collaborationModes?.includes("plan") && <button type="button" disabled={hasActiveTurn || !claudePrefs.ready} aria-pressed={claudePlan} onClick={() => { closeAddMenuAfterTouchChoice(); void claudePrefs.save({...claudePrefs.settings,mode:claudePlan?"default":"plan"}).catch(error=>setCommandMessage(errorMessage(error))); }}><Lightbulb size={17} /><span><b>{t("计划模式")}</b><small>{claudePlan ? t("已开启；下一轮按计划模式运行") : t("先分析并制定计划")}</small></span><i className={claudePlan ? "active" : ""} /></button>}
             {(session.provider ?? "codex") === "codex" && (session.plugins?.length ?? 0) > 0 && <><strong className="composer-add-section">{t("插件")}</strong><div className="composer-plugin-list">{session.plugins!.map(plugin => { const selected = selectedPlugins.some(item => item.pluginId === plugin.pluginId); return <button type="button" aria-pressed={selected} className={selected ? "selected" : ""} key={plugin.pluginId} onClick={() => { setSelectedPlugins(current => selected ? current.filter(item => item.pluginId !== plugin.pluginId) : [...current, plugin]); closeAddMenuAfterTouchChoice(); }}><Puzzle size={17} /><span><b>{plugin.pluginName}</b></span></button>; })}</div></>}
           </div></details>
@@ -1269,8 +1454,8 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
             <div className="active-turn-actions">
               <div className="composer-primary-pair">{aiOptimizeButton}
               {canCancel && <button className="button button--stop" type="button" aria-label={t("停止任务")} disabled={busy} onClick={async () => { setBusy(true); try { await onCancel(); } finally { setBusy(false); } }}><Square size={14} fill="currentColor" /><span className="composer-action-label composer-action-label--full" aria-hidden="true">{t("停止任务")}</span><span className="composer-action-label composer-action-label--compact" aria-hidden="true">{t("停止")}</span></button>}
-              </div><button className="button button--secondary" type="button" aria-label={t("加入队列")} disabled={!(canQueueOrSteer || voiceActive && canSend) || Boolean(slashCommand) || (session.provider === "claude" && prompt.trim().startsWith("/")) || !hasInput || imageBlocked || referencesBlocked || modeBlocked || outputSchemaError || busy || pendingCommand || session.actions?.queue?.allowed === false} onClick={async () => { setBusy(true); try { if (additions) await onQueue(sendText(), sendSettings, imageDraft.images.length ? imageDraft.images : undefined, additions); else await onQueue(sendText(), sendSettings, imageDraft.images.length ? imageDraft.images : undefined); setCommandMessage(""); setPrompt(""); imageDraft.clear(); fileDraft.clear(); setSelectedPlugins([]); referenceCards.forEach(card => removeReference(card.key)); } catch (error) { setCommandMessage(errorMessage(error)); } finally { setBusy(false); } }}><Plus size={14} /><span className="composer-action-label composer-action-label--full" aria-hidden="true">{t("加入队列")}</span><span className="composer-action-label composer-action-label--compact" aria-hidden="true">{t("排队")}</span></button>
-              {supportsSteer && hasActiveTurn && <button className="button button--primary" type="button" aria-label={t("追加本轮")} disabled={!canQueueOrSteer || Boolean(slashCommand) || (session.provider === "claude" && prompt.trim().startsWith("/")) || !hasInput || imageBlocked || referencesBlocked || busy || pendingCommand || session.actions?.steer?.allowed === false} onClick={async () => { setBusy(true); try { if (additions) { const { outputSchema: _outputSchema, ...steerAdditions } = additions; await onSteer(sendText(), imageDraft.images.length ? imageDraft.images : undefined, steerAdditions); } else await onSteer(sendText(), imageDraft.images.length ? imageDraft.images : undefined); setCommandMessage(""); setPrompt(""); imageDraft.clear(); fileDraft.clear(); setSelectedPlugins([]); referenceCards.forEach(card => removeReference(card.key)); } catch (error) { setCommandMessage(errorMessage(error)); } finally { setBusy(false); } }}><ArrowRight size={14} /><span className="composer-action-label composer-action-label--full" aria-hidden="true">{t("追加本轮")}</span><span className="composer-action-label composer-action-label--compact" aria-hidden="true">{t("追加")}</span></button>}
+              </div><button className="button button--secondary" type="button" aria-label={t("加入队列")} disabled={!(canQueueOrSteer || queueAfterSync || voiceActive && canSend) || Boolean(slashCommand) || !hasInput || imageBlocked || referencesBlocked || modeBlocked || outputSchemaError || busy || pendingCommand || (session.actions?.queue?.allowed === false && !queueAfterSync)} onClick={async () => { setBusy(true); try { if (additions) await onQueue(sendText(), sendSettings, imageDraft.images.length ? imageDraft.images : undefined, additions); else await onQueue(sendText(), sendSettings, imageDraft.images.length ? imageDraft.images : undefined); setCommandMessage(""); setPrompt(""); imageDraft.clear(); fileDraft.clear(); setSelectedPlugins([]); referenceCards.forEach(card => removeReference(card.key)); } catch (error) { setCommandMessage(errorMessage(error)); } finally { setBusy(false); } }}><Plus size={14} /><span className="composer-action-label composer-action-label--full" aria-hidden="true">{t("加入队列")}</span><span className="composer-action-label composer-action-label--compact" aria-hidden="true">{t("排队")}</span></button>
+              {supportsSteer && hasActiveTurn && <button className="button button--primary" type="button" aria-label={t("追加本轮")} disabled={waitingForChoice || needsImageSteerUpdate || !(canQueueOrSteer || steerAfterSync) || Boolean(slashCommand) || !hasInput || imageBlocked || referencesBlocked || busy || pendingCommand || (session.actions?.steer?.allowed === false && !steerAfterSync)} onClick={async () => { setBusy(true); try { if (additions) { const { outputSchema: _outputSchema, ...steerAdditions } = additions; await onSteer(sendText(), imageDraft.images.length ? imageDraft.images : undefined, steerAdditions); } else await onSteer(sendText(), imageDraft.images.length ? imageDraft.images : undefined); setCommandMessage(""); setPrompt(""); imageDraft.clear(); fileDraft.clear(); setSelectedPlugins([]); referenceCards.forEach(card => removeReference(card.key)); } catch (error) { setCommandMessage(errorMessage(error)); } finally { setBusy(false); } }}><ArrowRight size={14} /><span className="composer-action-label composer-action-label--full" aria-hidden="true">{t("追加本轮")}</span><span className="composer-action-label composer-action-label--compact" aria-hidden="true">{t("追加")}</span></button>}
             </div>
           ) : <div className="composer-primary-pair">{aiOptimizeButton}{canCancel ? (
             <button className="button button--stop" type="button" aria-label={t("停止任务")} disabled={busy} onClick={async () => { setBusy(true); try { await onCancel(); } finally { setBusy(false); } }}><Square size={14} fill="currentColor" /><span className="composer-action-label composer-action-label--full" aria-hidden="true">{t("停止任务")}</span><span className="composer-action-label composer-action-label--compact" aria-hidden="true">{t("停止")}</span></button>
@@ -1281,39 +1466,26 @@ export function SessionInspector({ searchVisit = 0, searchEventId, onReturnToLat
         </div>
         </div>
       </form>
+      {handoff?.sessionId === session.id && <RouteLoadBoundary><Suspense fallback={null}>
+        <SessionHandoffDialog source={session} body={handoff.body} machine={machine} onClose={() => setHandoff(undefined)}
+          onOpenSession={onOpenSession} onToast={(_tone, message) => setCommandMessage(message)} />
+      </Suspense></RouteLoadBoundary>}
     </aside>
+    </HandoffContext.Provider>
   );
 }
 
-export function ApprovalsView({ approvals, pendingCommits = [], onDismiss, onOpen, onBack }: { approvals: Approval[]; pendingCommits?: PendingCommit[]; onDismiss?: (item: PendingCommit) => Promise<void>; onOpen: (id: string) => void; onBack: () => void }) {
-  const [dismissing, setDismissing] = useState<string>();
-  const [dismissError, setDismissError] = useState("");
-  async function dismiss(item: PendingCommit) {
-    if (!onDismiss || dismissing) return;
-    setDismissing(item.id); setDismissError("");
-    try { await onDismiss(item); }
-    catch (error) { setDismissError(errorMessage(error)); }
-    finally { setDismissing(undefined); }
-  }
+export function ApprovalsView({ approvals, pendingCommits = [], onDismiss, onMute, onNew, onOpen, onBack }: { approvals: Approval[]; pendingCommits?: PendingCommit[]; onDismiss?: (item: PendingCommit) => Promise<void>; onMute?: (item: PendingCommit) => Promise<void>; onNew?: (item: PendingCommit, project: DirectoryProject) => void; onOpen: (id: string) => void; onBack: () => void }) {
   return (
     <section className="wide-view">
-      {dismissError && <p role="alert">{dismissError}</p>}
-      <div className="wide-view__heading"><div><h1>{t("待处理")}</h1><p>{t("查看需要确认的操作、问题和未提交改动。")}</p></div><KeyRound size={31} /></div>
+      <div className="wide-view__heading"><div><h1>{t("待处理")}</h1><p>{t("查看需要确认的操作和问题。")}</p></div><KeyRound size={31} /></div>
       <div className="request-explainer"><div><strong>{t("确认操作")}</strong><p>{t("需要你允许的命令或文件修改。你可以只允许这一次，也可以拒绝。")}</p></div><div><strong>{t("回答问题")}</strong><p>{t("Codex 需要了解你的选择或补充要求，例如计划模式中的提问。")}</p></div></div>
-      {approvals.length === 0 && pendingCommits.length === 0 ? <div className="wide-empty request-empty"><Check size={30} /><h2>{t("暂无待处理事项")}</h2><p>{t("有新的确认请求、问题或未提交改动时，会在这里提醒你。")}</p><button type="button" className="button button--primary" onClick={onBack}>{t("返回工作台")}</button></div> : (
+      {approvals.length === 0 ? <div className="wide-empty request-empty"><Check size={30} /><h2>{t("暂无待处理事项")}</h2><p>{t("有新的确认请求或问题时，会在这里提醒你。")}</p><button type="button" className="button button--primary" onClick={onBack}>{t("返回工作台")}</button></div> : (
         <div className="approval-grid">{approvals.map((approval) => <button type="button" key={approval.id} className="approval-preview" onClick={() => onOpen(approval.logicalSessionId)}><span className={`risk-stripe risk-stripe--${approval.risk}`} /><div><span className="request-kind">{approval.type === "user_input" ? t("需要回答") : t("需要确认")}</span><div className="eyebrow">{displayName(approval.machineName)} · {displayName(approval.projectAlias)}</div><h3>{approval.summary}</h3><p>{approval.command || approval.paths?.join(", ")}</p><span className="request-open">{t("打开会话处理 →")}</span></div><ChevronRight size={18} /></button>)}
-          {pendingCommits.map(item => <div key={`commit:${item.id}`} className="commit-reminder-card"><button type="button" className="approval-preview approval-preview--commit" onClick={() => onOpen(item.logicalSessionId)}>
-            <span className="risk-stripe risk-stripe--medium" /><div>
-              <span className="request-kind">{t("未提交改动")}</span>
-              <div className="eyebrow">{displayName(item.machineName)} · {displayName(item.projectAlias)} · {agentName(item.provider)}</div>
-              <h3>{displayName(item.title)}</h3><p className="commit-reminder-description">{t("会话已结束，所在目录仍有未提交改动。")}</p><p>{displayName(item.path)}</p>
-              <span className="request-open">{t("打开会话处理 →")}</span>
-            </div><ChevronRight size={18} />
-          </button><button type="button" className="button button--quiet commit-reminder-dismiss" disabled={!item.dismissalToken || !onDismiss || !!dismissing}
-            title={item.dismissalToken ? t("仅忽略当前改动，出现新改动后会再次提醒") : t("暂时无法识别这批改动，请更新 Agent 后重试")}
-            onClick={() => void dismiss(item)}>{dismissing === item.id ? t("正在忽略…") : t("忽略本次")}</button></div>)}
+
         </div>
       )}
+      <DirectoryReminders items={pendingCommits} onDismiss={onDismiss} onMute={onMute} onOpen={onOpen} onNew={onNew}/>
     </section>
   );
 }
@@ -1438,8 +1610,9 @@ export function CreateSessionDialog({ open, machines, selectedMachineId, initial
   }, [open, machineId, initialProject?.id, provider]);
   const selectableProjects = projectOptions.filter(project => project.machineId === machineId && (project.provider ?? "codex") === provider);
   const selectedProject = selectableProjects.find(project => project.id === projectId);
+  const blocked = projectSessionBlockReason(writableMachines.find(machine => machine.id === machineId), provider);
   if (!open) return null;
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}><section className="modal modal--compact" role="dialog" aria-modal="true" aria-labelledby="new-session-title"><div className="modal-head"><div><h2 id="new-session-title">{t("创建会话")}</h2></div><IconButton label={t("关闭")} disabled={busy} onClick={onClose}><X size={18} /></IconButton></div>{writableMachines.length === 0 ? <div className="modal-empty"><Unplug size={24} /><h3>{t("没有可用主机")}</h3><p>{t("连接在线主机并完成项目发现后，可以创建会话。")}</p></div> : <form className="stack-form" onSubmit={async (event) => { event.preventDefault(); if (!machineId || !selectedProject || !title.trim() || busy || (worktree && (!worktreeInfo || !worktreeBase || worktreeBranchError(worktreeInfo, worktreeBranch)))) return; setBusy(true); try { await onCreate(machineId, projectId, title.trim(), worktree ? { provider, base: worktreeBase, setup: worktreeSetup, ...worktreeBranchInput(worktreeInfo!, worktreeBranch) } : undefined); onClose(); } catch (error) { onToast("danger", errorMessage(error)); } finally { setBusy(false); } }}><label><span>{t("主机")}</span><select value={machineId} onChange={(event) => { setMachineId(event.target.value); setProjectId(""); setProjectOptions([]); }}>{writableMachines.map((item) => <option key={item.id} value={item.id}>{displayName(item.name)}</option>)}</select></label><label><span>{t("项目")}</span><select value={projectId} title={selectedProject?.pathHint} onChange={(event) => setProjectId(event.target.value)} required>{selectableProjects.map((project) => <option key={project.id} value={project.id}>{displayName(project.alias)} · {isWorktree(project) ? t("工作树") : t("主目录")}{isWorktree(project) && project.gitBranch ? ` · ${project.gitBranch}` : ""} · {displayName(project.pathHint)}</option>)}</select></label><label><span>{t("会话名称")}</span><input value={title} onChange={(event) => setTitle(event.target.value)} placeholder={t("例如：修复结算页测试")} required autoFocus /></label>
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}><section className="modal modal--compact" role="dialog" aria-modal="true" aria-labelledby="new-session-title"><div className="modal-head"><div><h2 id="new-session-title">{t("创建会话")}</h2></div><IconButton label={t("关闭")} disabled={busy} onClick={onClose}><X size={18} /></IconButton></div>{writableMachines.length === 0 ? <div className="modal-empty"><Unplug size={24} /><h3>{t("没有可用主机")}</h3><p>{t("连接在线主机并完成项目发现后，可以创建会话。")}</p></div> : <form className="stack-form" onSubmit={async (event) => { event.preventDefault(); if (blocked || !machineId || !selectedProject || !title.trim() || busy || (worktree && (!worktreeInfo || !worktreeBase || worktreeBranchError(worktreeInfo, worktreeBranch)))) return; setBusy(true); try { await onCreate(machineId, projectId, title.trim(), worktree ? { provider, base: worktreeBase, setup: worktreeSetup, ...worktreeBranchInput(worktreeInfo!, worktreeBranch) } : undefined); onClose(); } catch (error) { onToast("danger", errorMessage(error)); } finally { setBusy(false); } }}><label><span>{t("主机")}</span><select value={machineId} onChange={(event) => { setMachineId(event.target.value); setProjectId(""); setProjectOptions([]); }}>{writableMachines.map((item) => <option key={item.id} value={item.id}>{displayName(item.name)}</option>)}</select></label><label><span>{t("项目")}</span><select value={projectId} title={selectedProject?.pathHint} onChange={(event) => setProjectId(event.target.value)} required>{selectableProjects.map((project) => <option key={project.id} value={project.id}>{displayName(project.alias)} · {isWorktree(project) ? t("工作树") : t("主目录")}{isWorktree(project) && project.gitBranch ? ` · ${project.gitBranch}` : ""} · {displayName(project.pathHint)}</option>)}</select></label><label><span>{t("会话名称")}</span><input value={title} onChange={(event) => setTitle(event.target.value)} placeholder={t("例如：修复结算页测试")} required autoFocus /></label>
           <fieldset className="worktree-toggle"><legend>{t("工作目录")}</legend>
             <label className="checkbox-row"><input type="checkbox" checked={worktree} onChange={(event) => setWorktree(event.target.checked)} /><span>{t("使用独立工作目录（新建工作树）")}</span></label>
             <p className="subtle">{t("适合并行开发：新会话使用独立目录和新分支，原项目保留。")}</p>
@@ -1447,97 +1620,59 @@ export function CreateSessionDialog({ open, machines, selectedMachineId, initial
               <WorktreeFields overview={worktreeInfo} disabled={busy} value={{ base: worktreeBase, branch: worktreeBranch, setup: worktreeSetup }} onChange={value => { setWorktreeBase(value.base); setWorktreeBranch(value.branch); setWorktreeSetup(value.setup); }} />
             </>)}
           </fieldset>
-          <p className="subtle">{worktree ? t("将从所选分支新建独立的工作树和分支，会话在其中执行，不与其他会话排队。") : t("会话在所选主机和项目中执行。")}</p><button className="button button--primary button--full" disabled={busy || !selectedProject || (worktree && (!worktreeInfo || !worktreeBase || Boolean(worktreeBranchError(worktreeInfo, worktreeBranch))))}>{busy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />}{wordSpace()}{busy && worktree ? t("正在创建工作树…") : worktree ? t("创建工作树和新会话") : t("创建会话")}</button></form>}</section></div>;
+          <p className="subtle">{blocked ?? (worktree ? t("将从所选分支新建独立的工作树和分支，会话在其中执行，不与其他会话排队。") : t("会话在所选主机和项目中执行。"))}</p><button className="button button--primary button--full" disabled={busy || !selectedProject || Boolean(blocked) || (worktree && (!worktreeInfo || !worktreeBase || Boolean(worktreeBranchError(worktreeInfo, worktreeBranch))))}>{busy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />}{wordSpace()}{busy && worktree ? t("正在创建工作树…") : worktree ? t("创建工作树和新会话") : t("创建会话")}</button></form>}</section></div>;
 }
 
-function projectAliasFromPath(path: string): string {
-  const leaf = path.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
-  return leaf.normalize("NFKD").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9]+$/, "").slice(0, 64) || "project";
+
+function dashboardSession(data?: Dashboard, id?: string) {
+  if (!data || !id) return undefined;
+  return data.sessions.find(session => session.id === id) ?? data.activitySessions?.find(session => session.id === id);
 }
 
-const CUSTOM_PROJECT_LOCATION = "__custom__";
-
-function projectParentPath(path: string): string | undefined {
-  const trimmed = path.trim().replace(/[\\/]+$/, "");
-  if (!trimmed) return path.trim().startsWith("/") ? "/" : undefined;
-  const boundary = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  if (boundary < 0) return undefined;
-  if (boundary === 0) return trimmed[0];
-  if (boundary === 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 3);
-  return trimmed.slice(0, boundary);
-}
-
-function projectLocationOptions(machine: Machine | undefined): Array<{ path: string; projects: string[] }> {
-  const choices = new Map<string, string[]>();
-  for (const project of machine?.projects ?? []) {
-    const parent = projectParentPath(project.pathHint);
-    if (!parent) continue;
-    const projects = choices.get(parent) ?? [];
-    if (!projects.includes(project.alias)) projects.push(project.alias);
-    choices.set(parent, projects);
-  }
-  return [...choices].map(([path, projects]) => ({ path, projects }));
-}
-
-function projectPathAt(parent: string, name: string): string {
-  if (!parent) return name;
-  const separator = parent.includes("\\") && !parent.includes("/") ? "\\" : "/";
-  return parent.endsWith("/") || parent.endsWith("\\") ? `${parent}${name}` : `${parent}${separator}${name}`;
-}
-
-function CreateProjectDialog({ open, machines, selectedMachineId, onClose, onCreate, onToast }: { open: boolean; machines: Machine[]; selectedMachineId?: string; onClose: () => void; onCreate: (machineId: string, path: string, alias: string, createDirectory: boolean) => Promise<void>; onToast: (tone: Toast["tone"], message: string) => void }) {
-  const writableMachines = machines.filter((machine) => machine.reachability === "live" && machine.compatibility === "compatible" && machine.identity === "paired" && machine.maintenanceCapabilities?.includes("project.add"));
-  const [machineId, setMachineId] = useState("");
-  const [location, setLocation] = useState(CUSTOM_PROJECT_LOCATION);
-  const [folderName, setFolderName] = useState("");
-  const [path, setPath] = useState("");
-  const [alias, setAlias] = useState("");
-  const [aliasEdited, setAliasEdited] = useState(false);
-  const [createDirectory, setCreateDirectory] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const activeMachine = writableMachines.find((machine) => machine.id === machineId);
-  const locations = projectLocationOptions(activeMachine);
-  const effectivePath = location === CUSTOM_PROJECT_LOCATION ? path.trim() : folderName.trim() ? projectPathAt(location, folderName.trim()) : "";
-  useEffect(() => {
-    if (!open) return;
-    const machine = writableMachines.find((item) => item.id === selectedMachineId) ?? writableMachines[0];
-    setMachineId(machine?.id ?? "");
-    setLocation(projectLocationOptions(machine)[0]?.path ?? CUSTOM_PROJECT_LOCATION);
-    setFolderName(""); setPath(""); setAlias(""); setAliasEdited(false); setCreateDirectory(true);
-  }, [open, selectedMachineId]);
-  if (!open) return null;
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}><section className="modal modal--compact" role="dialog" aria-modal="true" aria-labelledby="new-project-title"><div className="modal-head"><div><h2 id="new-project-title">{t("创建项目")}</h2></div><IconButton label={t("关闭")} disabled={busy} onClick={onClose}><X size={18} /></IconButton></div>{writableMachines.length === 0 ? <div className="modal-empty"><Unplug size={24} /><h3>{t("没有支持创建项目的在线主机")}</h3><p>{t("请先更新并连接主机上的 Agent。")}</p></div> : <form className="stack-form" onSubmit={async (event) => { event.preventDefault(); if (!machineId || !effectivePath || !alias.trim()) return; setBusy(true); try { await onCreate(machineId, effectivePath, alias.trim(), location === CUSTOM_PROJECT_LOCATION ? createDirectory : true); onClose(); } catch (error) { onToast("danger", errorMessage(error)); } finally { setBusy(false); } }}><label><span>{t("主机")}</span><select value={machineId} onChange={(event) => { const nextMachine = writableMachines.find((machine) => machine.id === event.target.value); setMachineId(event.target.value); setLocation(projectLocationOptions(nextMachine)[0]?.path ?? CUSTOM_PROJECT_LOCATION); setFolderName(""); setPath(""); setAlias(""); setAliasEdited(false); setCreateDirectory(true); }}>{writableMachines.map((machine) => <option key={machine.id} value={machine.id}>{displayName(machine.name)}</option>)}</select></label><label><span>{t("创建位置")}</span><select value={location} title={location === CUSTOM_PROJECT_LOCATION ? t("自定义完整路径") : location} onChange={(event) => { setLocation(event.target.value); setFolderName(""); setPath(""); setAlias(""); setAliasEdited(false); setCreateDirectory(true); }}>{locations.map((choice) => <option key={choice.path} value={choice.path}>{t("{0}（与{1}同级）", choice.path, choice.projects.length === 1 ? choice.projects[0] : count(choice.projects.length, "个项目"))}</option>)}<option value={CUSTOM_PROJECT_LOCATION}>{t("自定义完整路径")}</option></select></label>{location === CUSTOM_PROJECT_LOCATION ? <label><span>{t("项目路径")}</span><input value={path} onChange={(event) => { const next = event.target.value; setPath(next); if (!aliasEdited) setAlias(projectAliasFromPath(next)); }} placeholder={t("例如：/home/me/projects/my-app")} required autoFocus /></label> : <><label><span>{t("新项目文件夹")}</span><input value={folderName} onChange={(event) => { const next = event.target.value; setFolderName(next); if (!aliasEdited) setAlias(projectAliasFromPath(next)); }} pattern="[A-Za-z0-9](?:[A-Za-z0-9._]|-){0,63}" placeholder="my-app" required autoFocus /></label><div className="project-path-preview" aria-live="polite"><span>{t("将创建在")}</span><code>{effectivePath || projectPathAt(location, "my-app")}</code></div></>}<label><span>{t("项目名称")}</span><input value={alias} onChange={(event) => { setAlias(event.target.value); setAliasEdited(true); }} pattern="[A-Za-z0-9](?:[A-Za-z0-9._]|-){0,63}" placeholder="my-app" required /></label>{location === CUSTOM_PROJECT_LOCATION && <label className="checkbox-row"><input type="checkbox" checked={createDirectory} onChange={(event) => setCreateDirectory(event.target.checked)} /><span>{t("路径不存在时创建目录")}</span></label>}<p className="subtle">{location === CUSTOM_PROJECT_LOCATION ? t("路径必须是主机上的绝对路径；只会创建最后一级目录。") : t("新项目会创建在所选目录中，与现有项目位于同一层级。")}</p><button className="button button--primary button--full" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <FolderGit2 size={16} />}{busy ? t("正在创建") : t("创建项目")}</button></form>}</section></div>;
-}
-
-function App() {
+function App({ initialDashboard, initialReadAt = -Infinity }: { initialDashboard?: Dashboard; initialReadAt?: number } = {}) {
   useLocale();
   const liveTheme = useTheme() === "buzhoushan";
   const buzhouDesktop = useBuzhoushanDesktop();
   const [broadcastCanvas,setBroadcastCanvas]=useState(()=>{if(new URLSearchParams(location.search).get("broadcast")==="1")return true;try{return localStorage.getItem("agentfleet.buzhoushan.broadcast-canvas")==="true";}catch{return false;}});
   useEffect(()=>{try{localStorage.setItem("agentfleet.buzhoushan.broadcast-canvas",String(broadcastCanvas));}catch{/* Optional layout preference. */}},[broadcastCanvas]);
-  const buzhouDesktopRef = useRef(buzhouDesktop);
-  buzhouDesktopRef.current = buzhouDesktop;
   const [streamFocus,setStreamFocus] = useState(() => { if(new URLSearchParams(location.search).get("broadcast")==="1")return true;try { return localStorage.getItem("agentfleet.buzhoushan.focus") === "true"; } catch { return false; } });
   useEffect(() => { try { localStorage.setItem("agentfleet.buzhoushan.focus", String(streamFocus)); } catch { /* Optional local layout preference. */ } }, [streamFocus]);
-  const [catalogCollapsed, setCatalogCollapsed] = useState(() => {
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  const [narrowWorkbench, setNarrowWorkbench] = useState(() => window.matchMedia?.("(max-width: 900px)").matches ?? false);
+  useEffect(() => {
+    const media = window.matchMedia?.("(max-width: 900px)");
+    if (!media) return;
+    const sync = () => setNarrowWorkbench(media.matches);
+    media.addEventListener?.("change", sync);
+    sync();
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
+  const [desktopCatalogCollapsed, setCatalogCollapsed] = useState(() => {
     try { return localStorage.getItem(CATALOG_COLLAPSED_KEY) === "true"; } catch { return false; }
   });
   useEffect(() => {
-    try { localStorage.setItem(CATALOG_COLLAPSED_KEY, String(catalogCollapsed)); } catch { /* Layout still works when browser storage is unavailable. */ }
-  }, [catalogCollapsed]);
-  const [dashboard, setDashboard] = useState<Dashboard>();
+    try { localStorage.setItem(CATALOG_COLLAPSED_KEY, String(desktopCatalogCollapsed)); } catch { /* Layout still works when browser storage is unavailable. */ }
+  }, [desktopCatalogCollapsed]);
+  const catalogCollapsed = !narrowWorkbench && desktopCatalogCollapsed;
+  const [dashboard, setDashboard] = useState<Dashboard | undefined>(initialDashboard);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
-  const [authKnown, setAuthKnown] = useState(false);
+  const [registrationSource, setRegistrationSource] = useState<Project>();
+  const [authKnown, setAuthKnown] = useState(Boolean(initialDashboard));
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [route, setRoute] = useState(() => routeFromPath(location.pathname, location.search));
   const view = route.view;
   const routeRef = useRef(route);
   const [machineProviders, setMachineProviders] = useState<Record<string, ProviderId>>({});
   const [hostProviderFilters, setHostProviderFilters] = useState<Record<string, ProviderId | "all">>({});
-  const [selectedMachineId, setSelectedMachineId] = useState<string | undefined>(route.machineId);
-  const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>(route.sessionId);
+  const [selectedMachineId, setSelectedMachineId] = useState<string | undefined>(() => route.machineId ?? dashboardSession(initialDashboard, route.sessionId)?.machineId ?? initialDashboard?.machines[0]?.id);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>(view === "fleet" ? route.sessionId : undefined);
   const [detail, setDetail] = useState<SessionDetail>();
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [sendPreview, setSendPreview] = useState<SendPreview>();
+  useEffect(() => {
+    if (!sendPreview || detail?.session.id !== sendPreview.sessionId || !sendPreviewState(sendPreview, detail).resolved) return;
+    setSendPreview(current => current === sendPreview ? undefined : current);
+  }, [detail, sendPreview]);
+  const [detailLoading, setDetailLoading] = useState(Boolean(selectedSessionId));
   const [connected, setConnected] = useState(false);
   const [globalSearch, setGlobalSearch] = useState<string>();
   const [searchVisit, setSearchVisit] = useState(0);
@@ -1547,47 +1682,90 @@ function App() {
     window.addEventListener('keydown',open);return()=>window.removeEventListener('keydown',open);
   },[Boolean(dashboard)]);
   const [pairOpen, setPairOpen] = useState(false);
+  const [pairVisited, setPairVisited] = useState(false);
+  useEffect(() => { if (pairOpen) setPairVisited(true); }, [pairOpen]);
   const [createOpen, setCreateOpen] = useState(false);
   const [createProject, setCreateProject] = useState<Project>();
   const [settingsMachineId, setSettingsMachineId] = useState<string>();
   const [schedulePrefill, setSchedulePrefill] = useState<{projectId?:string;sessionId?:string}>({});
   const [historyLoading, setHistoryLoading] = useState(false);
+  // Keep bootstrap callbacks stable. applyDashboard empties this store before
+  // switching the signed-in user or client session, including logout.
+  const fileDrafts = useMemo(createFileDraftStore, []);
+  useEffect(() => () => fileDrafts.reset(), [fileDrafts]);
+  const progressPolls = useMemo(createProgressPolls, [dashboard?.user.id, dashboard?.user.clientSessionId]);
+  const progressScope = useMemo(() => ({ polls: progressPolls, broadcast: buzhouDesktop && broadcastCanvas && view === "fleet" }),
+    [progressPolls, buzhouDesktop, broadcastCanvas, view]);
   const [removeMachine, setRemoveMachine] = useState<Machine>();
   useMobileViewport();
   const [toasts, setToasts] = useState<Toast[]>([]);
   const dashboardRef = useRef(dashboard);
   const detailRef = useRef(detail);
   const selectedSessionRef = useRef(selectedSessionId);
+  const lastWorkspace = useRef<{machineId:string;sessionId:string}|undefined>(undefined);
   const detailRequest = useRef<{ generation: number; controller?: AbortController }>({ generation: 0 });
+  // Recently opened sessions: reopening paints instantly and fetches only events after the cursor.
+  const detailCache = useRef(new Map<string, SessionDetail>());
   const inFlightDetail = useRef<{ id: string; promise: Promise<void>; queued: boolean } | undefined>(undefined);
   const dashboardRequest = useRef(0);
+  const lastDashboardRead = useRef(initialReadAt);
+  const syncFleet = useRef<(() => void) | undefined>(undefined);
+  const deferredDetail = useRef(false);
   const dashboardRefresh = useRef({ running: false, queued: false });
   dashboardRef.current = dashboard;
   detailRef.current = detail;
+  useEffect(() => {
+    if (!detail) return;
+    const cache = detailCache.current;
+    cache.delete(detail.session.id); cache.set(detail.session.id, detail);
+    while (cache.size > 6) cache.delete(cache.keys().next().value as string);
+  }, [detail]);
   selectedSessionRef.current = selectedSessionId;
+
+  const applyDashboard = useCallback((next: Dashboard | undefined) => {
+    const previousUser = dashboardRef.current?.user;
+    if (previousUser?.id !== next?.user.id || previousUser?.clientSessionId !== next?.user.clientSessionId) {
+      fileDrafts.reset();
+      detailCache.current.clear();
+      detailRequest.current.controller?.abort();
+      detailRequest.current.generation += 1;
+      detailRef.current = undefined;
+      lastWorkspace.current = undefined;
+      setDetail(undefined);
+      setSendPreview(undefined);
+      setDetailLoading(Boolean(next && selectedSessionRef.current));
+      if (!next) dashboardRequest.current += 1;
+    }
+    dashboardRef.current = next;
+    setDashboard(next);
+  }, [fileDrafts]);
 
   const applyRoute = useCallback((next: AppRoute) => {
     routeRef.current = next;
     setRoute(next);
     if (next.eventId) setSearchVisit(value => value + 1);
-    const id = next.sessionId;
+    const id = next.view === "fleet" ? next.sessionId : undefined;
     if (id !== selectedSessionRef.current) {
       selectedSessionRef.current = id;
       detailRequest.current.controller?.abort();
       detailRequest.current.generation += 1;
       setSelectedSessionId(id);
-      setDetail(undefined);
-      setDetailLoading(Boolean(id));
+      const cached = id ? detailCache.current.get(id) : undefined;
+      setDetail(cached);
+      setDetailLoading(Boolean(id) && !cached);
     }
-    const session = (dashboardRef.current?.activitySessions ?? dashboardRef.current?.sessions)?.find((item) => item.id === id);
+    const session = id ? detailCache.current.get(id)?.session ?? dashboardSession(dashboardRef.current, id) : undefined;
     setSelectedMachineId((current) => next.machineId ?? session?.machineId ?? (id ? undefined : ["security", "approvals"].includes(next.view) ? current : dashboardRef.current?.machines[0]?.id));
   }, []);
 
   const navigate = useCallback((next: AppRoute, replace = false) => {
+    if(next.view==="fleet" && !next.sessionId)lastWorkspace.current=undefined;
     const path = routePath(next);
     if (location.pathname + location.search !== path || location.hash) history[replace ? "replaceState" : "pushState"](history.state, "", path);
     applyRoute(next);
   }, [applyRoute]);
+
+  const goBindAuthenticator = useCallback(() => navigate({view:"security",section:"security"}), [navigate]);
 
   const selectSession = useCallback((id?: string) => {
     navigate({ view: "fleet", ...(id ? { sessionId: id } : { machineId: selectedMachineId }) });
@@ -1595,7 +1773,12 @@ function App() {
 
   const selectMachine = useCallback((id: string) => {
     const data=dashboardRef.current;
-    if(routeRef.current.view!=="hosts" && data) {
+    const route=routeRef.current;
+    const currentId=route.sessionId;
+    const currentHost=currentId && (detailRef.current?.session.id===currentId?detailRef.current.session.machineId:
+      (data?.activitySessions??data?.sessions)?.find(session=>session.id===currentId)?.machineId);
+    if(route.view==="fleet" && currentHost===id)return;
+    if(route.view!=="hosts" && data) {
       const groups=hostSessionGroups(data.activitySessions??data.sessions,data.machines.find(m=>m.id===id));
       const chosen=preferredHostSession(groups,rememberedHostSession(`${data.user.id}:${data.user.clientSessionId}`,id));
       if(chosen) {navigate({view:"fleet",sessionId:chosen});return;}
@@ -1604,6 +1787,11 @@ function App() {
   }, [navigate]);
 
   function setView(next: View) {
+    const previous=lastWorkspace.current;
+    if(next==="fleet" && previous && (previous.machineId===selectedMachineId || routeRef.current.view==="security")){
+      navigate({view:"fleet",sessionId:previous.sessionId});
+      return;
+    }
     navigate({ view: next, ...(["fleet", "hosts", "usage"].includes(next) ? { machineId: selectedMachineId } : {}) });
   }
 
@@ -1624,18 +1812,20 @@ function App() {
     if (dashboardRefresh.current.running) { dashboardRefresh.current.queued = true; return; }
     dashboardRefresh.current.running = true;
     const generation = ++dashboardRequest.current;
+    const startedAt = Date.now();
     try {
       const next = await api.dashboard();
       if (generation !== dashboardRequest.current) return;
-      setDashboard(next);
+      applyDashboard(next);
+      lastDashboardRead.current = startedAt;
       setAuthKnown(true);
       setConnectionFailed(false);
-      const selected = (next.activitySessions ?? next.sessions).find((session) => session.id === selectedSessionRef.current);
+      const selected = dashboardSession(next, selectedSessionRef.current);
       setSelectedMachineId((current) => routeRef.current.machineId ?? selected?.machineId ?? (current && next.machines.some((machine) => machine.id === current) ? current : next.machines[0]?.id));
     } catch (error) {
       if (generation !== dashboardRequest.current) return;
       if (error instanceof ApiError && error.status === 401) {
-        setDashboard(undefined);
+        applyDashboard(undefined);
         setAuthKnown(true);
         setConnectionFailed(false);
       } else {
@@ -1651,10 +1841,10 @@ function App() {
         void refreshDashboard(true);
       }
     }
-  }, [toast]);
+  }, [applyDashboard, toast]);
 
   const loadDetail = useCallback(async function refreshDetail(id?: string, silent = false): Promise<void> {
-    if (id !== selectedSessionRef.current) return;
+    if (!dashboardRef.current || id !== selectedSessionRef.current) return;
     const active = inFlightDetail.current;
     if (id && active?.id === id && !detailRequest.current.controller?.signal.aborted) {
       active.queued = true;
@@ -1670,12 +1860,12 @@ function App() {
     inFlightDetail.current = pending;
     pending.promise = (async () => {
       try {
-        const previous = detailRef.current;
+        const previous = detailRef.current?.session.id === id ? detailRef.current : detailCache.current.get(id);
         const incoming = previous?.session.id === id ? await api.session(id, controller.signal, previous) : await api.session(id, controller.signal);
-        if (generation === detailRequest.current.generation && id === selectedSessionRef.current) {
+        if (generation === detailRequest.current.generation && id === selectedSessionRef.current && incoming.session.id === id) {
           setSelectedMachineId(incoming.session.machineId);
           setDetail((current) => {
-            const snapshot = buzhouDesktopRef.current ? preserveBuzhoushanStream(current, incoming) : incoming;
+            const snapshot = preserveBuzhoushanStream(current, incoming);
             const next = current?.session.id === incoming.session.id
               ? { ...snapshot, commands: mergeCommandReceipts(current.commands ?? [], incoming.commands ?? []) } : snapshot;
             if (current?.session.cloudImageRevision !== next.session.cloudImageRevision) return next;
@@ -1688,8 +1878,19 @@ function App() {
         }
       } catch (error) {
         if (!controller.signal.aborted && generation === detailRequest.current.generation) {
-          if (error instanceof ApiError && error.code === "SESSION_DELETED") { toast("info",t("主机已确认删除，会话已从面板移除。")); navigate({view:"fleet",machineId:detailRef.current?.session.machineId}); }
-          else if (!silent) toast("danger",errorMessage(error));
+          if (error instanceof ApiError && (error.code === "SESSION_DELETED" || error.code === "PANEL_RESOURCE_DELETED")) {
+            fileDrafts.discard(id);
+            detailCache.current.delete(id);
+            toast("info", error.code === "SESSION_DELETED" ? t("主机已确认删除，会话已从面板移除。") : t("已永久删除"));
+            navigate({view:"fleet",machineId:detailRef.current?.session.machineId});
+          } else if (error instanceof ApiError && error.status === 401) {
+            applyDashboard(undefined);
+          } else if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+            fileDrafts.discard(id);
+            const wasCached = detailCache.current.delete(id);
+            setDetail(undefined);
+            if (!silent || wasCached) toast("danger", errorMessage(error));
+          } else if (!silent) toast("danger", errorMessage(error));
         }
       } finally {
         if (generation === detailRequest.current.generation) setDetailLoading(false);
@@ -1698,7 +1899,7 @@ function App() {
       }
     })();
     return pending.promise;
-  }, [toast,navigate]);
+  }, [applyDashboard, navigate, toast, fileDrafts]);
 
   const applyVolatile = useCallback((update: VolatileUpdate) => {
     setDetail((current) => {
@@ -1732,15 +1933,18 @@ function App() {
     });
   }, []);
 
-  useEffect(() => { void loadDashboard(); }, [loadDashboard]);
+  useEffect(() => { if (!initialDashboard) void loadDashboard(); }, [loadDashboard, initialDashboard]);
   useEffect(() => {
     if (!connectionFailed) return;
     const reconnect = () => { if (document.visibilityState !== "hidden") void loadDashboard(true); };
     const timer = window.setInterval(reconnect, 5_000);
-    window.addEventListener("online", reconnect);
-    window.addEventListener("focus", reconnect);
+    // Startup has no authenticated workspace to run the foreground reconciler.
+    if (!dashboard) {
+      window.addEventListener("online", reconnect);
+      window.addEventListener("focus", reconnect);
+    }
     return () => { window.clearInterval(timer); window.removeEventListener("online", reconnect); window.removeEventListener("focus", reconnect); };
-  }, [connectionFailed, loadDashboard]);
+  }, [connectionFailed, dashboard?.user.id, loadDashboard]);
   useEffect(() => {
     // The collection URL selects a default once, then records its stable ID.
     // Explicit missing/deleted IDs stay visible instead of silently selecting another host.
@@ -1748,58 +1952,134 @@ function App() {
       navigate({ view: route.view, machineId: selectedMachineId }, true);
     }
   }, [dashboard, selectedMachineId, route, navigate]);
-  useEffect(() => { if (dashboard) void loadDetail(selectedSessionId); }, [dashboard?.user.id, selectedSessionId]);
+  useEffect(() => {
+    const summary = dashboardSession(dashboardRef.current, selectedSessionId);
+    if (allowAssetPreload() && (route.view === "conclusions" || (summary && summary.sessionSeq > 0))) preloadMarkdownMessage();
+  }, [selectedSessionId, route.view]);
+  useEffect(() => {
+    // Background deep links omit history during bootstrap. Leave the matching
+    // detail read to the foreground reconciler as well.
+    deferredDetail.current = Boolean(selectedSessionId && document.visibilityState === "hidden");
+    if (dashboard && !deferredDetail.current) void loadDetail(selectedSessionId, Boolean(selectedSessionId && detailCache.current.has(selectedSessionId)));
+  }, [dashboard?.user.id, dashboard?.user.clientSessionId, selectedSessionId]);
   useEffect(() => {
     if (!dashboard) return;
-    let refreshTimer: number | undefined;
-    const unsubscribe = subscribeToFleet(() => { const focused = detailRef.current?.session ?? dashboardRef.current?.sessions.find((session) => session.id === selectedSessionRef.current); return focused ? [focused] : []; }, (change) => {
-      if (document.visibilityState === "hidden") return;
+    let detailTimer: number | undefined;
+    let pendingSessionId: string | undefined;
+    let reconcileTimer: number | undefined;
+    let lastReconcile = -Infinity;
+    let firstSocketOpen = true;
+    const visible = () => document.visibilityState !== "hidden";
+    const scheduleReconcile = (networkRestored = false) => {
+      if (!visible() || reconcileTimer !== undefined || (!networkRestored && !deferredDetail.current && Date.now() - lastReconcile < 1500)) return;
+      // Focus, visibility and socket open can all describe the same resume.
+      reconcileTimer = window.setTimeout(() => {
+        reconcileTimer = undefined;
+        if (!visible()) return;
+        lastReconcile = Date.now();
+        window.clearTimeout(detailTimer);
+        detailTimer = undefined;
+        void loadDashboard(true);
+        const id = selectedSessionRef.current;
+        const silent = !deferredDetail.current || Boolean(id && detailCache.current.has(id));
+        deferredDetail.current = false;
+        void loadDetail(id, silent);
+      }, 100);
+    };
+    const unsubscribe = subscribeToFleet(() => {
+      const id = selectedSessionRef.current;
+      const focused = detailRef.current?.session.id === id ? detailRef.current?.session : dashboardSession(dashboardRef.current, id);
+      return focused ? [focused] : [];
+    }, (change) => {
+      if (!visible()) return;
       if (change?.type === "machine.changed") {
         const machine = change.machine;
         if (machine) setDashboard(current => current ? { ...current, machines: current.machines.map(m => m.id === machine.id ? machine : m) } : current);
         return;
       }
-      // Persisted events refresh only the focused detail. Deltas render immediately.
-      if (!change) void loadDashboard(true);
-      if (refreshTimer !== undefined) return;
-      refreshTimer = window.setTimeout(() => { refreshTimer = undefined; void loadDetail(selectedSessionRef.current, true); }, 750);
+      if (!change) {
+        // This subscription starts after the initial dashboard read. A quick
+        // first handshake also sends a snapshot for the selected session.
+        const freshInitialRead = firstSocketOpen && Date.now() - lastDashboardRead.current < 1500;
+        firstSocketOpen = false;
+        if (!freshInitialRead) scheduleReconcile();
+        return;
+      }
+      // Real session notifications must still refresh after a resume read has
+      // started, including approvals arriving without a new history sequence.
+      const id = selectedSessionRef.current;
+      if (!id || (change.logicalSessionId && change.logicalSessionId !== id) || reconcileTimer !== undefined) return;
+      if (detailTimer !== undefined && pendingSessionId === id) return;
+      window.clearTimeout(detailTimer);
+      pendingSessionId = id;
+      detailTimer = window.setTimeout(() => {
+        detailTimer = undefined;
+        if (visible() && selectedSessionRef.current === id) void loadDetail(id, true);
+      }, 750);
     }, setConnected, applyVolatile);
-    const reconcile = window.setInterval(() => {
-      if (document.visibilityState !== "hidden") { void loadDashboard(true); void loadDetail(selectedSessionRef.current, true); }
-    }, 30_000);
-    return () => { window.clearTimeout(refreshTimer); window.clearInterval(reconcile); unsubscribe(); };
-  }, [dashboard?.user.id, loadDashboard, loadDetail, applyVolatile]);
+    syncFleet.current = unsubscribe.syncSubscriptions;
+    const onResume = () => scheduleReconcile();
+    const onOnline = () => scheduleReconcile(true);
+    const reconcile = window.setInterval(onResume, 30_000);
+    window.addEventListener("focus", onResume);
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.clearTimeout(detailTimer);
+      window.clearTimeout(reconcileTimer);
+      window.clearInterval(reconcile);
+      window.removeEventListener("focus", onResume);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onResume);
+      syncFleet.current = undefined;
+      unsubscribe();
+    };
+  }, [dashboard?.user.id, dashboard?.user.clientSessionId, loadDashboard, loadDetail, applyVolatile]);
+  // Switch subscriptions after starting the detail read so the first
+  // revision can be compared against that request. Unknown sessions join
+  // when detail arrives, without keeping the old stream alive meanwhile.
+  useEffect(() => { syncFleet.current?.(); }, [selectedSessionId, detail?.session.id, dashboard?.sessions]);
+  const pollingSessionId = detail?.commands?.some(command => commandPending(command) || command.state === "unknown")
+    ? detail.session.id : undefined;
   useEffect(() => {
-    if (!dashboard) return;
-    const refresh = () => { if (document.visibilityState !== "hidden") { void loadDashboard(true); void loadDetail(selectedSessionRef.current, true); } };
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); };
-  }, [dashboard?.user.id, loadDashboard, loadDetail]);
-  useEffect(() => {
-    if (!(detail?.commands ?? []).some((command) => commandPending(command) || command.state === "unknown")) return;
-    const id = detail!.session.id;
+    if (!pollingSessionId) return;
+    const id = pollingSessionId;
     const controller = new AbortController();
     let checking = false;
     const refresh = async () => {
-      if (checking || document.visibilityState === "hidden") return;
+      if (checking || document.visibilityState === "hidden" || detailRef.current?.session.id !== id) return;
+      const tracked = (detailRef.current.commands ?? []).filter(command => commandPending(command) || command.state === "unknown");
+      if (!tracked.length) return;
       checking = true;
       try {
         // Receipts must settle even if history is slow, unavailable, or streaming.
-        const commands = await api.commandReceipts(id, controller.signal);
-        if (!controller.signal.aborted && selectedSessionRef.current === id) setDetail(current => current?.session.id === id
-          ? { ...current, commands: mergeCommandReceipts(current.commands ?? [], commands) } : current);
+        const updates = await api.commandReceipts(id, tracked.map(command => command.id), controller.signal);
+        const snapshot = detailRef.current;
+        if (controller.signal.aborted || selectedSessionRef.current !== id || snapshot?.session.id !== id || !snapshot.commands) return;
+        const merged = mergePolledReceipts(snapshot.commands, updates);
+        if (merged === snapshot.commands) return;
+        setDetail(current => {
+          if (current?.session.id !== id || !current.commands) return current;
+          const commands = current.commands === snapshot.commands ? merged : mergePolledReceipts(current.commands, updates);
+          return commands === current.commands ? current : { ...current, commands };
+        });
+        // A changed receipt can affect the turn, queue, lease or approvals.
+        void loadDetail(id, true);
       } catch { /* Keep the actual pending state and retry this read, never resend. */ }
       finally { checking = false; }
-      if (!controller.signal.aborted && selectedSessionRef.current === id) { void loadDetail(id, true); }
     };
     void refresh();
     const timer = window.setInterval(() => { void refresh(); }, 3_000);
     return () => { window.clearInterval(timer); controller.abort(); };
-  }, [detail?.session.id, detail?.commands?.map((command) => `${command.id}:${command.state}`).join("|"), loadDetail, loadDashboard]);
+  }, [pollingSessionId, loadDetail]);
 
   const selectedMachine = useMemo(() => dashboard?.machines.find((machine) => machine.id === selectedMachineId), [dashboard, selectedMachineId]);
-  const selectedProvider = machineProviders[selectedMachineId ?? ""] ?? "codex";
+  // Pin the project and provider on the first catalog request. Waiting for
+  // detail here aborts an unpinned request and can briefly query the wrong host.
+  const displayedSession = detail && detail.session.id === selectedSessionId ? detail.session : undefined;
+  const catalogSession = displayedSession ?? dashboardSession(dashboard, selectedSessionId);
+  const selectedProvider = catalogSession && catalogSession.machineId === selectedMachineId
+    ? catalogSession.provider ?? "codex" : machineProviders[selectedMachineId ?? ""] ?? "codex";
   const providerMachines = dashboard?.machines.filter(machine => selectedProvider === "codex" || machine.agentRuntimes?.[selectedProvider]?.installed).map(machine => ({ ...machine, projects: machine.projects.filter(project => (project.provider ?? "codex") === selectedProvider) })) ?? [];
   function selectProvider(provider: ProviderId) {
     if (!selectedMachineId || provider !== "codex" && !selectedMachine?.agentRuntimes?.[provider]?.installed) return;
@@ -1807,8 +2087,8 @@ function App() {
     navigate({ view: "fleet", machineId: selectedMachineId });
   }
 
-  const displayedSession = detail && detail.session.id === selectedSessionId ? detail.session : undefined;
   useEffect(()=>{
+    if(displayedSession)lastWorkspace.current={machineId:displayedSession.machineId,sessionId:displayedSession.id};
     if(dashboard && displayedSession) rememberHostSession(`${dashboard.user.id}:${dashboard.user.clientSessionId}`,displayedSession.machineId,displayedSession.id);
   },[dashboard?.user.id,dashboard?.user.clientSessionId,displayedSession?.id,displayedSession?.machineId]);
   useEffect(() => {
@@ -1818,35 +2098,47 @@ function App() {
   }, [displayedSession?.id, displayedSession?.provider]);
 
   if (!authKnown) return <main className="boot-screen"><span className="brand-glyph"><Radio size={19} /></span><LoaderCircle className="spin" size={22} /><span role="status">{t(connectionFailed ? "正在重新连接" : "正在接入 Control Plane")}</span>{connectionFailed && <button type="button" onClick={() => void loadDashboard(true)}>{t("重试")}</button>}</main>;
-  if (!dashboard) return <LoginPage onLogin={(next) => { setDashboard(next); const session = next.sessions.find((item) => item.id === selectedSessionRef.current); setSelectedMachineId(routeRef.current.machineId ?? session?.machineId ?? next.machines[0]?.id); }} />;
+  if (!dashboard) return <RouteLoadBoundary><Suspense fallback={<p role="status">{t("正在加载…")}</p>}><LoginPage appleWeb={api.loginAppleWeb?.()} onLogin={(next) => { applyDashboard(next); const session = next.sessions.find((item) => item.id === selectedSessionRef.current); setSelectedMachineId(routeRef.current.machineId ?? session?.machineId ?? next.machines[0]?.id); }} /></Suspense></RouteLoadBoundary>;
 
   // A mutation receipt confirms submission; refreshing history must not hold the composer or dialog open.
   async function refreshAll() { await Promise.all([loadDashboard(true), loadDetail(selectedSessionId, true)]); }
+  async function refreshCatalogAfterArchive() {
+    setCatalogRevision(value => value + 1);
+    await refreshAll();
+  }
   async function loadEarlierHistory() {
     const current = detailRef.current;
     if (!current || current.historyPage?.nextBeforeSeq == null || historyLoading) return;
-    const id = current.session.id;
+    const id = current.session.id, beforeSeq = current.historyPage.nextBeforeSeq;
     setHistoryLoading(true);
     try {
-      const page = await api.history(id, current.historyPage.nextBeforeSeq);
+      const page = await api.history(id, beforeSeq);
       setDetail((latest) => {
-        if (!latest || latest.session.id !== id || latest.session.contentEpoch !== page.contentEpoch || latest.session.projectionEpoch !== page.projectionEpoch) return latest;
-        const events = [...page.events.filter((event) => !latest.events.some((existing) => existing.id === event.id)), ...latest.events].sort((left, right) => left.sessionSeq - right.sessionSeq);
+        if (!latest || latest.session.id !== id || latest.historyPage?.nextBeforeSeq !== beforeSeq ||
+            latest.session.contentEpoch !== page.contentEpoch || latest.session.projectionEpoch !== page.projectionEpoch) return latest;
+        const loadedIds = new Set(latest.events.map(event => event.id));
+        const events = [...page.events.filter(event => !loadedIds.has(event.id)), ...latest.events].sort((left, right) => left.sessionSeq - right.sessionSeq);
         return { ...latest, events, historyPage: { ...latest.historyPage!, nextBeforeSeq: page.nextBeforeSeq } };
       });
     } catch (error) { toast("danger", errorMessage(error)); } finally { setHistoryLoading(false); }
   }
   function openCreate(project?: Project) { setCreateProject(project); setCreateOpen(true); }
-  async function submitCommand(input: Parameters<typeof api.command>[1]) {
-    if (!detail || detail.session.id !== selectedSessionRef.current) throw new Error(t("会话已切换，请在当前会话重试"));
+  async function submitCommand(input: Parameters<typeof api.command>[1], onSubmit?: (mutationId: string) => void) {
+    if (!dashboard || !detail || detail.session.id !== selectedSessionRef.current) throw new Error(t("会话已切换，请在当前会话重试"));
     const sessionId = detail.session.id;
-    const storageKey = `agentfleet.mutation:${dashboard!.user.id}:${sessionId}`;
+    const { id: userId, clientSessionId } = dashboard.user;
+    const storageKey = `agentfleet.mutation:${userId}:${sessionId}`;
     const signature = JSON.stringify({ ...input, clientMutationId: undefined });
     let clientMutationId = input.clientMutationId;
     try {
       clientMutationId = commandMutationId(sessionStorage, storageKey, signature, clientMutationId, detailRef.current?.commands ?? []);
     } catch { /* Some browsers deny access to sessionStorage itself. */ }
-    const result = await api.command(sessionId, { ...input, clientMutationId });
+    onSubmit?.(clientMutationId);
+    const commandInput = { ...input, clientMutationId };
+    const heldLease = input.type === "turn.start" ? detail.session.controlLease : undefined;
+    const result = await (heldLease ? api.command(sessionId, commandInput, heldLease) : api.command(sessionId, commandInput));
+    const currentUser = dashboardRef.current?.user;
+    if (currentUser?.id !== userId || currentUser.clientSessionId !== clientSessionId) return result;
     try { rememberCommandReceipt(sessionStorage, storageKey, clientMutationId, result.command.id); } catch { /* Storage unavailable. */ }
     if (result.command.id) setDetail((current) => current?.session.id === sessionId ? {
       ...current, commands: mergeCommandReceipts(current.commands ?? [], [result.command, ...(current.commands ?? []).filter((command) => command.id !== result.command.id)]),
@@ -1879,8 +2171,7 @@ function App() {
     const source = detail.session;
     try {
       const result = await api.createSession(source.machineId, source.projectId, t("{0} · 新会话", source.title));
-      setSelectedMachineId(source.machineId);
-      selectSession(result.session.id);
+      if(routeRef.current.sessionId===source.id){setSelectedMachineId(source.machineId);selectSession(result.session.id);}
       toast("success", t("已在同项目新建会话，不继承旧会话上下文"));
       void loadDashboard(true);
     } catch (error) {
@@ -1909,15 +2200,51 @@ function App() {
       throw error;
     }
   }
-  async function sendPrompt(prompt: string, settings?: TurnSettings, images?: string[], additions?: TurnAdditions) { if (parseCodexCommand(prompt)) throw new Error(t("请使用面板命令入口；未将斜杠命令作为聊天消息发送。")); if (!detail) return; try { await submitCommand({ type: "turn.start", payload: { prompt, ...(images?.length ? { images } : {}), ...additions, ...(settings ? { settings } : {}) }, clientMutationId: crypto.randomUUID(), precondition: { executionSegmentId: detail.session.executionSegmentId, threadControlVersion: detail.session.threadControlVersion, expectedActiveTurnId: null, projectLeaseVersion: detail.session.projectLeaseVersion } }); toast("info", t("消息已提交，等待主机处理")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
-  async function queuePrompt(prompt: string, settings?: TurnSettings, images?: string[], additions?: TurnAdditions) { if (parseCodexCommand(prompt)) throw new Error(t("请使用面板命令入口；未将斜杠命令作为聊天消息发送。")); if (!detail) throw new Error(t("会话已切换，请在当前会话重试")); try { await submitCommand({ type: "turn.queue", payload: { prompt, ...(images?.length ? { images } : {}), ...additions, ...(settings ? { settings } : {}) }, clientMutationId: crypto.randomUUID(), expiresInSeconds: 3600, precondition: { executionSegmentId: detail.session.executionSegmentId, threadControlVersion: detail.session.threadControlVersion, expectedActiveTurnId: detail.session.activeTurnId ?? null, projectLeaseVersion: detail.session.projectLeaseVersion, queueVersion: detail.session.queueVersion } }); toast("info", t("排队请求已提交，请查看操作进度")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
-  async function steerPrompt(prompt: string, images?: string[], additions?: TurnAdditions) { if (parseCodexCommand(prompt)) throw new Error(t("请使用面板命令入口；未将斜杠命令作为聊天消息发送。")); if (!detail?.session.activeTurnId) return; try { await submitCommand({ type: "turn.steer", payload: { prompt, ...(images?.length ? { images } : {}), ...additions }, clientMutationId: crypto.randomUUID(), precondition: { nativeTurnId: detail.session.activeTurnId, turnControlVersion: detail.session.turnControlVersion } }); toast("info", t("追加请求已提交，等待主机确认")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
+  async function sendPrompt(prompt: string, settings?: TurnSettings, images?: string[], additions?: TurnAdditions) {
+    if (!detail) throw new Error(t("会话已切换，请在当前会话重试"));
+    const session = detail.session;
+    if (session.provider !== "grok" && session.provider !== "antigravity" && (parseComposerCommand(prompt) || parseCodexCommand(prompt))) {
+      throw new Error(t("请使用面板命令入口；未将斜杠命令作为聊天消息发送。"));
+    }
+    let preview: SendPreview | undefined;
+    try {
+      await submitCommand({
+        type: "turn.start",
+        payload: { prompt, ...(images?.length ? { images } : {}), ...additions, ...(settings ? { settings } : {}) },
+        clientMutationId: crypto.randomUUID(),
+        precondition: {
+          executionSegmentId: session.executionSegmentId,
+          threadControlVersion: session.threadControlVersion,
+          expectedActiveTurnId: null,
+          projectLeaseVersion: session.projectLeaseVersion,
+        },
+      }, mutationId => {
+        preview = {
+          sessionId: session.id,
+          contentEpoch: session.contentEpoch,
+          mutationId,
+          prompt,
+          occurredAt: new Date().toISOString(),
+        };
+        setSendPreview(preview);
+      });
+      void loadDetail(session.id, true);
+    } catch (error) {
+      if (preview) setSendPreview(current => current === preview ? undefined : current);
+      toast("danger", errorMessage(error));
+      throw error;
+    }
+  }
+  async function queuePrompt(prompt: string, settings?: TurnSettings, images?: string[], additions?: TurnAdditions) { if (parseComposerCommand(prompt) || parseCodexCommand(prompt)) throw new Error(t("请使用面板命令入口；未将斜杠命令作为聊天消息发送。")); if (!detail) throw new Error(t("会话已切换，请在当前会话重试")); try { await submitCommand({ type: "turn.queue", payload: { prompt, ...(images?.length ? { images } : {}), ...additions, ...(settings ? { settings } : {}) }, clientMutationId: crypto.randomUUID(), expiresInSeconds: 3600, precondition: { executionSegmentId: detail.session.executionSegmentId, threadControlVersion: detail.session.threadControlVersion, expectedActiveTurnId: detail.session.activeTurnId ?? null, projectLeaseVersion: detail.session.projectLeaseVersion, queueVersion: detail.session.queueVersion } }); toast("info", t("排队请求已提交，请查看操作进度")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
+  async function steerPrompt(prompt: string, images?: string[], additions?: TurnAdditions) { if (parseComposerCommand(prompt) || parseCodexCommand(prompt)) throw new Error(t("请使用面板命令入口；未将斜杠命令作为聊天消息发送。")); if (!detail?.session.activeTurnId) return; try { await submitCommand({ type: "turn.steer", payload: { prompt, ...(images?.length ? { images } : {}), ...additions }, clientMutationId: crypto.randomUUID(), precondition: { nativeTurnId: detail.session.activeTurnId, turnControlVersion: detail.session.turnControlVersion } }); toast("info", t("追加请求已提交，等待主机确认")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
   async function cancelQueuedTurn(queueItemId: string) { if (!detail) return; try { await api.cancelQueuedTurn(detail.session.id, queueItemId); toast("info", t("队列项已取消")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
   async function cancelTurn() { if (!detail?.session.activeTurnId) return; try { await submitCommand({ type: "turn.cancel", payload: {}, clientMutationId: crypto.randomUUID(), precondition: { nativeTurnId: detail.session.activeTurnId, turnControlVersion: detail.session.turnControlVersion } }); toast("info", t("停止请求已提交，等待主机确认")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
-  async function decideApproval(decision: "accept" | "decline") { const approval = detail?.approval; if (!approval) return; try { await api.decideApproval(approval.id, { decision, approvalVersion: approval.approvalVersion, actionHash: approval.actionHash }); toast(decision === "accept" ? "success" : "info", decision === "accept" ? approval.planExit ? t("已批准计划执行") : t("已仅本次允许") : approval.planExit ? t("已拒绝开始执行，保留计划阶段") : t("已拒绝操作")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
+  async function decideApproval(decision: "accept" | "decline") { const approval = detail?.approval; if (!approval) return; try { await api.decideApproval(approval.id, { decision, approvalVersion: approval.approvalVersion, actionHash: approval.actionHash, appServerEpoch: approval.appServerEpoch }); toast(decision === "accept" ? "success" : "info", decision === "accept" ? approval.planExit ? t("已批准计划执行") : t("已仅本次允许") : approval.planExit ? t("已拒绝开始执行，保留计划阶段") : t("已拒绝操作")); void refreshAll(); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
   async function updateMachineAlias(alias: string | null) { if (!selectedMachine) return; try { await api.updateMachineAlias(selectedMachine.id, alias); toast("success", alias ? t("主机显示名称已改为 {0}", alias) : t("已恢复显示真实 hostname")); await loadDashboard(true); } catch (error) { toast("danger", errorMessage(error)); throw error; } }
 
-  const pendingCount = dashboard.stats.approvals + (dashboard.pendingCommits?.length ?? 0);
+  const pendingCount = dashboard.stats.approvals;
+  const catalogVisible = !catalogCollapsed && !(buzhouDesktop && streamFocus) && !(narrowWorkbench && (displayedSession || detailLoading))
+    && !(selectedSessionId && detailLoading && !catalogSession);
 
   async function dismissCommit(item: PendingCommit) {
     if (!item.dismissalToken) return;
@@ -1926,6 +2253,19 @@ function App() {
     setDashboard(current => current ? { ...current, pendingCommits: current.pendingCommits?.filter(row => row.id !== item.id || row.dismissalToken !== item.dismissalToken) } : current);
     await loadDashboard(true);
   }
+  async function muteDirectory(item: PendingCommit) {
+    await api.setDirectoryReminderEnabled(item.id, false);
+    dashboardRequest.current++;
+    setDashboard(current => current ? { ...current, pendingCommits: current.pendingCommits?.filter(row => row.id !== item.id) } : current);
+    await loadDashboard(true);
+  }
+  function createForDirectory(item: PendingCommit, project: DirectoryProject) {
+    const existing=dashboard!.machines.flatMap(m=>m.projects).find(p=>p.id===project.id);
+    if(existing){openCreate(existing);return;}
+    void api.projects({machineId:item.machineId,provider:project.provider,includeProjectId:project.id}).then(page=>{
+      const found=page.items.find(p=>p.id===project.id);if(found)openCreate(found);else toast("danger",t("提醒已变化，请刷新后重试"));
+    }).catch(error=>toast("danger",errorMessage(error)));
+  }
   function openApproval(sessionId: string) { selectSession(sessionId); }
   function openScheduled(projectId?: string, sessionId?: string) {
     setSchedulePrefill({ projectId, sessionId });
@@ -1933,29 +2273,44 @@ function App() {
   }
 
   return (
-    <div className={`app-shell${buzhouDesktop && view === "fleet" && broadcastCanvas ? " buzhou-broadcast" : ""}${buzhouDesktop && view === "fleet" && streamFocus ? " buzhou-focus" : ""}${view === "fleet" && (displayedSession || detailLoading) ? " app-shell--conversation" : ""}`}>
+    <FileDraftContext.Provider value={fileDrafts}><ProgressScope.Provider value={progressScope}><FavoriteAction.Provider value={async (id, enabled) => {
+      try {
+        await api.setFavorite(id, enabled);
+        setCatalogRevision(value => value + 1);
+        await loadDashboard(true);
+      } catch (error) { toast("danger", errorMessage(error)); }
+    }}><ArchiveProvider goBind={goBindAuthenticator} onChanged={refreshCatalogAfterArchive}><div className={`app-shell${buzhouDesktop && view === "fleet" && broadcastCanvas ? " buzhou-broadcast" : ""}${buzhouDesktop && view === "fleet" && streamFocus ? " buzhou-focus" : ""}${view === "fleet" && (displayedSession || detailLoading) ? " app-shell--conversation" : ""}`}>
       <header className="topbar">
         <div className="brand-lockup"><span className="brand-glyph"><ThemeEmblem /></span><span>AgentFleets</span></div>
         <WorldClocks side="left" />
         <nav className="primary-nav" aria-label={t("主导航")}>
           <button aria-current={view === "fleet" ? "page" : undefined} aria-label={t("工作台")} className={view === "fleet" ? "active" : ""} onClick={() => { setView("fleet"); }}><MonitorDot size={16} /><NavText full="工作台" compact="工作" /></button>
           <button aria-current={view === "hosts" ? "page" : undefined} aria-label={t("主机")} className={view === "hosts" ? "active" : ""} onClick={() => { setView("hosts"); }}><Server size={16} /><NavText full="主机" compact="主机" /></button>
-          {(pendingCount > 0 || view === "approvals") && <button aria-current={view === "approvals" ? "page" : undefined} aria-label={pendingCount > 0 ? `${t("待处理")} ${pendingCount}` : t("待处理")} className={view === "approvals" ? "active" : ""} onClick={() => { setView("approvals"); }}><KeyRound size={16} /><NavText full="待处理" compact="待办" />{pendingCount > 0 && <span className="nav-count">{pendingCount}</span>}</button>}
+          {(pendingCount > 0 || !!dashboard.pendingCommits?.length || view === "approvals") && <button aria-current={view === "approvals" ? "page" : undefined} aria-label={pendingCount > 0 ? `${t("待处理")} ${pendingCount}` : t("待处理")} className={view === "approvals" ? "active" : ""} onClick={() => { setView("approvals"); }}><KeyRound size={16} /><NavText full="待处理" compact="待办" />{pendingCount > 0 && <span className="nav-count">{pendingCount}</span>}</button>}
           <button aria-current={view === "scheduled" ? "page" : undefined} aria-label={t("定时任务")} className={view === "scheduled" ? "active" : ""} onClick={() => openScheduled()}><Clock3 size={16}/><NavText full="定时任务" compact="定时" /></button>
           <button aria-current={view === "usage" ? "page" : undefined} aria-label={t("消耗")} className={view === "usage" ? "active" : ""} onClick={() => { setView("usage"); }}><BarChart3 size={16} /><NavText full="消耗" compact="消耗" /></button>
-          <button aria-current={view === "security" ? "page" : undefined} aria-label={t("设置")} className={view === "security" ? "active" : ""} onClick={() => { setSettingsMachineId(undefined); setView("security"); }}><ShieldCheck size={16} /><NavText full="设置" compact="设定" /></button>
+          <button aria-current={view === "security" ? "page" : undefined} aria-label={t("设置")} className={view === "security" ? "active" : ""} onClick={() => { setSettingsMachineId(undefined); setView("security"); }}><Settings size={16} /><NavText full="设置" compact="设置" /></button>
           {dashboard.user.platformAdmin === true && <button aria-current={view === "admin" ? "page" : undefined} aria-label={t("管理")} className={view === "admin" ? "active" : ""} onClick={() => setView("admin")}><ShieldCheck size={16} /><NavText full="管理" compact="管理" /></button>}
         </nav>
         <WorldClocks side="right" />
-        <div className="topbar-actions"><button type="button" className="global-search-trigger" aria-label={t("全局会话搜索")} title={t("全局会话搜索")+" (Ctrl / ⌘ K)"} onClick={()=>setGlobalSearch('')}><Search size={17}/><span>{t("搜索")}</span><kbd>⌘ / Ctrl K</kbd></button>{buzhouDesktop && view === "fleet" && <BuzhoushanBroadcastControl enabled={broadcastCanvas} onChange={setBroadcastCanvas}/>} {buzhouDesktop && view === "fleet" && <button type="button" className="buzhou-focus-toggle" aria-pressed={streamFocus} title={t("聚焦任务与过程；不会隐藏对话和输出中的敏感内容")} onClick={()=>setStreamFocus(!streamFocus)}>{streamFocus?t("退出直播聚焦"):t("直播聚焦")}</button>}<PanelVoiceControl liveInteractions={liveTheme} machines={dashboard.machines} onOpenSession={id=>{setView("fleet");selectSession(id);}}/><LanguageSwitcher compact /><span className="account-label">{displayName(dashboard.user.displayName)}</span><IconButton label={t("退出登录")} onClick={async () => { try { await api.logout(); window.dispatchEvent(new Event("agentfleet:logout")); setDashboard(undefined); setConnected(false); } catch (error) { toast("danger", errorMessage(error)); } }}><LogOut size={16} /></IconButton></div>
+        <div className="topbar-actions"><button type="button" className="global-search-trigger" aria-label={t("全局会话搜索")} title={t("全局会话搜索")+" (Ctrl / ⌘ K)"} onClick={()=>setGlobalSearch('')}><Search size={17}/><span>{t("搜索")}</span><kbd>⌘ / Ctrl K</kbd></button>{buzhouDesktop && view === "fleet" && <BuzhoushanBroadcastControl enabled={broadcastCanvas} onChange={setBroadcastCanvas}/>} {buzhouDesktop && view === "fleet" && <button type="button" className="buzhou-focus-toggle" aria-pressed={streamFocus} title={t("聚焦任务与过程；不会隐藏对话和输出中的敏感内容")} onClick={()=>setStreamFocus(!streamFocus)}>{streamFocus?t("退出直播聚焦"):t("直播聚焦")}</button>}<PanelVoiceControl liveInteractions={liveTheme} machines={dashboard.machines} onOpenSession={id=>{setView("fleet");selectSession(id);}}/><LanguageSwitcher compact /><span className="account-label">{displayName(dashboard.user.displayName)}</span><IconButton label={t("退出登录")} onClick={async () => { try { await api.logout(); window.dispatchEvent(new Event("agentfleet:logout")); applyDashboard(undefined); setConnected(false); } catch (error) { toast("danger", errorMessage(error)); } }}><LogOut size={16} /></IconButton></div>
       </header>
-      {view === "fleet" ? <div className={`fleet-layout${catalogCollapsed ? " fleet-layout--catalog-collapsed" : ""}`}>
+      <RouteLoadBoundary key={view}>
+      <Suspense fallback={<section className="wide-view" role="status">{t("正在加载…")}</section>}>
+      {view === "swarm" && route.sessionId ? <SwarmBoard key={dashboard.user.id + ":" + route.sessionId} sessionId={route.sessionId} onReturn={()=>selectSession(route.sessionId)}/> : view === "conclusions" && route.sessionId ? <ConclusionTimeline key={dashboard.user.id + ":" + route.sessionId} sessionId={route.sessionId} onReturn={()=>selectSession(route.sessionId)}/> : view === "fleet" ? <div className={`fleet-layout${catalogCollapsed ? " fleet-layout--catalog-collapsed" : ""}`}>
         <MachineRail machines={dashboard.machines} sessions={dashboard.activitySessions ?? dashboard.sessions} connected={connected && !connectionFailed} selectedId={selectedMachineId} onSession={selectSession} onHost={id => navigate({ view: "hosts", machineId: id })} onSelect={selectMachine} onPair={() => setPairOpen(true)} />
         <main className="fleet-main">
           <div className="catalog-toggle-bar"><button type="button" className="catalog-search-trigger" title={t("跨主机搜索会话与正文")} aria-label={t("跨主机搜索会话与正文")} aria-haspopup="dialog" onClick={()=>setGlobalSearch('')}><Search size={17} aria-hidden="true"/><span>{t("跨主机搜索会话与正文")}</span></button><button type="button" className="catalog-toggle" aria-label={catalogCollapsed ? t("展开项目与会话") : t("收起项目与会话")} title={catalogCollapsed ? t("展开项目与会话") : t("收起项目与会话，让对话更宽")} aria-expanded={!catalogCollapsed} aria-controls="workbench-catalog" onClick={() => setCatalogCollapsed((value) => !value)}>{catalogCollapsed ? <PanelLeftOpen size={18} aria-hidden="true" /> : <PanelLeftClose size={18} aria-hidden="true" />}<span>{catalogCollapsed ? t("展开") : t("收起列表")}</span></button></div>
           <div id="workbench-catalog" className="fleet-catalog-content" role="region" aria-label={t("项目与会话列表")} tabIndex={0}>
-          {selectedMachine && <><MachineSummaryHeader machine={selectedMachine} onAliasChange={updateMachineAlias} provider={selectedProvider} onProviderChange={selectProvider} /><button className="catalog-more" type="button" onClick={() => setView("hosts")}>{t("主机设置")}</button>{selectedMachine.discovery?.state !== "ready" && <DiscoveryStatus discovery={selectedMachine.discovery} />}</>}
-          {route.machineId && !selectedMachine ? <section role="status"><h1>{t("该主机不存在或已移除")}</h1><p>{t("请从左侧选择其他主机，或添加新主机。")}</p></section> : <WorkspaceCatalog key={`${selectedMachineId}:${selectedProvider}`} provider={selectedProvider} machineId={selectedMachineId} selectedSession={displayedSession} refreshKey={dashboard.serverTime} onSelect={selectSession} onCreate={openCreate} onCreateProject={() => setCreateProjectOpen(true)} onSchedule={project => openScheduled(project.id)} />}
+          {selectedMachine && <><MachineSummaryHeader key={JSON.stringify([dashboard.user.id, dashboard.user.clientSessionId])} machine={selectedMachine} showUsage={catalogVisible} onAliasChange={updateMachineAlias} provider={selectedProvider} onProviderChange={selectProvider} onConfigure={() => setView("hosts")} />{selectedMachine.discovery?.state !== "ready" && <DiscoveryStatus discovery={selectedMachine.discovery} />}</>}
+          {route.machineId && !selectedMachine ? <section role="status"><h1>{t("该主机不存在或已移除")}</h1><p>{t("请从左侧选择其他主机，或添加新主机。")}</p></section> : <WorkspaceCatalog
+            key={JSON.stringify([dashboard.user.id, dashboard.user.clientSessionId])}
+            machineId={selectedMachineId} provider={selectedProvider} selectedSession={catalogSession}
+            visible={catalogVisible} knownProjects={selectedMachine?.projects} knownSessions={dashboard.sessions} activitySessions={dashboard.activitySessions}
+            reconciledAt={dashboard.serverTime} refreshKey={JSON.stringify([catalogRevision, selectedMachine?.name])}
+            onSelect={selectSession} onCreate={openCreate} onCreateProject={() => { setRegistrationSource(undefined); setCreateProjectOpen(true); }}
+            onConfigureProject={project => { setRegistrationSource(project); setCreateProjectOpen(true); }}
+            onSchedule={project => openScheduled(project.id)} />}
           </div>
         </main>
         <HostSessions key={`${dashboard.user.id}:${dashboard.user.clientSessionId}`} machine={selectedMachine} provider={hostProviderFilters[selectedMachineId ?? ""] ?? "all"} onProviderChange={provider=>{
@@ -1963,38 +2318,44 @@ function App() {
           setHostProviderFilters(current=>({...current,[selectedMachineId]:provider}));
           // This picker filters session choices; only selecting a session navigates.
         }} sessions={dashboard.activitySessions ?? dashboard.sessions} selectedId={selectedSessionId} detail={detail} onSelect={selectSession} onBrowse={()=>{setStreamFocus(false);setCatalogCollapsed(false);}} onCreate={()=>openCreate()}>
-        <SessionInspector searchVisit={searchVisit} searchEventId={route.eventId} onReturnToLatest={()=>navigate({view:"fleet",sessionId:selectedSessionId},true)} machine={dashboard.machines.find(item => item.id === displayedSession?.machineId)} onOpenSession={id => { selectSession(id); void loadDashboard(true); }} catalogExpanded={!streamFocus && !catalogCollapsed} onBrowseSessions={()=>{if(streamFocus){setStreamFocus(false);setCatalogCollapsed(false);}else setCatalogCollapsed(value=>!value);}} referenceCandidates={dashboard.sessions} detail={displayedSession && detail?.session.id === displayedSession.id ? detail : undefined} loading={detailLoading} draftOwner={dashboard.user.id} onLoadHistory={() => void loadEarlierHistory()} historyLoading={historyLoading} onRefresh={() => loadDetail(selectedSessionId, true)} onClaim={claimSession} onContinueManaged={continueInManagedSession} onReleaseManagement={releaseManagement} onSend={sendPrompt} onQueue={queuePrompt} onSteer={steerPrompt} onCancelQueued={cancelQueuedTurn} onCancel={cancelTurn} onApproval={decideApproval} onSchedule={() => { if (displayedSession) openScheduled(displayedSession.projectId,displayedSession.id); }} onNewSession={() => { if (displayedSession) openCreate({ id: displayedSession.projectId, machineId: displayedSession.machineId, alias: displayedSession.projectAlias, provider: displayedSession.provider ?? selectedProvider, pathHint: displayedSession.projectPath ?? t("当前会话项目"), repoRoot: displayedSession.projectRepoRoot, gitBranch: displayedSession.projectBranch, syncContent: true, retentionDays: 7 }); }} onClose={() => selectSession(undefined)} />
+        <SessionInspector onOpenSwarm={id=>navigate({view:"swarm",sessionId:id})} onSearchSessions={setGlobalSearch} onOpenConclusions={id=>navigate({view:"conclusions",sessionId:id})} searchVisit={searchVisit} searchEventId={route.eventId} onReturnToLatest={()=>navigate({view:"fleet",sessionId:selectedSessionId},true)} machine={dashboard.machines.find(item => item.id === displayedSession?.machineId)} onOpenSession={id => { if(routeRef.current.sessionId===displayedSession?.id)selectSession(id); void loadDashboard(true); }} catalogExpanded={!streamFocus && !catalogCollapsed} onBrowseSessions={()=>{if(streamFocus){setStreamFocus(false);setCatalogCollapsed(false);}else setCatalogCollapsed(value=>!value);}} referenceCandidates={dashboard.sessions} detail={displayedSession && detail?.session.id === displayedSession.id ? detail : undefined} sendPreview={sendPreview} loading={detailLoading} draftOwner={dashboard.user.id} onLoadHistory={() => void loadEarlierHistory()} historyLoading={historyLoading} onRefresh={() => loadDetail(selectedSessionId, true)} onClaim={claimSession} onContinueManaged={continueInManagedSession} onReleaseManagement={releaseManagement} onSend={sendPrompt} onQueue={queuePrompt} onSteer={steerPrompt} onCancelQueued={cancelQueuedTurn} onCancel={cancelTurn} onApproval={decideApproval} onSchedule={() => { if (displayedSession) openScheduled(displayedSession.projectId,displayedSession.id); }} onNewSession={() => { if (displayedSession) openCreate({ id: displayedSession.projectId, machineId: displayedSession.machineId, alias: displayedSession.projectAlias, provider: displayedSession.provider ?? selectedProvider, pathHint: displayedSession.projectPath ?? t("当前会话项目"), repoRoot: displayedSession.projectRepoRoot, gitBranch: displayedSession.projectBranch, syncContent: true, retentionDays: 7 }); }} onClose={() => selectSession(undefined)} />
         </HostSessions>
         {buzhouDesktop && <BuzhoushanScreensaver detail={detail} sessions={dashboard.activitySessions ?? dashboard.sessions} connected={connected && !connectionFailed} onRefresh={loadDashboard}/>}
         {buzhouDesktop && <footer className="buzhou-status"><strong>{t("不周山")}</strong>{broadcastCanvas&&<BuzhoushanBroadcastStatus/>}<FleetStatus machines={dashboard.machines} sessions={dashboard.activitySessions ?? dashboard.sessions} connected={connected && !connectionFailed} onSession={selectSession} onMachine={id => navigate({ view: "hosts", machineId: id })} /><span>{selectedMachine?.maintenance?t("维护中 · 等待安全重启"):selectedMachine?.reachability === "live"?t("主机在线"):t("主机未就绪")}</span><span>{displayName(displayedSession?.projectAlias)}</span><span className="buzhou-status__right">{displayedSession ? agentName(displayedSession.provider) : t("选择一个会话")}</span><span>{t("真实执行记录")}</span></footer>}
-      </div> : view === "hosts" ? <HostsView canManageVersions={dashboard.user.platformAdmin === true} onConfigure={id => { setSettingsMachineId(id); setView("security"); }} machines={dashboard.machines} selectedId={selectedMachineId} onSelect={selectMachine} onPair={() => setPairOpen(true)} onRemove={setRemoveMachine} onChanged={refreshAll} renderCompatibility={(machine) => <CompatibilityProfileCard machine={machine} profile={dashboard.compatibilityProfile} />} /> : view === "approvals" ? <ApprovalsView approvals={dashboard.pendingApprovals} pendingCommits={dashboard.pendingCommits} onDismiss={dismissCommit} onOpen={openApproval} onBack={() => setView("fleet")} /> : view === "scheduled" ? <ScheduledTasksView machines={dashboard.machines} initialProjectId={schedulePrefill.projectId} initialSessionId={schedulePrefill.sessionId} onSession={selectSession} onToast={toast} /> : view === "usage" ? <UsageView machines={dashboard.machines} selectedId={selectedMachineId} onSelect={id=>navigate({view:"usage",machineId:id})} onSession={selectSession} /> : view === "admin" ? dashboard.user.platformAdmin === true ? <AdminView /> : <section className="wide-view"><h1>{t("无权访问管理页面")}</h1><button className="button button--quiet" onClick={() => setView("fleet")}>{t("返回工作台")}</button></section> : <SettingsView initialMachineId={settingsMachineId} dashboard={dashboard} onUpdated={refreshAll} onToast={toast} />}
+      </div> : view === "hosts" ? <HostsView canManageSsh={dashboard.user.platformAdmin === true} onConfigure={id => { setSettingsMachineId(id); setView("security"); }} machines={dashboard.machines} selectedId={selectedMachineId} onSelect={selectMachine} onPair={() => setPairOpen(true)} onRemove={setRemoveMachine} onChanged={refreshAll} renderCompatibility={(machine) => <CompatibilityProfileCard machine={machine} profile={dashboard.compatibilityProfile} />} /> : view === "approvals" ? <ApprovalsView approvals={dashboard.pendingApprovals} pendingCommits={dashboard.pendingCommits} onDismiss={dismissCommit} onMute={muteDirectory} onNew={createForDirectory} onOpen={openApproval} onBack={() => setView("fleet")} /> : view === "scheduled" ? <ScheduledTasksView machines={dashboard.machines} initialProjectId={schedulePrefill.projectId} initialSessionId={schedulePrefill.sessionId} onSession={selectSession} onToast={toast} /> : view === "usage" ? <UsageView machines={dashboard.machines} selectedId={selectedMachineId} onSelect={id=>navigate({view:"usage",machineId:id})} onSession={selectSession} /> : view === "admin" ? dashboard.user.platformAdmin === true ? <AdminView /> : <section className="wide-view"><h1>{t("无权访问管理页面")}</h1><button className="button button--quiet" onClick={() => setView("fleet")}>{t("返回工作台")}</button></section> : <SettingsView onSectionChange={section=>navigate({view:"security",section})} initialSection={route.section} initialMachineId={settingsMachineId} dashboard={dashboard} onUpdated={refreshAll} onToast={toast} />}
+      </Suspense>
+      </RouteLoadBoundary>
+      <RouteLoadBoundary><Suspense fallback={null}>
       {globalSearch!==undefined&&<GlobalSessionSearch initialQuery={globalSearch} machines={dashboard.machines} onClose={()=>setGlobalSearch(undefined)} onSelect={item=>{setMachineProviders(current=>({...current,[item.machineId]:item.provider as ProviderId}));navigate({view:'fleet',sessionId:item.id,...(item.eventId?{eventId:item.eventId}:{})});}}/>}
-      <PairMachineDialog open={pairOpen} onClose={() => setPairOpen(false)} onPaired={(machineId) => { if (machineId) navigate({ view: "fleet", machineId }); void loadDashboard(); }} onToast={toast} />
+      {(pairOpen || pairVisited) && <PairMachineDialog open={pairOpen} onClose={() => setPairOpen(false)} onPaired={(machineId) => { if (machineId) navigate({ view: "fleet", machineId }); void loadDashboard(); }} onToast={toast} />}
+      </Suspense></RouteLoadBoundary>
       <RemoveMachineDialog machine={removeMachine} onClose={() => setRemoveMachine(undefined)} onRemoved={() => loadDashboard(true)} onToast={toast} />
       <CreateSessionDialog open={createOpen} provider={selectedProvider} machines={providerMachines} selectedMachineId={selectedMachineId} initialProject={createProject} onClose={() => setCreateOpen(false)} onToast={toast} onCreate={async (machineId, projectId, title, worktree) => {
+        const origin=routeRef.current;
         if (worktree) {
           const name = title.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
           const lane = await startLaneSession(projectId, machineId, { ...worktree, ...(!worktree.name && name.length >= 3 ? { name: `${name}-${crypto.randomUUID().slice(0, 4)}` } : {}) }, title);
-          setSelectedMachineId(machineId); selectSession(lane.sessionId);
+          setCatalogRevision(value => value + 1);
+          if(origin===routeRef.current){setSelectedMachineId(machineId);selectSession(lane.sessionId);}
           toast(lane.setup?.ran && !lane.setup.ok ? "danger" : "success", lane.setup?.ran && !lane.setup.ok ? t("工作树 {0} 已创建，但环境准备脚本失败", lane.branch) : t("已在工作树 {0} 中创建会话", lane.branch));
           void loadDashboard(true); return;
         }
-        const result = await api.createSession(machineId, projectId, title); setSelectedMachineId(machineId); selectSession(result.session.id); toast("success", t("受管会话已创建")); void loadDashboard(true); }} />
-      <CreateProjectDialog open={createProjectOpen} machines={providerMachines} selectedMachineId={selectedMachineId} onClose={() => setCreateProjectOpen(false)} onToast={toast} onCreate={async (machineId, path, alias, createDirectory) => {
-        let operation = await api.createProject(machineId, path, alias, createDirectory, selectedProvider);
-        const deadline = Date.now() + 120_000;
-        while (operation.state === "accepted" || operation.state === "running") {
-          if (Date.now() >= deadline) throw new Error(t("主机仍在处理项目，请稍后刷新项目列表"));
-          await new Promise((resolve) => window.setTimeout(resolve, 500));
-          operation = await api.readHostOperation(operation.id);
-        }
-        if (operation.state !== "succeeded") throw new Error(operation.error?.message ?? t("项目创建未完成，请重试"));
-        setSelectedMachineId(machineId);
+        const result = await api.createSession(machineId, projectId, title);
+        setCatalogRevision(value => value + 1);
+        if (origin === routeRef.current) { setSelectedMachineId(machineId); selectSession(result.session.id); }
+        toast("success", t("受管会话已创建"));
         void loadDashboard(true);
-        toast("success", t("项目 {0} 已添加", alias));
       }} />
+      {createProjectOpen && <RouteLoadBoundary><Suspense fallback={<p role="status">{t("正在加载…")}</p>}><CreateProjectDialog machines={dashboard.machines} selectedMachineId={selectedMachineId}
+        source={registrationSource} onClose={() => setCreateProjectOpen(false)} onRegistered={async (alias, hidden, discoveryReady) => {
+          setCatalogRevision(value => value + 1);
+          await loadDashboard(true);
+          const message = registrationSource ? t("项目 {0} 已同步", alias) : t("项目 {0} 已添加", alias);
+          toast("success", hidden ? t("{0}。其中 {1} 项隐藏，请检查归档状态。", message, hidden)
+            : discoveryReady ? message : t("{0}。宿主机正在同步会话状态。", message));
+        }} /></Suspense></RouteLoadBoundary>}
       <div className="toast-stack" aria-live="polite">{toasts.map((item) => <div className={`toast toast--${item.tone}`} key={item.id}>{item.tone === "success" ? <Check size={16} /> : item.tone === "danger" ? <OctagonX size={16} /> : <CircleDot size={16} />}<span>{systemText(item.message)}</span></div>)}</div>
-    </div>
+    </div></ArchiveProvider></FavoriteAction.Provider></ProgressScope.Provider></FileDraftContext.Provider>
   );
 }
 

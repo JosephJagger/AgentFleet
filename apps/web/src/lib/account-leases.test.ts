@@ -1,13 +1,16 @@
+import { setPanelCodeHandler } from "./panel-archives";
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "./api";
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { setPanelCodeHandler(undefined); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 it.each(["turn.start", "thread.delete.preview", "thread.delete"] as const)("%s 执行前自动取得账号操作资格，不沿用旧窗口或已过期租约", async type => {
   const fetch = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ leaseId: "fresh", holderClientSessionId: "other-browser", isMine: true })))
     .mockResolvedValueOnce(new Response(JSON.stringify({ command: { commandId: "command" } })));
   vi.stubGlobal("fetch", fetch);
+  setPanelCodeHandler(async()=>"123456");
   await api.command("session", { type, controlLeaseId: "expired", clientMutationId: "stable-mutation", payload: { prompt: "hello" }, precondition: {} });
+  if(type==="thread.delete")expect(new Headers(fetch.mock.calls[1][1].headers).get("x-panel-totp")).toBe("123456");
   expect(fetch.mock.calls[0][0]).toContain("/control-lease");
   expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({});
   expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({ controlLeaseId: "fresh", clientMutationId: "stable-mutation" });

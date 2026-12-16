@@ -1,5 +1,6 @@
 import { displayName } from "../lib/display-name";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
+import { useStorageOperation } from "./useStorageOperation";
 import { Archive, RefreshCw, Trash2, LoaderCircle } from "lucide-react";
 import { api } from "../lib/api";
 import { t, locale, systemText } from "../i18n";
@@ -12,20 +13,13 @@ function reportOf(operation?: HostOperation): Report | undefined {
   const r=operation?.result;
   return r && typeof r.checkedAt === "string" && typeof r.reclaimableBytes === "number" && Array.isArray(r.entries) ? r as Report : undefined;
 }
-export function HostVersionStorage({ machine }: { machine: Machine }) {
-  const [operation,setOperation]=useState<HostOperation>();
-  const [report,setReport]=useState<Report>();
-  const [error,setError]=useState("");const [sending,setSending]=useState(false);const submitting=useRef(false);
+const isVersionOperation = (item: HostOperation) => item.type === "versions.preview" || item.type === "versions.clean";
+export function HostVersionStorage({ machine, operations, active = true }: { machine: Machine; operations?: HostOperation[]; active?: boolean }) {
+  const { operation, setOperation, report, error, setError } = useStorageOperation(machine.id, active, operations, isVersionOperation, reportOf);
+  const [sending,setSending]=useState(false);const submitting=useRef(false);
   const supported=machine.maintenanceCapabilities?.includes("versions.preview") && machine.maintenanceCapabilities?.includes("versions.clean");
   const online=machine.reachability==="live";
   const pending=sending||operation?.state==="accepted"||operation?.state==="running"||operation?.state==="unknown";
-  useEffect(()=>{const controller=new AbortController();void api.hostOperations(machine.id,controller.signal).then(items=>{if(controller.signal.aborted)return;const versions=items.filter(o=>o.type==="versions.preview"||o.type==="versions.clean");setOperation(versions[0]);setError(versions[0]?.error?.message??"");setReport(versions.map(reportOf).find(Boolean));}).catch(()=>{});return()=>controller.abort();},[machine.id]);
-  useEffect(()=>{
-    if(!operation||!["accepted","running","unknown"].includes(operation.state))return;
-    let disposed=false,inflight=false;
-    const poll=async()=>{if(inflight)return;inflight=true;try{const next=await api.readHostOperation(operation.id);if(!disposed){setOperation(next);const r=reportOf(next);if(r)setReport(r);setError(next.error?.message??"");}}catch(e){if(!disposed)setError((e as Error).message);}finally{inflight=false;}};
-    const timer=setInterval(()=>void poll(),3000);void poll();return()=>{disposed=true;clearInterval(timer);};
-  },[operation?.id,operation?.state]);
   const operate=async(clean:boolean)=>{
     if(submitting.current||pending||!online||!supported)return;submitting.current=true;setSending(true);setError("");
     try{const next=await api.hostOperation(machine.id,clean?"versions.clean":"versions.preview",crypto.randomUUID());setOperation(next);}

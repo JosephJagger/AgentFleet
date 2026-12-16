@@ -29,8 +29,10 @@
 :root .agent-picker-option__copy small { overflow-wrap: anywhere; }
 :root .agent-picker-option:disabled { opacity: .65; }
 :root .activity-item__copy { min-width: 0; }
-:root .activity-panel h2 > span { font-family: inherit; font-size: .85em; font-weight: 500; }
+:root .activity-panel h2 > span { font-family: inherit; font-size: .85em; font-weight: var(--fw-medium); }
 /* Reading surfaces retain the theme's frame, with quiet dividers and crisp code. */
+.message-markdown { min-width: 0; max-width: 100%; margin-top: 12px; font-size: var(--text-body); line-height: 1.75; color: var(--ink); overflow-wrap: anywhere; }
+.message-markdown__fallback { white-space: pre-wrap; }
 :root .message-markdown__body a { text-underline-offset: .2em; text-decoration-thickness: 1px; }
 :root .markdown-code__header { min-height: 40px; }
 :root .markdown-code__header > span { font-family: var(--mono); font-size: var(--text-caption); }

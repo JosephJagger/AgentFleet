@@ -13,7 +13,10 @@ from django.core.management.color import no_style
 from django.db import connections, transaction
 
 
-MODELS = ("auth.Group", "accounts.User", "accounts.EmailChallenge", "accounts.RateEvent")
+MODELS = (
+    "auth.Group", "accounts.User", "accounts.EmailChallenge", "accounts.RateEvent",
+    "accounts.AppleIdentity", "accounts.AppleClientGrant", "accounts.AppleChallenge",
+)
 
 
 def digest(path):

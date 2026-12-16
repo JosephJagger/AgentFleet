@@ -2,13 +2,14 @@ import {t} from '../i18n';
 import type {ClaudeSettings} from './claude-preferences';
 import type {ClaudeModel} from './types';
 import type {GrokSettings,GrokModel,GrokConfigOption} from './grok-preferences';
-import type {CursorSettings,CursorOption,CursorModel} from './cursor-settings';
+import type {AntigravityOption,AntigravitySettings} from './antigravity-settings';
 import {cursorOptionLabel,cursorValueLabel} from './cursor-labels';
 
 export interface CommandChoice {value:string;label:string;aliases?:string[];selected?:boolean;confirmation?:string}
 export interface ComposerCommand {
   name:string;description:string;hint?:string;choices?:CommandChoice[];unavailable?:string;
   apply?:(value:string)=>Promise<void>;
+  execute?:(args:string)=>void;
 }
 export function parseComposerCommand(prompt:string){
   const match=/^\s*\/([\w:-]*)(?:[ \t]+([^\r\n]*))?$/.exec(prompt);
@@ -41,17 +42,42 @@ export function grokComposerCommands(p:{settings:GrokSettings;models:GrokModel[]
   {name:'permissions',description:t('会话权限'),unavailable,choices:permissions(['default','always','auto'],settings.permissionMode??'default'),apply:value=>save({...settings,permissionMode:value as GrokSettings['permissionMode']})},
  ];
 }
-export function cursorCommandOptions(settings:CursorSettings,options:CursorOption[],models:CursorModel[]){
- const current=options.find(o=>o.id==='model')?.current,model=settings.options?.model??current;
- return model&&model!==current?options.filter(o=>o.id==='mode'||o.id==='model').concat(models.find(m=>m.value===model)?.configOptions??[]):options;
-}
-export function cursorComposerCommands(p:{settings:CursorSettings;options:CursorOption[];models:CursorModel[];ready:boolean;supported:boolean;save:(s:CursorSettings)=>Promise<void>}):ComposerCommand[]{
- const {settings,save}=p,unavailable=blocked(p.ready,p.supported);
- const commands=cursorCommandOptions(settings,p.options,p.models).flatMap(option=>{
-  const name=option.id==='model'?'model':option.id==='mode'?'plan':option.id==='reasoning_effort'||option.id==='effort'?'effort':option.id==='fast'?'fast':undefined;
-  if(!name)return [];
-  return [{name,description:cursorOptionLabel(option),unavailable,choices:[inherit(!settings.options?.[option.id]),...option.values.map(v=>({value:v.value,label:cursorValueLabel(option,v.value),selected:v.value===settings.options?.[option.id]}))],apply:(value:string)=>{const next:Record<string,string>=option.id==='model'?{...(settings.options?.mode?{mode:settings.options.mode}:{})}:{...settings.options};if(value==='host')delete next[option.id];else next[option.id]=value;return save({...settings,options:next});}}];
+export function antigravityComposerCommands(p:{settings:AntigravitySettings;options:AntigravityOption[];ready:boolean;supported:boolean;save:(s:AntigravitySettings)=>Promise<void>}):ComposerCommand[]{
+ const {settings,options,save}=p;
+ const unavailable=!p.supported?t('请先更新主机连接服务。'):blocked(p.ready);
+ const currentModel=settings.options?.model??options.find(o=>o.id==='model')?.current;
+ const isThinkingId=(id:string)=>/^(?:thought_level|thinking_level|reasoning_effort|effort)$/.test(id);
+ const confirmedEffort=currentModel===options.find(o=>o.id==='model')?.current&&options.some(o=>isThinkingId(o.id)||o.category==='thought_level');
+ const orchestrator=!confirmedEffort&&(/^gemini-pro-orchestrator(?:-|$)/i.test(currentModel??'')||currentModel==='agent');
+ return options.flatMap(option=>{
+  const name=option.id==='model'?'model':option.id==='mode'?'plan':isThinkingId(option.id)?'effort':undefined;
+  if(!name||(name==='effort'&&orchestrator))return [];
+  const values=option.id==='mode'?option.values.filter(v=>v.value!=='auto'):option.values;
+  if(option.id==='mode'&&!values.length)return [];
+  const activeValue=option.id==='mode'&&settings.options?.mode==='auto'?undefined:settings.options?.[option.id];
+  return [{
+   name,
+   description:cursorOptionLabel(option),
+   unavailable,
+   choices:[inherit(!activeValue),...values.map(v=>({value:v.value,label:cursorValueLabel(option,v.value),selected:v.value===activeValue}))],
+   apply:(value:string)=>{
+    const next:Record<string,string>={...settings.options};
+    if(option.id==='model'){
+     for(const key of Object.keys(next)){
+      if(key==='mode')continue;
+      delete next[key];
+     }
+    }
+    if(value==='host'){
+     if(!(option.id==='mode'&&next.mode==='auto'))delete next[option.id];
+    }else next[option.id]=value;
+    if(orchestrator||(option.id==='model'&&(/^gemini-pro-orchestrator(?:-|$)/i.test(value)||value==='agent'))){
+     for(const key of Object.keys(next)){
+      if(isThinkingId(key)||options.some(o=>o.id===key&&o.category==='thought_level'))delete next[key];
+     }
+    }
+    return save({...settings,options:next});
+   },
+  }];
  });
- const missing=['model','effort','plan','fast'].filter(name=>!commands.some(c=>c.name===name)).map(name=>({name,description:t('当前主机尚未提供此配置能力'),choices:[],unavailable:unavailable??t('当前主机尚未提供此配置能力')}));
- return [...commands,...missing,{name:'permissions',description:t('会话权限'),unavailable,choices:permissions(['default','always'],settings.permissionMode??'default'),apply:value=>save({...settings,permissionMode:value as CursorSettings['permissionMode']})}];
 }

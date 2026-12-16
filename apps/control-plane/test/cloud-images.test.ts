@@ -1,10 +1,12 @@
 import test from "node:test";
+import type { SQLInputValue } from "node:sqlite";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthService } from "../src/auth.js";
 import { CoordinationService } from "../src/coordination.js";
+import { RegistryService } from "../src/registry.js";
 import { readEventImage } from "../src/cloud-image-delivery.js";
 import { parseImages } from "../src/images.js";
 import { CloudImages, CLOUD_IMAGE_QUOTA } from "../src/cloud-images.js";
@@ -115,7 +117,7 @@ test("schema 19 inline command migration preserves payload bytes and is restart-
     VALUES('old','old','wire-hash',?,?,?,?,?,'turn.start','{}','{}',?,?)`, ws, user.user_id, user.client_session_id, s.logicalSessionId, s.executionSegmentId, now, "2099-01-01T00:00:00Z");
   const payload = { prompt: "old image", images: [png] };
   db.run("INSERT INTO command_contents(command_id,body_json,created_at,expires_at) VALUES('old',?,?,'2099-01-01T00:00:00Z')", JSON.stringify(payload), now);
-  db.sqlite.exec("DROP TABLE usage_days; DROP TABLE session_usage; DROP TABLE machine_usage; PRAGMA user_version=19");
+  db.sqlite.exec("DROP TABLE cloud_image_quotas; DROP TABLE usage_days; DROP TABLE session_usage; DROP TABLE machine_usage; PRAGMA user_version=19");
   const migrated = new ControlPlaneDatabase(path); t.after(() => migrated.close());
   const normalized = JSON.parse(migrated.get<{ body_json: string }>("SELECT body_json FROM command_contents WHERE command_id='old'")!.body_json);
   assert.equal(JSON.stringify(normalized).includes(png), false);
@@ -144,6 +146,93 @@ async function imageSessionFixture(t: import("node:test").TestContext) {
   }
   return {...f,add};
 }
+
+test("compact receipts avoid loading cloud images, nested images and inline files while preserving native payloads", async t => {
+  const {app, db, store, config, headers, add} = await imageSessionFixture(t);
+  const session = await add("receipt");
+  const url = `/api/sessions/${session.logicalSessionId}`;
+  const input = {prompt:"keep queued text \u0000\ud800 \\u0000", images:[png, png], attachments:[{relativePath:"small.txt", data:"b2xkIGZpbGU="}],
+    item:{content:[{type:"image",url:second}]}};
+  const stored = store.store("image-a","command","receipt",input,"command");
+  db.run("UPDATE command_contents SET body_json=? WHERE command_id='receipt'", JSON.stringify(stored));
+  const principal = new AuthService(db,config).servicePrincipal("receipt-test");
+  const coordination = new CoordinationService(db,config);
+  assert.deepEqual(coordination.getCommand(principal,"receipt").payload,input);
+  const sessionReads = t.mock.method(RegistryService.prototype, "getSession");
+  const legacy = await app.inject({url,headers});
+  assert.equal(legacy.statusCode,200,legacy.body);
+  assert.equal(sessionReads.mock.callCount(), 1, "detail and progress share the authenticated session lookup");
+  assert.deepEqual(legacy.json().commands.find((c:{commandId:string})=>c.commandId==="receipt").payload,
+    {prompt:input.prompt,imageCount:2,attachments:input.attachments,item:input.item});
+
+  // Also exercise a legacy commands.payload_json row without command_contents.
+  db.run(`INSERT INTO commands(command_id,client_mutation_id,payload_hash,workspace_id,actor_user_id,actor_client_session_id,logical_session_id,execution_segment_id,type,precondition_json,payload_json,created_at,expires_at)
+    SELECT 'legacy-inline','legacy-inline',payload_hash,workspace_id,actor_user_id,actor_client_session_id,logical_session_id,execution_segment_id,type,precondition_json,?,created_at,expires_at FROM commands WHERE command_id='receipt'`, JSON.stringify(input));
+  db.run("INSERT INTO command_projection VALUES('legacy-inline','unknown',?)", new Date().toISOString());
+  const get = db.get.bind(db);
+  t.mock.method(db,"get",(sql:string,...params:SQLInputValue[]) => {
+    const row = get(sql,...params);
+    // Assert at the DB boundary, before any HTTP-level stripping of images or files.
+    const json = JSON.stringify(row) ?? "";
+    assert.ok(!json.includes("data:image/") && !json.includes(input.attachments[0]!.data), "fetched a blob while reading receipts");
+    return row;
+  });
+  for (const path of [url+"?receiptPayload=summary",url+"/receipts"]) {
+    const result = await app.inject({url:path,headers});
+    assert.equal(result.statusCode,200,result.body);
+    for (const id of ["receipt","legacy-inline"]) {
+      const command = result.json().commands.find((c:{commandId:string})=>c.commandId===id);
+      assert.deepEqual(command.payload,{prompt:input.prompt,imageCount:2});
+      assert.equal(command.payloadState,"present");
+    }
+  }
+  db.run("UPDATE command_contents SET deleted_at=? WHERE command_id='receipt'", new Date().toISOString());
+  const deleted = await app.inject({url:url+"/receipts?id=receipt",headers});
+  assert.equal(deleted.statusCode,200,deleted.body);
+  assert.equal(deleted.json().commands[0].payload,null);
+  assert.equal(deleted.json().commands[0].result,null);
+  assert.equal(deleted.json().commands[0].payloadState,"deleted");
+});
+
+test("targeted receipt checks preserve session boundaries and find old commands after they settle", async t => {
+  const {app, db, headers, add} = await imageSessionFixture(t);
+  const source = await add("old-command");
+  const other = await add("other-command");
+  const url = `/api/sessions/${source.logicalSessionId}/receipts`;
+  assert.equal((await app.inject({url})).statusCode,401);
+  assert.equal((await app.inject({url:"/api/sessions/does-not-exist/receipts",headers})).statusCode,404);
+  assert.equal((await app.inject({url:url+"?id=",headers})).statusCode,400);
+  assert.equal((await app.inject({url:url+"?id="+"x".repeat(257),headers})).statusCode,400);
+  assert.equal((await app.inject({url:url+"?"+Array(65).fill("id=a").join("&"),headers})).statusCode,400);
+
+  // Move this command outside the latest 200, first pending, then terminal.
+  db.transaction(() => {
+    for (let i=0;i<200;i++) {
+      const id=`recent-${i}`;
+      db.run(`INSERT INTO commands(command_id,client_mutation_id,payload_hash,workspace_id,actor_user_id,actor_client_session_id,logical_session_id,execution_segment_id,type,precondition_json,payload_json,created_at,expires_at)
+        SELECT ?,?,payload_hash,workspace_id,actor_user_id,actor_client_session_id,logical_session_id,execution_segment_id,type,precondition_json,'{}','2090-01-01',expires_at FROM commands WHERE command_id='old-command'`,id,id);
+      db.run("INSERT INTO command_projection VALUES(?,'applied','2090-01-01')",id);
+    }
+  });
+  db.run("UPDATE command_projection SET state='unknown' WHERE command_id='old-command'");
+  const pending = await app.inject({url,headers});
+  assert.equal(pending.statusCode,200,pending.body.slice(0,300));
+  assert.equal(pending.json().commands.length,201);
+  assert.equal(pending.json().commands.at(-1).commandId,"old-command");
+  db.run("UPDATE command_projection SET state='applied' WHERE command_id='old-command'");
+  const targeted = await app.inject({url:url+"?id=old-command&id=other-command&id=old-command",headers});
+  assert.equal(targeted.statusCode,200,targeted.body);
+  assert.equal(targeted.json().commands.length,1);
+  assert.equal(targeted.json().commands[0].commandId,"old-command");
+  assert.equal(targeted.json().commands[0].state,"applied");
+  assert.match(String(targeted.headers["cache-control"]),/no-store/);
+  db.run("UPDATE logical_sessions SET deleted_at=? WHERE logical_session_id=?",new Date().toISOString(),source.logicalSessionId);
+  assert.equal((await app.inject({url,headers})).json().error.code,"SESSION_DELETED");
+  const at=new Date().toISOString();
+  db.run(`INSERT INTO panel_resource_states(workspace_id,kind,resource_id,archived_at,deleted_at,actor_user_id,updated_at)
+    SELECT workspace_id,'session',logical_session_id,?,?,actor_user_id,? FROM commands WHERE command_id='other-command'`,at,at,at);
+  assert.equal((await app.inject({url:`/api/sessions/${other.logicalSessionId}/receipts`,headers})).json().error.code,"PANEL_RESOURCE_DELETED");
+});
 
 test("session cleanup requires matching host proof, preserves shared images and text, rejects stale scope",async t=>{
   const {app,db,headers,store,add}=await imageSessionFixture(t);
@@ -312,4 +401,95 @@ test("browser image links preserve native inputs and original pixels; conditiona
   assert.equal(cleared.statusCode,200,cleared.body);
   assert.equal((await app.inject({url,headers:conditional})).statusCode,404);
   assert.equal((await app.inject({url:history+"&images=links",headers})).body.includes("/images/"),false);
+});
+
+test("workspace allowance above 32-bit range controls API stats and writes without affecting other accounts", async t => {
+  const { db, store, app, headers } = await fixture(t);
+  const ws = db.get<{ workspace_id: string }>("SELECT workspace_id FROM machines WHERE machine_id='image-a'")!.workspace_id;
+  const now = new Date().toISOString();
+  db.run("INSERT INTO workspaces(workspace_id,name,created_at) VALUES('other-images','Other account',?)", now);
+  db.run("UPDATE machines SET workspace_id='other-images' WHERE machine_id='image-b'");
+  store.store("image-a", "event", "quota-original", { images: [png] }, "sync");
+  db.run("UPDATE cloud_images SET size_bytes=? WHERE machine_id='image-a'", CLOUD_IMAGE_QUOTA);
+  assert.equal(store.stats("image-a").level, "full");
+  db.run("INSERT INTO cloud_image_quotas(workspace_id,quota_bytes,updated_at) VALUES(?,?,?)", ws, 20_000_000_000, now);
+  const usage = await app.inject({ method: "GET", url: "/api/machines/image-a/images", headers });
+  assert.equal(usage.statusCode, 200);
+  assert.equal(usage.json().quotaBytes, 20_000_000_000);
+  assert.equal(usage.json().level, "normal");
+  const body = { images: [second] };
+  const saved = db.transaction(() => store.store("image-a", "command", "quota-raised", body, "command"));
+  assert.deepEqual(store.hydrate("image-a", "command", "quota-raised", saved), body, "native image bytes remain unchanged");
+  assert.equal(new CloudImages(db).stats("image-a").quotaBytes, 20_000_000_000);
+  assert.equal(store.stats("image-b").quotaBytes, CLOUD_IMAGE_QUOTA);
+  assert.equal((await app.inject({ method: "GET", url: "/api/machines/image-b/images", headers })).statusCode, 404);
+  store.store("image-b", "event", "other-original", { images: [png] }, "sync");
+  db.run("UPDATE cloud_images SET size_bytes=? WHERE machine_id='image-b'", CLOUD_IMAGE_QUOTA);
+  assert.throws(() => db.transaction(() => store.store("image-b", "command", "other-full", body, "command")), /50 MB/);
+  const third = "data:image/png;base64," + Buffer.concat([Buffer.from(png.split(",")[1]!, "base64"), Buffer.from([1])]).toString("base64");
+  db.run("UPDATE cloud_images SET size_bytes=? WHERE machine_id='image-a'", 8_000_000_000);
+  assert.equal(store.stats("image-a").level, "warning");
+  db.run("UPDATE cloud_images SET size_bytes=? WHERE machine_id='image-a'", 10_000_000_000);
+  assert.equal(store.stats("image-a").level, "full");
+  assert.throws(() => db.transaction(() => store.store("image-a", "command", "quota-full", { images: [third] }, "command")), /20 GB/);
+  assert.match(JSON.stringify(store.store("image-a", "event", "quota-sync", { images: [third] }, "sync")), /空间已满/);
+  db.run("DELETE FROM cloud_image_quotas WHERE workspace_id=?", ws);
+  assert.equal(store.stats("image-a").quotaBytes, CLOUD_IMAGE_QUOTA);
+  assert.equal(store.stats("image-a").imageCount, 2, "changing allowance never clears existing images");
+});
+
+
+test("project image loading defaults to demand, persists per project and never changes native payloads", async t => {
+ const {app,db,headers,store}=await fixture(t);
+ const ws=db.get<{workspace_id:string}>("SELECT workspace_id FROM workspaces")!.workspace_id;
+ const now=new Date().toISOString();
+ for(const id of ["display-a","display-b"]) db.run("INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,created_at,last_reported_at) VALUES(?,?,'image-a',?,?,?,?,?,?)",id,ws,id,id,"/"+id,id,now,now);
+ const url="/api/projects/display-a/image-policy";
+ assert.equal((await app.inject({url})).statusCode,401);
+ assert.deepEqual((await app.inject({url,headers})).json(),{loading:"on-demand"});
+ assert.equal((await app.inject({url,method:"PUT",headers,payload:{loading:"invalid"}})).statusCode,400);
+ assert.equal((await app.inject({url,method:"PUT",headers:{cookie:headers.cookie},payload:{loading:"automatic"}})).statusCode,403);
+ const content={item:{type:"userMessage",content:[{type:"image",url:png},{type:"text",text:"native input unchanged"}]}};
+ const saved=store.store("image-a","command","native-input",content,"sync");
+ assert.equal((await app.inject({url,method:"PUT",headers,payload:{loading:"automatic"}})).statusCode,200);
+ assert.deepEqual((await app.inject({url,headers})).json(),{loading:"automatic"});
+ assert.deepEqual((await app.inject({url:"/api/projects/display-b/image-policy",headers})).json(),{loading:"on-demand"});
+ assert.deepEqual(store.hydrate("image-a","command","native-input",saved),content);
+ db.run("INSERT INTO workspaces(workspace_id,name,created_at) VALUES('foreign-display','foreign',?)",now);
+ db.run("UPDATE projects SET workspace_id='foreign-display' WHERE project_id='display-a'");
+ assert.equal((await app.inject({url,headers})).statusCode,404);
+ assert.equal((await app.inject({url,method:"PUT",headers,payload:{loading:"on-demand"}})).statusCode,404);
+});
+
+test('model-only refresh rejects offline and old hosts, respects auth and reuses one request',async t=>{
+ const {app,db,headers}=await fixture(t);
+ const payload={type:'catalog.refresh',clientMutationId:'model-refresh-unique',nativeRequest:{modelsOnly:true} as {modelsOnly:boolean;provider?:string}};
+ const start=(data=payload,h=headers)=>app.inject({method:'POST',url:'/api/machines/image-a/operations',headers:h,payload:data});
+ db.run("UPDATE machines SET agent_version='0.30.174',maintenance_types_json=? WHERE machine_id='image-a'",JSON.stringify(['catalog.refresh']));
+ assert.equal((await start()).statusCode,409,'offline host must not be queued');
+ db.run("UPDATE machines SET reachability='online',agent_version='0.30.173' WHERE machine_id='image-a'");
+ assert.equal((await start()).statusCode,409,'old host would run full history scan');
+ db.run("UPDATE machines SET agent_version='0.30.174' WHERE machine_id='image-a'");
+ assert.equal((await start(payload,{} as typeof headers)).statusCode,401);
+ assert.equal((await start(payload,{cookie:headers.cookie} as typeof headers)).statusCode,403);
+ const providerPayload={...payload,nativeRequest:{modelsOnly:true,provider:'antigravity'}};
+ assert.equal((await start(providerPayload)).statusCode,409,'old host cannot route a provider-scoped refresh');
+ db.run("UPDATE machines SET agent_version='0.30.194' WHERE machine_id='image-a'");
+ assert.equal((await start({...providerPayload,nativeRequest:{modelsOnly:true,provider:'unknown'}})).statusCode,400);
+ const first=await start();assert.equal(first.statusCode,202,first.body);
+ const again=await start();assert.equal(again.json().operation.operationId,first.json().operation.operationId);
+ assert.equal((await start(providerPayload)).statusCode,409,'a mutation cannot change providers');
+ assert.deepEqual(JSON.parse(db.get<{request_json:string}>("SELECT request_json FROM machine_operations WHERE operation_id=?",first.json().operation.operationId)!.request_json),{modelsOnly:true});
+ assert.equal((await start({...payload,clientMutationId:'model-refresh-second'})).statusCode,409,'do not queue duplicate refreshes');
+ assert.equal((await start({...payload,nativeRequest:{modelsOnly:false}})).statusCode,400);
+ db.run("UPDATE machine_operations SET expires_at='2000-01-01T00:00:00Z' WHERE operation_id=?",first.json().operation.operationId);
+ const refreshed=await start({...providerPayload,clientMutationId:'model-refresh-after-expiry'});
+ assert.equal(refreshed.statusCode,202,'expired retry must not leave a permanent lock');
+ const operationId=refreshed.json().operation.operationId;
+ const receivedAt=new Date().toISOString();
+ db.run("UPDATE machine_operations SET state='succeeded',result_json=? WHERE operation_id=?",JSON.stringify({modelCatalogReadAt:receivedAt}),operationId);
+ const read=()=>app.inject({method:'GET',url:'/api/operations/'+operationId,headers});
+ assert.equal((await read()).json().operation.result.catalogReported,false);
+ db.run("UPDATE machines SET discovery_json=? WHERE machine_id='image-a'",JSON.stringify({agentRuntimes:{antigravity:{modelCatalogReadAt:receivedAt}}}));
+ assert.equal((await read()).json().operation.result.catalogReported,true);
 });

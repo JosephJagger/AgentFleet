@@ -9,18 +9,42 @@ function settled(command: CommandReceipt): boolean {
 }
 
 // A late HTTP response must not replace a newer host receipt with "accepted".
+function newerReceipt(previous: CommandReceipt, incoming: CommandReceipt): CommandReceipt {
+  const before = Date.parse(previous.updatedAt ?? previous.createdAt) || 0;
+  const after = Date.parse(incoming.updatedAt ?? incoming.createdAt) || 0;
+  return before > after || (before === after && settled(previous) && !settled(incoming)) ? previous : incoming;
+}
+
 export function mergeCommandReceipts(current: CommandReceipt[], incoming: CommandReceipt[]): CommandReceipt[] {
   const known = new Map(current.map(command => [command.id, command]));
   const ids = new Set(incoming.map(command => command.id));
   const merged = incoming.map(command => {
     const previous = known.get(command.id);
-    if (!previous) return command;
-    const before = Date.parse(previous.updatedAt ?? previous.createdAt) || 0;
-    const after = Date.parse(command.updatedAt ?? command.createdAt) || 0;
-    return before > after || (before === after && settled(previous) && !settled(command)) ? previous : command;
+    return previous ? newerReceipt(previous, command) : command;
   });
   // A snapshot requested before submission may not yet contain the new command.
   return [...current.filter(command => !ids.has(command.id) && !settled(command)), ...merged];
+}
+
+// Polls return only the requested IDs. Preserve the order and all other receipts.
+export function mergePolledReceipts(current: CommandReceipt[], updates: CommandReceipt[]): CommandReceipt[] {
+  const byId = new Map(updates.map(update => [update.id, update]));
+  let changed = false;
+  const merged = current.map(previous => {
+    const update = byId.get(previous.id);
+    if (!update || newerReceipt(previous, update) === previous) return previous;
+    // A retention edit can clear the prompt or a result without changing the lifecycle state.
+    const keys = new Set([...Object.keys(previous), ...Object.keys(update)] as (keyof CommandReceipt)[]);
+    const same = [...keys].every(key => {
+      const before = previous[key], after = update[key];
+      return before === after || (before != null && after != null && typeof before === "object" && typeof after === "object" &&
+        JSON.stringify(before) === JSON.stringify(after));
+    });
+    if (same) return previous;
+    changed = true;
+    return update;
+  });
+  return changed ? merged : current;
 }
 
 // Retain the key for an ambiguous delivery, but never turn a new explicit action

@@ -25,7 +25,7 @@
  --magenta-soft: #44304b;
  --scene: url('/themes/wukong.svg'); --message-frame: 5px 16px 16px 5px; --message-badge: 50%;
  --message-header: #443026; --message-quote: #4d3825; --message-edge: #93715a; --message-composer: #3b2930;
- --surface-shadow: inset 0 1px 0 #59433f, 0 5px 20px #00000008; --control-shadow: none; --message-shadow: none;
+ --surface-shadow: inset 0 1px 0 #59433f, 0 5px 20px #0a0c1208; --control-shadow: none; --message-shadow: none;
 }
 .theme-scene--wukong { background: #241b20; }
 :root[data-theme="nezha"] {
@@ -54,7 +54,7 @@
  --magenta-soft: #efe0ee;
  --scene: url('/themes/nezha.svg'); --message-frame: 17px 5px 17px 5px; --message-badge: 12px 4px;
  --message-header: #f7dfd6; --message-quote: #f8ddd3; --message-edge: #bb9586; --message-composer: #fff5ed;
- --surface-shadow: inset 0 1px 0 #e4cbbc, 0 5px 20px #00000008; --control-shadow: none; --message-shadow: none;
+ --surface-shadow: inset 0 1px 0 #e4cbbc, 0 5px 20px #0a0c1208; --control-shadow: none; --message-shadow: none;
 }
 .theme-scene--nezha { background: #fbefe7; }
 :root[data-theme="whitesnake"] {
@@ -83,7 +83,7 @@
  --magenta-soft: #ebe3f2;
  --scene: url('/themes/whitesnake.svg'); --message-frame: 18px 18px 6px 18px; --message-badge: 50% 50% 30% 30%;
  --message-header: #e0eee7; --message-quote: #dceee6; --message-edge: #87aa98; --message-composer: #f4f9f5;
- --surface-shadow: inset 0 1px 0 #c6dcd0, 0 5px 20px #00000008; --control-shadow: none; --message-shadow: none;
+ --surface-shadow: inset 0 1px 0 #c6dcd0, 0 5px 20px #0a0c1208; --control-shadow: none; --message-shadow: none;
 }
 .theme-scene--whitesnake { background: #edf4f0; }
 :root[data-theme="qingming"] {
@@ -112,7 +112,7 @@
  --magenta-soft: #e9deea;
  --scene: url('/themes/qingming.svg'); --message-frame: 4px; --message-badge: 6px;
  --message-header: #e7dbc1; --message-quote: #ecddc7; --message-edge: #a08c67; --message-composer: #f6efdf;
- --surface-shadow: inset 0 1px 0 #d4c5a6, 0 5px 20px #00000008; --control-shadow: none; --message-shadow: none;
+ --surface-shadow: inset 0 1px 0 #d4c5a6, 0 5px 20px #0a0c1208; --control-shadow: none; --message-shadow: none;
 }
 .theme-scene--qingming { background: #f0e8d6; }
 :root[data-theme="jiangshan"] {
@@ -141,12 +141,9 @@
  --magenta-soft: #3b4053;
  --scene: url('/themes/jiangshan.svg'); --message-frame: 18px 4px 18px 4px; --message-badge: 14px 3px;
  --message-header: #294d4a; --message-quote: #414735; --message-edge: #729078; --message-composer: #204347;
- --surface-shadow: inset 0 1px 0 #365b58, 0 5px 20px #00000008; --control-shadow: none; --message-shadow: none;
+ --surface-shadow: inset 0 1px 0 #365b58, 0 5px 20px #0a0c1208; --control-shadow: none; --message-shadow: none;
 }
 .theme-scene--jiangshan { background: #102d32; }
-
-:is(.theme-option--wukong,.theme-option--nezha,.theme-option--whitesnake,.theme-option--qingming,.theme-option--jiangshan) .theme-option__preview { display: block; padding: 0; }
-:is(.theme-option--wukong,.theme-option--nezha,.theme-option--whitesnake,.theme-option--qingming,.theme-option--jiangshan) .theme-option__preview::before { display: none; }
 :root:is([data-theme="wukong"],[data-theme="nezha"],[data-theme="whitesnake"],[data-theme="qingming"],[data-theme="jiangshan"]) .machine-rail {
  background-image: linear-gradient(var(--canvas),transparent),var(--scene); background-position: center bottom; background-repeat: no-repeat; background-size: auto 220px;
 }

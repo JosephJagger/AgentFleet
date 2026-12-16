@@ -1,3 +1,4 @@
+import { isIOSWorkbench } from "../lib/ios-voice";
 import {VoiceDirectory} from './VoiceDirectory';
 import {readReloadConnection,clearReloadConnection} from '../lib/reload-connections';
 import {LiveInteractions} from './LiveInteractions';
@@ -12,12 +13,13 @@ import { Headset, X, ExternalLink, Activity, ChevronDown } from "lucide-react";
 import { NativeVoicePanel, type PanelVoiceTask } from "./NativeVoicePanel";
 import { t } from "../i18n";
 import type { Dashboard } from "../lib/types";
+import { AccountVoiceTone, usesAccountVoice } from "./AccountVoiceTone";
 
-export function PanelVoiceControl({ machines, onOpenSession, liveInteractions=false }: { liveInteractions?:boolean; machines:Dashboard['machines'];onOpenSession:(id:string)=>void }) {
+export function PanelVoiceControl({ machines, onOpenSession, liveInteractions=false, initiallyExpanded=false }: { initiallyExpanded?:boolean; liveInteractions?:boolean; machines:Dashboard['machines'];onOpenSession:(id:string)=>void }) {
   const welcomeRef=useRef<WelcomeBridge|null>(null);
   const [reloadHost,setReloadHost]=useState(()=>readReloadConnection('voice'));
   useEffect(()=>clearReloadConnection('voice'),[]);
-  const [expanded,setExpanded]=useState(Boolean(reloadHost));
+  const [expanded,setExpanded]=useState(initiallyExpanded || Boolean(reloadHost));
   const panel = useRef<HTMLElement>(null);
   const dragging = useDraggablePanel(panel, expanded);
   const [host,setHost]=useState(reloadHost);
@@ -31,24 +33,30 @@ export function PanelVoiceControl({ machines, onOpenSession, liveInteractions=fa
   const unknownCount=tasks.filter(task=>task.state==='unknown').length;
   const eligible=machines.filter(m=>{const v=m.agentVersion.split('.').map(Number);return m.reachability==='live'&&(v[0]>0||v[1]>30||v[1]===30&&v[2]>=69);});
   const selected=host||eligible[0]?.id||'';
-  const selectedVersion=eligible.find(machine=>machine.id===selected)?.agentVersion.split('.').map(Number);
+  const selectedMachine=eligible.find(machine=>machine.id===selected);
+  const selectedVersion=selectedMachine?.agentVersion.split('.').map(Number);
   const supportsLiveWelcomes=Boolean(selectedVersion&&(selectedVersion[0]>0||selectedVersion[1]>30||selectedVersion[1]===30&&selectedVersion[2]>=100));
   const supportsMemory=selectedVersion&&(selectedVersion[0]>0||selectedVersion[1]>30||selectedVersion[1]===30&&selectedVersion[2]>=87);
   const supportsDispatch=selectedVersion&&(selectedVersion[0]>0||selectedVersion[1]>30||selectedVersion[1]===30&&selectedVersion[2]>=98);
-  return <div className={`panel-voice-control${liveInteractions?' panel-voice-control--live':''}`}>
+  return <div className={`panel-voice-launcher${liveInteractions?' panel-voice-control--live':''}`}>
     <button className={`button button--secondary${active?' panel-voice-control--active':''}`} type="button" aria-label={t("面板语音总控")} aria-expanded={expanded} onClick={()=>setExpanded(v=>!v)}><Headset size={18}/><span>{t("语音总控")}</span>{active&&<i aria-hidden="true"/>}</button>
     {liveInteractions&&<LiveInteractions voice={welcomeRef} supported={supportsLiveWelcomes}/>}
     {createPortal(<>
-    {active&&<button type="button" className="button button--secondary panel-voice-control__floating" onClick={()=>setExpanded(true)} aria-label={t("面板语音总控")}><Headset size={16}/>{t("总控通话控制")}</button>}
+    {active&&<button type="button" className="button button--secondary panel-voice-launcher__floating" onClick={()=>setExpanded(true)} aria-label={t("面板语音总控")}><Headset size={16}/>{t("总控通话控制")}</button>}
     <section ref={panel} style={dragging.style} className="panel-voice-control__settings" hidden={!expanded} aria-label={t("面板语音总控")}>
       <header className="voice-drag-handle" {...dragging.handle}><strong className="panel-voice-control__title"><Headset size={22}/>{t("语音总控")}</strong><button className="icon-button" aria-label={t("关闭")} onClick={()=>setExpanded(false)}><X size={17}/></button></header>
       <p className="panel-voice-control__intro">{t("说出主机、项目和任务，即可派发。")}</p>
       {reloadHost&&!active&&<p role="status">{t('页面已刷新，点击恢复语音重新建立通话；不会重发任务或补播欢迎。')}</p>}
       <label className="panel-voice-control__host">{t("语音主机")}<select value={selected} disabled={active||!eligible.length} onChange={e=>{setHost(e.target.value);setReloadHost('');}}>{host&&!eligible.some(m=>m.id===host)&&<option value={host}>{t("原语音主机暂不可用")}</option>}{!eligible.length&&!host&&<option value="">{t("等待支持总控的主机上线")}</option>}{eligible.map(m=><option key={m.id} value={m.id}>{displayName(m.name)}</option>)}</select></label>
       <p className="panel-voice-control__hint">{t("使用此主机的 Codex 账号通话，可指挥其他主机。")}</p>
-      {eligible.find(m=>m.id===selected)?.maintenance && <p role="status">{t("主机正在维护，等待安全重启；当前任务可继续，暂不接受新任务")}</p>}
+      {expanded && selectedMachine && usesAccountVoice(selectedMachine) &&
+        <AccountVoiceTone key={selectedMachine.id} machine={selectedMachine} />}
+      {selectedMachine?.maintenance && <p role="status">{t("主机正在维护，等待安全重启；当前任务可继续，暂不接受新任务")}</p>}
       {!supportsDispatch&&selected&&<p>{t("接管与排队需要语音主机连接服务 0.30.98 或更新版本；更新后请重新通话")}</p>}
       <NativeVoicePanel onConnected={()=>setExpanded(false)} reloadRecovery={Boolean(reloadHost)} welcomeRef={welcomeRef} sessionId={`panel:${selected}`} globalMachineId={selected||'unavailable'} canStart={Boolean(selected&&eligible.some(m=>m.id===selected&&!m.maintenance))} onActiveChange={value=>{if(value){setHost(selected);setReloadHost('');}setActive(value);}} onPanelTasks={setTasks} onPanelTask={task=>{if(!task)setTasks([]);else setTasks(previous=>[task,...previous.filter(other=>other.jobId!==task.jobId)]);}}/>
+      {isIOSWorkbench() && !active && <div className="panel-voice-control panel-voice-control__ios">
+        <button type="button" className="button button--quiet">{t("打开 iOS 原生通话")}</button>
+      </div>}
       {!supportsMemory&&selected&&<p>{t("服务端待办恢复需要语音主机 0.30.87 或更新版本，更新后重新通话")}</p>}
       <button type="button" className="panel-voice-control__task-summary" aria-expanded={tasksExpanded} aria-controls={taskListId} onClick={()=>setTasksExpanded(value=>!value)}>
         <strong>{runningCount}</strong><span>{t("运行中")}</span><Activity size={18}/><ChevronDown size={16} className={tasksExpanded?'is-expanded':''}/>

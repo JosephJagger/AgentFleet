@@ -85,6 +85,48 @@ class EmailLoginTests(TestCase):
         self.assertEqual(self.verify(second, second_code).json()["user"]["id"], response.json()["user"]["id"])
         self.assertEqual(User.objects.count(), 1)
 
+    def test_registration_and_password_sign_in_keep_the_original_identity(self):
+        old = User.objects.create_user(username="old-email-identity", email="owner@example.com")
+        response = self.post("request-code", {"email": old.email, "clientIp": "192.0.2.1", "purpose": "register"})
+        self.assertEqual(response.status_code, 200)
+        challenge, code = response.json()["challengeId"], self.sender.call_args.args[1]
+        self.assertEqual(self.sender.call_args.kwargs["purpose"], "register")
+        self.assertEqual(self.verify(challenge, code).status_code, 401)
+
+        password = "Local-test-password-123"
+        payload = {"challengeId": challenge, "code": code, "clientIp": "192.0.2.1",
+                   "username": "Workstation.User", "password": password}
+        registered = self.post("register", payload)
+        self.assertEqual(registered.status_code, 200, registered.content)
+        self.assertEqual(registered.json()["user"]["id"], str(old.id))
+        self.assertEqual(self.post("register", payload).status_code, 401)
+        old.refresh_from_db()
+        self.assertEqual(old.login_name, "workstation.user")
+        self.assertNotEqual(old.password, password)
+        self.assertTrue(old.check_password(password))
+
+        login = {"username": "WORKSTATION.User", "password": password, "clientIp": "192.0.2.2"}
+        self.assertEqual(self.post("password-login", {**login, "password": "wrong"}).status_code, 401)
+        self.assertEqual(self.post("password-login", login).json()["user"]["id"], str(old.id))
+        old.is_active = False
+        old.save(update_fields=["is_active"])
+        self.assertEqual(self.post("password-login", login).status_code, 401)
+
+    def test_registration_creates_an_account_only_after_a_correct_registration_code(self):
+        challenge, code = self.request_code("new@example.com")
+        payload = {"challengeId": challenge, "code": code, "clientIp": "192.0.2.1",
+                   "username": "new-user", "password": "test-password-123"}
+        self.assertEqual(self.post("register", payload).status_code, 401)
+        self.assertFalse(User.objects.exists())
+
+        RateEvent.objects.all().delete()
+        response = self.post("request-code", {"email": "new@example.com", "clientIp": "192.0.2.1", "purpose": "register"})
+        payload["challengeId"], payload["code"] = response.json()["challengeId"], self.sender.call_args.args[1]
+        self.assertEqual(self.post("register", {**payload, "code": "111111" if payload["code"] != "111111" else "222222"}).status_code, 401)
+        self.assertFalse(User.objects.exists())
+        self.assertEqual(self.post("register", payload).status_code, 200)
+        self.assertEqual(User.objects.get().email, "new@example.com")
+
     def test_wrong_attempts_are_committed_and_lock_correct_code(self):
         challenge, code = self.request_code()
         wrong = "000000" if code != "000000" else "111111"

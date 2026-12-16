@@ -62,6 +62,10 @@ export class SessionReferences {
     job.controller.abort(); this.jobs.delete(id);
     return { cancelled: true };
   }
+  purge(sessionId:string) {
+    for(const [id,job] of this.jobs)if(job.sourceId===sessionId){job.controller.abort();this.jobs.delete(id);}
+    for(const key of this.cache.keys())if(key.includes(`:${sessionId}:`))this.cache.delete(key);
+  }
   private owned(principal: Principal, id: string) {
     const job = this.jobs.get(id);
     invariant(job && job.owner === principal.userId && job.workspace === principal.workspaceId, 404, "REFERENCE_NOT_FOUND", "Session reference task was not found");

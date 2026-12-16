@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 /** Scroll ownership belongs to the reader until they return to the bottom. */
-export function useFollowScroll(latestVersion: string, autoFollow = true) {
+export function useFollowScroll(latestVersion: unknown, autoFollow = true, layoutVersion?: unknown) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const tracking = useRef(autoFollow);
@@ -15,18 +15,42 @@ export function useFollowScroll(latestVersion: string, autoFollow = true) {
   const rememberAnchor = useCallback(() => {
     const view = viewport.current;
     if (!view) return;
-    const top = view.getBoundingClientRect().top;
-    const node = Array.from(view.querySelectorAll<HTMLElement>("[data-scroll-anchor]")).find(item => item.getBoundingClientRect().bottom > top + 1);
-    anchor.current = node ? { node, offset: node.getBoundingClientRect().top - top } : undefined;
     previousTop.current = view.scrollTop;
+    if (tracking.current) {
+      anchor.current = undefined;
+      return;
+    }
+    const top = view.getBoundingClientRect().top;
+    const items = view.querySelectorAll<HTMLElement>("[data-scroll-anchor]");
+    // The articles are laid out in order. Avoid measuring each offscreen row
+    // between the head of a long conversation and the viewport.
+    let start = 0, end = items.length;
+    while (start < end) {
+      const middle = (start + end) >>> 1;
+      if (items[middle].getBoundingClientRect().bottom > top + 1) end = middle;
+      else start = middle + 1;
+    }
+    const node = items[start];
+    anchor.current = node ? { node, offset: node.getBoundingClientRect().top - top } : undefined;
   }, []);
   const maintainPosition = useCallback(() => {
     const view = viewport.current;
     if (!view || !view.clientHeight) return;
-    if (tracking.current) view.scrollTop = Math.max(0, view.scrollHeight - view.clientHeight);
-    else if (anchor.current && view.contains(anchor.current.node)) {
-      const delta = anchor.current.node.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.current.offset;
-      if (Math.abs(delta) > 0.5) view.scrollTop += delta;
+    if (tracking.current) {
+      const bottom = Math.max(0, view.scrollHeight - view.clientHeight);
+      if (Math.abs(bottom - view.scrollTop) > 0.5) view.scrollTop = bottom;
+    } else if (anchor.current) {
+      let node: HTMLElement | undefined = anchor.current.node;
+      if (!view.contains(node)) {
+        // A prepended page can extend the first disclosure and change its key.
+        const seq = Number(node.dataset.diagnosticFirst);
+        node = Number.isFinite(seq) ? Array.from(view.querySelectorAll<HTMLElement>("[data-diagnostic-first]"))
+          .find(row => Number(row.dataset.diagnosticFirst) <= seq && seq <= Number(row.dataset.diagnosticLast)) : undefined;
+      }
+      if (node) {
+        const delta = node.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.current.offset;
+        if (Math.abs(delta) > 0.5) view.scrollTop += delta;
+      }
     }
     rememberAnchor();
   }, [rememberAnchor]);
@@ -63,7 +87,7 @@ export function useFollowScroll(latestVersion: string, autoFollow = true) {
     previousVersion.current = latestVersion;
     maintainPosition();
     if (viewport.current?.clientHeight) initialized.current = true;
-  });
+  }, [latestVersion, layoutVersion, maintainPosition]);
   useLayoutEffect(() => {
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(maintainPosition);
     if (viewport.current) observer?.observe(viewport.current);

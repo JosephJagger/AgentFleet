@@ -1,3 +1,4 @@
+import { modelProviderOperation } from "./model-provider-operations.js";
 import { hostCapabilityOperation } from "./host-capability-operations.js";
 import { AgentError } from "./errors.js";
 import { parseCodexOperation, sanitizeCodexResult, type CodexOperationResult } from "./codex-operations.js";
@@ -5,6 +6,8 @@ const object = (v: unknown): Record<string, unknown> => v && typeof v === "objec
 
 export async function executeCodexOperation(value: unknown, threadId: string, mutationId: string, rpc: (method: string, params: Record<string, unknown> | null) => Promise<unknown>, refreshQuota: () => Promise<void>, activeTurnId?: string, cwd?: string): Promise<CodexOperationResult> {
   const { operation, arguments: args } = parseCodexOperation(value);
+  const providers = await modelProviderOperation({ operation, arguments: args }, rpc);
+  if (providers) return providers;
   const hostResult = await hostCapabilityOperation({ operation, arguments: args }, rpc);
   if (hostResult) return hostResult;
   let raw: Record<string, unknown>;

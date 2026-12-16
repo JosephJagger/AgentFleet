@@ -39,7 +39,7 @@ export class ManagedProviderUpdates {
     this.eligibilityWork=Promise.allSettled([this.claude.checkEligibility(this.eligibilityAbort.signal),this.checkGrokEligibility()]).then(()=>{this.changed();}).finally(()=>{this.eligibilityWork=undefined;});
     return this.eligibilityWork;
   }
-  status(){return Object.fromEntries(Object.entries(this.store.snapshot().managedUpdates??{}).map(([id,job])=>{
+  status(state=this.store.snapshot()){return Object.fromEntries(Object.entries(state.managedUpdates??{}).map(([id,job])=>{
     const {release:_,prepared:__,createdAt:___,rollback:____,policyRevision:_____,...status}=job;return [id,status];
   }));}
   async start(){

@@ -150,7 +150,9 @@ def main():
     parser.add_argument('--wait-seconds', type=int, default=0, help='On timeout keep old service, reopen admission, exit 75')
     parser.add_argument('--ready-url', default='http://127.0.0.1:3215/ready')
     parser.add_argument('--public-origin', help='Public panel origin; defaults to running service PUBLIC_ORIGIN')
-    parser.add_argument('--with-identity', action='store_true', help='Publish paired identity email templates on existing PostgreSQL; no schema changes')
+    parser.add_argument('--with-identity', action='store_true', help='Publish a paired identity release on existing PostgreSQL')
+    parser.add_argument('--identity-migration', action='append', default=[], metavar='APP.MIGRATION',
+                        help='Approve one additive Django migration; repeat in exact execution order')
     parser.add_argument('--with-validator', action='store_true', help='Also update the idle Codex validation worker; defer while validation is running')
     parser.add_argument('--keep-backups', type=int, default=DEFAULT_KEEP_BACKUPS, help='Pre-deploy database backups to keep (default 5); older ones are deleted before a new one is written')
     parser.add_argument('--check', action='store_true')
@@ -162,6 +164,8 @@ def main():
     args = parser.parse_args()
     if args.with_identity and (not args.postgres_config or not args.image or args.check or args.release or args.engine_phase or args.migration_phase):
         parser.error('--with-identity requires a prepared --image and existing --postgres-config')
+    if args.identity_migration and not args.with_identity:
+        parser.error('--identity-migration requires --with-identity')
     if args.database and args.engine_phase != 'resume-stopped-import':
         require_current_sqlite(ROOT, args.database)
     if args.engine_config or args.engine_phase:
@@ -203,13 +207,15 @@ def main():
         paired = None
         if args.with_identity:
             from identity_publication import IdentityPublication
-            paired = IdentityPublication(ROOT, image, runtime, run)
+            paired = IdentityPublication(ROOT, image, runtime, run, migrations=args.identity_migration)
         else:
             validate_candidate(ROOT, image, runtime)
         if isinstance(db, PostgresPublication):
             db.verify_runtime(runtime, health(args.ready_url))
         elif any(value.startswith('DATABASE_URL=postgres') for value in runtime['Config'].get('Env', [])):
             raise RuntimeError('Live service uses PostgreSQL; use --postgres-config')
+        if paired:
+            paired.check_migration_plan(db)
         image_id = image['Id']  # pin before waiting; mutable tags cannot switch underneath us
         build = next((v.split('=', 1)[1] for v in image['Config'].get('Env', []) if v.startswith('AGENTFLEET_BUILD_SHA=')), None)
         if not build or build in ('unknown', 'local'):
@@ -247,6 +253,7 @@ def main():
             backup_database(db, backup_path)
             if paired:
                 paired.prepare(db, token)
+                paired.check_migration_plan(db)
             # Recheck after draining and backup: another release or main commit may have arrived.
             runtime = json.loads(run('docker', 'inspect', 'agentfleet-control-plane'))[0]
             paired.recheck(image, runtime) if paired else validate_candidate(ROOT, image, runtime)

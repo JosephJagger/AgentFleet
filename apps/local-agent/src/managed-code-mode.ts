@@ -1,10 +1,9 @@
+import { downloadRuntime } from "./runtime-download.js";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { createReadStream, createWriteStream } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { AgentError } from "./errors.js";
 import { loadRuntimeProfile } from "./runtime-profile.js";
@@ -30,69 +29,23 @@ async function boundedFetch(url: URL, maximum: number): Promise<Buffer> {
   for await (const chunk of bodyChunks(response.body)) { size += chunk.length; if (size > maximum) throw new Error("Code Mode response exceeds limit"); chunks.push(chunk); }
   return Buffer.concat(chunks);
 }
-const CODE_MODE_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
-const CODE_MODE_DOWNLOAD_ATTEMPTS = 3;
-
-function retryableDownloadError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return error.name === "AbortError" || error.name === "TimeoutError" || error.name === "TypeError"
-    || /ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|terminated/i.test(error.message);
-}
-
-async function downloadCodeModeHost(destination: string, url: URL, artifact: CodeModeArtifact, signal?: AbortSignal): Promise<void> {
-  let lastError: unknown;
-  const partial = `${destination}.part`;
-  for (let attempt = 1; attempt <= CODE_MODE_DOWNLOAD_ATTEMPTS; attempt += 1) {
-    try {
-      let offset = 0;
-      try {
-        const file = await lstat(partial);
-        if (!file.isFile() || file.size > artifact.size) await rm(partial, { force: true });
-        else offset = file.size;
-      } catch { /* The first attempt starts with an empty partial file. */ }
-      if (offset === artifact.size) {
-        if (await digest(partial) !== artifact.sha256) {
-          await rm(partial, { force: true });
-          throw new AgentError("CODE_MODE_CHECKSUM_FAILED", "Code Mode 执行程序摘要不一致，未启用");
-        }
-        await rename(partial, destination);
-        return;
-      }
-      const timeout = AbortSignal.timeout(CODE_MODE_DOWNLOAD_TIMEOUT_MS);
-      const downloadSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
-      const request: RequestInit = { redirect: "error", signal: downloadSignal };
-      if (offset) request.headers = { range: `bytes=${offset}-` };
-      const response = await fetch(url, request);
-      if (!response.ok || !response.body) throw new AgentError("CODE_MODE_UNAVAILABLE", `Code Mode 下载失败 HTTP ${response.status}`);
-      if (offset && (response.status !== 206 || !response.headers.get("content-range")?.startsWith(`bytes ${offset}-`))) {
-        await rm(partial, { force: true });
-        offset = 0;
-      }
-      let size = offset; const hash = createHash("sha256");
-      if (offset) for await (const chunk of createReadStream(partial)) hash.update(chunk);
-      const bounded = new Transform({ transform(chunk: Buffer, _encoding, callback) { size += chunk.length; if (size > artifact.size) callback(new Error("Code Mode size exceeded")); else { hash.update(chunk); callback(null, chunk); } } });
-      await pipeline(bodyChunks(response.body), bounded, createWriteStream(partial, { flags: offset ? "a" : "w", mode: 0o700 }));
-      if (size !== artifact.size || hash.digest("hex") !== artifact.sha256) throw new AgentError("CODE_MODE_CHECKSUM_FAILED", "Code Mode 执行程序摘要不一致，未启用");
-      await rename(partial, destination);
-      return;
-    } catch (error) {
-      lastError = error;
-      if (signal?.aborted) throw signal.reason;
-      if (attempt === CODE_MODE_DOWNLOAD_ATTEMPTS || !retryableDownloadError(error)) {
-        await rm(partial, { force: true });
-        throw error;
-      }
-    }
-  }
-  await rm(partial, { force: true });
-  throw lastError;
-}
 /** Stages only into an owned candidate directory; never modifies self-installed Codex. */
-export async function stageCodeModeHost(stage: string, version: string, url: string, artifact: CodeModeArtifact | undefined, baseline = false, signal?: AbortSignal): Promise<void> {
+export async function stageCodeModeHost(stage: string, version: string, url: string, artifact: CodeModeArtifact | undefined, baseline = false, signal?: AbortSignal, download?: {cacheDir: string; onPhase?: (phase:string) => void}): Promise<void> {
   const platform = `${process.platform}-${process.arch}`;
   if (!artifact || !validCodeModeArtifact(artifact, version, platform)) throw new AgentError("CODE_MODE_UNAVAILABLE", "托管目标缺少经过验证的 Code Mode 执行程序，保留原运行时");
   const destination = join(stage, codeModeName());
-  await downloadCodeModeHost(destination, new URL(`/downloads/${baseline ? "" : "managed-codex/"}${artifact.file}`, url), artifact, signal);
+  const cached = download ? join(download.cacheDir, `${artifact.sha256}.part`) : `${destination}.part`;
+  try {
+    await downloadRuntime({url:new URL(`/downloads/${baseline ? "" : "managed-codex/"}${artifact.file}`, url),
+      path:cached, size:artifact.size, sha256:artifact.sha256, ...(signal ? {signal} : {}),
+      onProgress:percent => download?.onPhase?.(`downloading_tools:${percent}`)});
+  } catch (error) {
+    if (error instanceof AgentError && error.code === "RUNTIME_CHECKSUM_FAILED") throw new AgentError("CODE_MODE_CHECKSUM_FAILED", "Code Mode 执行程序摘要不一致，未启用");
+    throw error;
+  }
+  download?.onPhase?.("validating_tools");
+  await copyFile(cached, destination);
+  if (!download) await rm(cached, {force:true});
   await chmod(destination, 0o700);
   await probeCodeModeHost(destination);
   await writeFile(join(stage, "code-mode-artifact.json"), JSON.stringify({ version, platform, artifact }), { flag: "wx", mode: 0o600 });

@@ -1,12 +1,12 @@
 /* Shared finishing layer: readable hierarchy, immediate feedback, restrained depth. */
 :root {
-  --surface-shadow: 0 1px 3px rgb(0 0 0 / .035), 0 4px 12px rgb(0 0 0 / .025);
-  --control-shadow: 0 1px 2px rgb(0 0 0 / .06);
+  --surface-shadow: 0 1px 3px rgb(10 12 18 / .035), 0 4px 12px rgb(10 12 18 / .025);
+  --control-shadow: 0 1px 2px rgb(10 12 18 / .06);
   --feedback-ease: cubic-bezier(.2,.8,.2,1);
   font-optical-sizing: auto;
 }
 body { letter-spacing: 0; }
-h1, h2, h3 { font-weight: 650; letter-spacing: -.018em; }
+h1, h2, h3 { font-weight: var(--fw-bold); letter-spacing: -.018em; }
 :where(button, input, select, textarea, summary) { -webkit-tap-highlight-color: transparent; }
 :where(button, summary) { user-select: none; }
 :where(button, a, summary, input, textarea, select):focus-visible {
@@ -15,7 +15,7 @@ h1, h2, h3 { font-weight: 650; letter-spacing: -.018em; }
 .button, .icon-button, .primary-nav button, .machine-link, .session-row {
   transition: background-color 140ms var(--feedback-ease), border-color 140ms var(--feedback-ease), color 140ms var(--feedback-ease), box-shadow 140ms var(--feedback-ease);
 }
-.button { font-weight: 550; box-shadow: var(--control-shadow); }
+.button { font-weight: var(--fw-semibold); box-shadow: var(--control-shadow); }
 .button--quiet, .button--secondary { background: var(--paper); }
 .button--stop, .button--danger-quiet { box-shadow: none; }
 .button:active:not(:disabled), .icon-button:active:not(:disabled) { opacity: .72; }
@@ -29,12 +29,12 @@ h1, h2, h3 { font-weight: 650; letter-spacing: -.018em; }
 .world-clock__weather { line-height: 1.4; }
 .machine-link { box-shadow: var(--surface-shadow); }
 .machine-link--active { box-shadow: inset 3px 0 0 var(--cobalt); }
-.machine-link__copy strong { font-weight: 600; }
+.machine-link__copy strong { font-weight: var(--fw-semibold); }
 .rail-status > .fleet-shortcut { background: transparent; box-shadow: none; }
 .rail-node--live::after, .activity-item__icon--live::after { animation: none; }
 .session-list-panel, .host-card, .settings-block, .runtime-release-panel, .host-readiness { box-shadow: var(--surface-shadow); }
 .catalog-project-heading { background: color-mix(in srgb, var(--paper-solid) 70%, var(--paper)); }
-.project-session-group__heading strong { font-weight: 650; }
+.project-session-group__heading strong { font-weight: var(--fw-bold); }
 .project-session-group__copy > span { opacity: .9; }
 .catalog-search label, .catalog-search select { background: var(--paper); }
 .inspector-head { border-bottom: 1px solid var(--line); }
@@ -48,19 +48,19 @@ h1, h2, h3 { font-weight: 650; letter-spacing: -.018em; }
 .settings-block { border: 1px solid var(--component-line); border-radius: 18px; background: var(--paper); }
 .settings-field { line-height: 1.6; }
 .session-config-body .session-config-section { border-color: var(--component-line); border-radius: 14px; }
-.session-config-body .session-config-section > summary { font-weight: 600; border-radius: 13px; }
+.session-config-body .session-config-section > summary { font-weight: var(--fw-semibold); border-radius: 13px; }
 .session-config-body .session-config-section[open] > summary { background: var(--paper-solid); border-radius: 13px 13px 0 0; }
 .session-config-body .session-config-section > summary::after { transition: transform 160ms var(--feedback-ease); }
 .permission-card { border-radius: 12px; }
 .permission-card.is-selected { box-shadow: inset 0 0 0 1px var(--cobalt); }
-.modal, .activity-panel, .session-config-dialog, .usage-dialog { border-color: var(--component-line); box-shadow: 0 24px 80px rgb(0 0 0 / .18), 0 2px 8px rgb(0 0 0 / .08); }
+.modal, .activity-panel, .session-config-dialog, .usage-dialog { border-color: var(--component-line); box-shadow: 0 24px 80px rgb(10 12 18 / .18), 0 2px 8px rgb(10 12 18 / .08); }
 .activity-panel { border-radius: 22px; border-top-width: 1px; }
 .activity-panel__head { background: var(--paper); }
 .usage-table th { background: var(--paper-solid); }
 .usage-pagination button { border-radius: 9px; }
 .usage-overview-cards article { box-shadow: var(--surface-shadow); }
 @media (hover: hover) and (pointer: fine) {
-  .host-card:hover { border-color: var(--component-line); box-shadow: 0 4px 18px rgb(0 0 0 / .07); transform: none; }
+  .host-card:hover { border-color: var(--component-line); box-shadow: 0 4px 18px rgb(10 12 18 / .07); transform: none; }
   .button:hover:not(:disabled) { filter: none; }
 }
 @media (pointer: coarse) {
@@ -94,7 +94,7 @@ h1, h2, h3 { font-weight: 650; letter-spacing: -.018em; }
   .usage-table td { display: block; min-width: 0; padding: 0; border: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
   .usage-table td:first-child { grid-column: 1 / -1; width: auto; max-width: none; padding-bottom: 11px; border-bottom: 1px solid var(--line); }
   .usage-table td:nth-child(4) { grid-column: 1 / -1; }
-  .usage-table td:not(:first-child)::before { content: attr(data-label); display: block; margin-bottom: 4px; color: var(--muted); font-family: var(--font); font-size: var(--text-caption); font-weight: 400; line-height: 1.4; }
+  .usage-table td:not(:first-child)::before { content: attr(data-label); display: block; margin-bottom: 4px; color: var(--muted); font-family: var(--font); font-size: var(--text-caption); font-weight: var(--fw-regular); line-height: 1.4; }
   .usage-table td small { display: block; margin-top: 2px; font-family: var(--font); }
   .usage-table .usage-table-empty { grid-column: 1 / -1; padding: 22px 8px; border: 0; }
 }

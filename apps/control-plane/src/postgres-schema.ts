@@ -1,3 +1,14 @@
+import { MAINTENANCE_INDEXES } from "./maintenance-indexes.js";
+import { POSTGRES_PURGE_SCHEMA } from "./workspace-purge.js";
+import { ACCOUNT_DELETION_SCHEMA } from "./account-deletions.js";
+import { DEVIN_SCHEMA } from './devin-schema.js';
+import { ANTIGRAVITY_SCHEMA } from './antigravity-schema.js';
+import { FILE_TRANSFER_SCHEMA } from "./file-transfer-schema.js";
+import { PROJECT_IMAGE_POLICY_SCHEMA } from "./project-image-policy.js";
+import { CLOUD_IMAGE_QUOTA_SCHEMA } from "./cloud-image-quota-schema.js";
+import { CONCLUSION_SCHEMA, SEED_CONCLUSION_BACKFILL } from "./session-conclusions.js";
+import { DIRECTORY_REMINDER_SCHEMA } from "./directory-reminder-schema.js";
+import { PANEL_ARCHIVE_SCHEMA } from "./panel-archive-schema.js";
 import type { Client } from "pg";
 import { createHash, randomUUID } from "node:crypto";
 import baseline from "./postgres-baseline.json" with { type: "json" };
@@ -40,6 +51,8 @@ END $$;
 
 /** Additive, idempotent performance indexes. They are outside the baseline checksum so existing databases can gain them without a schema-version change. */
 const ADDITIVE_INDEXES = [
+  ...MAINTENANCE_INDEXES,
+  "CREATE INDEX IF NOT EXISTS durable_events_message_time_idx ON durable_events(logical_session_id,occurred_at DESC) WHERE type IN ('item.started','item.completed')",
   "CREATE INDEX IF NOT EXISTS content_blobs_live_expiry_idx ON content_blobs(expires_at) WHERE deleted_at IS NULL",
 ];
 
@@ -68,7 +81,49 @@ export async function migratePostgres(client: Client, ownTransaction = true): Pr
       await client.query("CREATE TABLE agentfleet_database_identity(singleton integer PRIMARY KEY CHECK(singleton=1),identity text NOT NULL UNIQUE)");
       await client.query("INSERT INTO agentfleet_database_identity VALUES(1,$1)", [randomUUID()]);
     }
+    const providers=await client.query<{conname:string;definition:string}>(`
+      SELECT c.conname,pg_get_constraintdef(c.oid) AS definition FROM pg_constraint c
+      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attname='provider'
+      WHERE c.conrelid='projects'::regclass AND c.contype='c' AND a.attnum=ANY(c.conkey)`);
+    if(!providers.rows.length)throw new Error('Missing projects provider constraint');
+    for(const check of providers.rows)if(!check.definition.includes("'antigravity'")) {
+      const name='"'+check.conname.replaceAll('"','""')+'"';
+      const original=check.definition.replace(/^CHECK\s*/,'');
+      await client.query(`ALTER TABLE projects DROP CONSTRAINT ${name}, ADD CONSTRAINT ${name} CHECK (${original} OR provider='antigravity')`);
+    }
+    const devinChecks=await client.query<{conname:string;definition:string}>(`
+      SELECT c.conname,pg_get_constraintdef(c.oid) AS definition FROM pg_constraint c
+      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attname='provider'
+      WHERE c.conrelid='projects'::regclass AND c.contype='c' AND a.attnum=ANY(c.conkey)`);
+    for(const check of devinChecks.rows)if(!check.definition.includes("'devin'")) {
+      const name='"'+check.conname.replaceAll('"','""')+'"';
+      const original=check.definition.replace(/^CHECK\s*/,'');
+      await client.query(`ALTER TABLE projects DROP CONSTRAINT ${name}, ADD CONSTRAINT ${name} CHECK (${original} OR provider='devin')`);
+    }
+    await client.query(DEVIN_SCHEMA);
+    await client.query(ANTIGRAVITY_SCHEMA);
     for (const sql of ADDITIVE_INDEXES) await client.query(sql);
+    await client.query(PANEL_ARCHIVE_SCHEMA);
+    await client.query(ACCOUNT_DELETION_SCHEMA);
+    await client.query(POSTGRES_PURGE_SCHEMA);
+    const typeChecks=await client.query<{conname:string;definition:string}>(`
+      SELECT c.conname,pg_get_constraintdef(c.oid) AS definition FROM pg_constraint c
+      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attname='type'
+      WHERE c.conrelid='machine_operations'::regclass AND c.contype='c' AND a.attnum=ANY(c.conkey)`);
+    for(const check of typeChecks.rows)if(!check.definition.includes("'directory.changes'")) {
+      const name='"'+check.conname.replaceAll('"','""')+'"';
+      const original=check.definition.replace(/^CHECK\s*/,'');
+      await client.query(`ALTER TABLE machine_operations DROP CONSTRAINT ${name}, ADD CONSTRAINT ${name} CHECK (${original} OR type='directory.changes')`);
+    }
+    await client.query(DIRECTORY_REMINDER_SCHEMA);
+    const conclusionQueue = await client.query("SELECT to_regclass('conclusion_backfill') AS name");
+    await client.query(CONCLUSION_SCHEMA);
+    if (!conclusionQueue.rows[0].name) await client.query(SEED_CONCLUSION_BACKFILL);
+    await client.query(CLOUD_IMAGE_QUOTA_SCHEMA);
+      await client.query(FILE_TRANSFER_SCHEMA);
+    await client.query(PROJECT_IMAGE_POLICY_SCHEMA);
+    await client.query("ALTER TABLE logical_sessions ADD COLUMN IF NOT EXISTS favorite_kind TEXT CHECK(favorite_kind IN ('main','worktree'))");
+    await client.query("DELETE FROM cursor_preferences; DELETE FROM cursor_native_options");
     if (ownTransaction) await client.query("COMMIT");
   } catch (error) {
     if (ownTransaction) await client.query("ROLLBACK");

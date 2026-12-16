@@ -33,3 +33,13 @@ test("inspection projection only permits known sections and display fields", () 
   assert.equal(JSON.stringify(result).includes("omit"), false);
   assert.equal(JSON.stringify(result).includes("unknown"), false);
 });
+
+test("Guardian settings require reviewed host capability and survive parsing", () => {
+  const catalog = { models: [{ model: "test", displayName: "Test", efforts: [], defaultEffort: "" }], modes: ["default"], fetchedAt: "2026-11-23" };
+  const capable = parseCodexCatalog({ ...catalog, nativeSettingsV2: true })!;
+  const settings = { model: catalog.models[0]!.model, approvalsReviewer: "auto_review" };
+  assert.throws(() => validateCodexSettings(settings, catalog));
+  assert.deepEqual(validateCodexSettings(settings, capable), settings);
+  assert.deepEqual(validateCodexSettings({ ...settings, personality: "friendly", multiAgentMode: "proactive" }, capable), settings);
+  assert.throws(() => validateCodexSettings({ ...settings, approvalsReviewer: "never" }, capable));
+});

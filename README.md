@@ -1,3 +1,5 @@
+> [Release notes](CHANGELOG.md) · Local Agent 0.30.242
+
 <p align="center">
   <img src="docs/assets/hero.svg" alt="AgentFleets — AI agents across your computers" width="100%">
 </p>
@@ -10,7 +12,7 @@
 
 <p align="center">
   English · <a href="README.zh-CN.md">简体中文</a><br><br>
-  <a href="https://www.agentfleets.cn">Open AgentFleets</a> · <a href="#get-started">Installation</a> · <a href="#features">Features</a> · <a href="#self-host">Self-host</a> · <a href="#faq">FAQ</a>
+  <a href="https://agentfleets.cn/workbench">Open AgentFleets</a> · <a href="#get-started">Installation</a> · <a href="#features">Features</a> · <a href="#self-host">Self-host</a> · <a href="#faq">FAQ</a>
 </p>
 
 <p align="center"><strong>One browser workspace for AI work across your computers.</strong><br>
@@ -23,7 +25,9 @@ and follow projects running on Linux, macOS and Windows.</p>
 
 ## Get started
 
-You can use the **[hosted panel for free](https://www.agentfleets.cn)** or [deploy your own panel](#self-host). Install the host connection service on each computer where you want AI tasks to run. The computer opening the webpage can be a different machine, or a phone.
+You can use the **[hosted panel for free](https://agentfleets.cn/workbench)** or [deploy your own panel](#self-host). Install the host connection service on each computer where you want AI tasks to run. The computer opening the webpage can be a different machine, or a phone.
+
+On Windows 10/11 x64, **AgentFleets Desktop** opens the hosted or self-hosted workspace from the Start menu. [Windows desktop MSI installation and build instructions](apps/desktop-windows/README.md)
 
 ### 1. Prepare the computer you want to connect
 
@@ -91,6 +95,12 @@ Release control before continuing the same conversation in the host's terminal. 
 Find your work by host, project and AI tool. **Running** helps you follow active work; **Controlled** helps you return to sessions whose results you want to review or continue. Continue the original Codex or Claude Code conversation instead of starting over with a copied prompt.
 
 The browser can manage a headless Linux server just as it manages a desktop computer. After enrollment, routine conversation work does not require opening SSH for each host.
+
+### Archive and restore projects and sessions
+
+Projects and sessions for every agent can be archived and restored in **Settings → Archives**. Archiving pauses linked schedules; restoration leaves them paused until you enable them. Archiving, restoration and permanent deletion require a six-digit authenticator code. The first operation guides you through setup with Microsoft Authenticator or another compatible app. Save the one-time recovery codes shown during setup.
+
+Permanent deletion removes panel data and its cloud content, preserving host code directories and native sessions. Archiving does not extend cloud retention. Verification uses the panel's existing HTTPS origin without an additional domain. When self-hosting, back up `panel-totp.key` in the data directory alongside the database; never commit that key to source control.
 
 ### Delegate work by voice
 

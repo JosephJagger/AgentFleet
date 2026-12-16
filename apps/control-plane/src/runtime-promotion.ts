@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { CODEX_COMPATIBILITY_PROFILE, validatedCodexSchemaHash } from "./api-schema.js";
 import { channelControl, channelState, writeChannelJson, type RuntimeChannelState, type RuntimeTarget } from "./runtime-channel.js";
 import { downloadVerified, unpackRuntime, validateRuntime, sha256File, MAX_RUNTIME_BYTES } from "./runtime-validation.js";
+import { REVIEWED_CODEX_SCHEMAS } from "./reviewed-codex-schemas.js";
 import { probeCodeModeHost } from "./code-mode-probe.js";
 
 export const RUNTIME_PLATFORMS: Record<string, string> = {
@@ -29,10 +30,24 @@ export function newerVersion(left: string, right: string): boolean {
   const a = left.split(".").map(Number); const b = right.split(".").map(Number);
   return a.some((value, index) => value > b[index]! && a.slice(0, index).every((part, i) => part === b[i]));
 }
+const newestReviewed = Object.keys(REVIEWED_CODEX_SCHEMAS).reduce((a, b) => newerVersion(a, b) ? a : b);
+
+async function discoverOfficialRelease(version?: string): Promise<unknown> {
+  const path = version ? `tags/rust-v${version}` : "latest";
+  const response = await fetch(`https://api.github.com/repos/openai/codex/releases/${path}`, {
+    headers: { accept: "application/vnd.github+json", "user-agent": "AgentFleet-runtime-validator" },
+    redirect: "error", signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) throw new Error(`官方版本检查失败 HTTP ${response.status}`);
+  const text = await response.text();
+  if (text.length > 2_000_000) throw new Error("官方版本信息超过限制");
+  return JSON.parse(text);
+}
+
 export class RuntimePromotion {
   private active = false;
   constructor(readonly directory: string, readonly baselineDirectory: string, private readonly dependencies: {
-    discover?: () => Promise<unknown>;
+    discover?: (version?: string) => Promise<unknown>;
     prepare?: (version: string, assets: OfficialRelease["assets"], progress: (state: RuntimeChannelState["phase"], message: string) => void) => Promise<RuntimeTarget>;
   } = {}) {}
   save(state: RuntimeChannelState): void { writeChannelJson(this.directory, "state.json", state); }
@@ -40,7 +55,9 @@ export class RuntimePromotion {
   async bootstrap(): Promise<void> {
     const existing = channelState(this.directory);
     if (existing.target) {
-      if (!completeHelpers(existing.target)) { delete existing.nextCheckAt; this.save(existing); }
+      const newlyReviewable = existing.phase === "blocked" && existing.latestVersion &&
+        !newerVersion(newestReviewed, existing.latestVersion) && newerVersion(newestReviewed, existing.target.version);
+      if (!completeHelpers(existing.target) || newlyReviewable) { delete existing.nextCheckAt; this.save(existing); }
       return;
     }
     const manifest = JSON.parse(await readFile(join(this.baselineDirectory, "codex-manifest.json"), "utf8"));
@@ -71,12 +88,13 @@ export class RuntimePromotion {
       attempted = true;
       state.handledCheck = control.checkId; state.checks = []; state.lastCheckedAt = new Date().toISOString();
       update("checking", "正在检查 OpenAI 官方稳定版");
-      const raw = await (this.dependencies.discover ?? (async () => {
-        const response = await fetch("https://api.github.com/repos/openai/codex/releases/latest", { headers: { accept: "application/vnd.github+json", "user-agent": "AgentFleet-runtime-validator" }, redirect: "error", signal: AbortSignal.timeout(30_000) });
-        if (!response.ok) throw new Error(`官方版本检查失败 HTTP ${response.status}`);
-        const text = await response.text(); if (text.length > 2_000_000) throw new Error("官方版本信息超过限制"); return JSON.parse(text);
-      }))();
-      const release = stableRelease(raw); state.latestVersion = release.version;
+      const discover = this.dependencies.discover ?? discoverOfficialRelease;
+      let release = stableRelease(await discover());
+      state.latestVersion = release.version;
+      if (state.target && newerVersion(release.version, newestReviewed) && newerVersion(newestReviewed, state.target.version)) {
+        release = stableRelease(await discover(newestReviewed));
+        if (release.version !== newestReviewed) throw new Error("官方标签返回的版本与待验证版本不符");
+      }
       state.checks.push({ name: "官方稳定版", state: "passed", detail: `OpenAI rust-v${release.version}，4 个平台提供 SHA-256` });
       if (state.target && !newerVersion(release.version, state.target.version) && (release.version !== state.target.version || completeHelpers(state.target))) { update("idle", "当前托管目标已是已发现的最新稳定版"); return; }
       const target = await (this.dependencies.prepare ?? this.prepare.bind(this))(release.version, release.assets, update);

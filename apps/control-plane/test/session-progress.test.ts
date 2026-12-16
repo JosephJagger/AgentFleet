@@ -24,7 +24,7 @@ function fixture(){
  };
  const running=()=>db.run("UPDATE logical_sessions SET execution_state='running',active_turn_id='turn-current' WHERE logical_session_id=?",session.logicalSessionId);
  const read=()=>progress.read(principal,session.logicalSessionId);
- const stream=(id:string,value:string,turn='turn-current')=>progress.record(session.logicalSessionId,session.executionSegmentId,turn,id,'command_output.delta',value,false);
+ const stream=(id:string,value:string,turn='turn-current')=>progress.record({workspaceId,machineId:"m",projectId:"p",sessionId:session.logicalSessionId,segmentId:session.executionSegmentId,nativeThreadId:"native"},turn,id,'command_output.delta',value,false);
  return {db,registry,principal,session,progress,event,running,read,stream,config,advance:(ms:number)=>{now+=ms;}};
 }
 test('native item starts and partial command output are available before turn completion, bounded and scoped',t=>{
@@ -41,7 +41,7 @@ test('native item starts and partial command output are available before turn co
  assert.equal(value.items.find(i=>i.id==='tool')?.output,'tool ok');
  assert.equal(value.items.find(i=>i.id==='tool')?.kind,'commandExecution');
  assert.equal(JSON.stringify(value.items).includes('secret'),false);
- f.progress.record(f.session.logicalSessionId,f.session.executionSegmentId,'turn-current','cmd','command_output.delta','replaced output',false,true);
+ f.progress.record({workspaceId:f.principal.workspaceId,machineId:"m",projectId:"p",sessionId:f.session.logicalSessionId,segmentId:f.session.executionSegmentId,nativeThreadId:"native"},'turn-current','cmd','command_output.delta','replaced output',false,true);
  assert.equal(f.read().items.find(i=>i.id==='cmd')?.output,'replaced output');
  assert.equal(value.items.find(i=>i.id==='patch')?.title,'src/example.ts');assert.equal(value.items.some(i=>i.id==='old'||i.id==='thought'),false);
  assert.equal(f.db.get<{n:number}>("SELECT count(*) AS n FROM durable_events WHERE type='turn.completed'")?.n,0);
@@ -115,4 +115,47 @@ test('activity counts restore from durable items in a fresh progress service wit
  assert.equal(restored.items.filter(item=>item.status==='completed').length,11);
  assert.equal(restored.nativeTurnId,'turn-current');
  assert.equal(restored.limited,false);
+});
+
+test('backgroundResultPending command keeps running status and accepts live command_output.delta streams until receipt settles',t=>{
+ const f=fixture();t.after(()=>f.db.close());f.running();
+ f.event('item.started',{item:{id:'bg-cmd',type:'commandExecution',command:'prepare-panel-release.py',status:'inProgress'}});
+ f.event('item.completed',{backgroundResultPending:true,item:{id:'bg-cmd',type:'commandExecution',command:'prepare-panel-release.py',status:'inProgress'}});
+ f.stream('bg-cmd','[+] Building 12.4s (18/74)\n');
+ const live=f.read().items.find(i=>i.id==='bg-cmd');
+ assert.equal(live?.status,'running');
+ assert.equal(live?.output,'[+] Building 12.4s (18/74)\n');
+ f.event('item.completed',{backgroundResultReceipt:true,item:{id:'bg-cmd',type:'commandExecution',command:'prepare-panel-release.py',status:'completed',aggregatedOutput:'prepared ok'}});
+ const done=f.read().items.find(i=>i.id==='bg-cmd');
+ assert.equal(done?.status,'completed');
+ assert.equal(done?.output,'prepared ok');
+});
+
+test("one read per delta checks the current scope, content policy and deletion state", t => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const { workspaceId, userId } = f.principal;
+  const binding = { workspaceId, machineId: "m", projectId: "p", sessionId: f.session.logicalSessionId,
+    segmentId: f.session.executionSegmentId, nativeThreadId: "native" };
+  f.db.run("UPDATE execution_segments SET native_thread_id=? WHERE execution_segment_id=?", "native", binding.segmentId);
+  const get = t.mock.method(f.db, "get");
+  const send = (change: Partial<typeof binding> = {}) => f.progress.record({ ...binding, ...change },
+    "turn-current", "cmd", "command_output.delta", "data", false);
+  for (let i=0; i<40; i++) assert.equal(send(), true);
+  assert.equal(get.mock.callCount(), 40);
+  for (const key of Object.keys(binding)) {
+    assert.throws(() => send({ [key]: "other" }), /does not belong|different Native Thread/);
+  }
+  f.db.run("UPDATE projects SET sync_content=0 WHERE project_id='p'");
+  assert.equal(send(), false);
+  f.db.run("UPDATE projects SET sync_content=1 WHERE project_id='p'");
+  const now = new Date().toISOString();
+  for (const [kind, id] of [["project", "p"], ["session", binding.sessionId]] as const) {
+    f.db.run("INSERT INTO panel_resource_states(workspace_id,kind,resource_id,archived_at,actor_user_id,updated_at) VALUES(?,?,?,?,?,?)",
+      workspaceId, kind, id, now, userId, now);
+    assert.equal(send(), true);
+    f.db.run("UPDATE panel_resource_states SET deleted_at=? WHERE resource_id=?", now, id);
+    assert.equal(send(), false);
+    f.db.run("DELETE FROM panel_resource_states WHERE resource_id=?", id);
+  }
 });

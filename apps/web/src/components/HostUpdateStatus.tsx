@@ -1,3 +1,4 @@
+import { HostRuntimeProgress } from "./HostRuntimeProgress";
 import { t, locale } from "../i18n";
 import type { Machine, HostOperation } from "../lib/types";
 
@@ -29,6 +30,7 @@ export function HostUpdateStatus({machine, operations=[], release, compact=false
     </dl>
     <p className={release?.status==="mismatch" ? "catalog-error" : undefined}><strong>{status}</strong></p>
     {phase && phase!=="succeeded" && <p>{labels[phase] || t("等待主机核验")}</p>}
+    <HostRuntimeProgress machine={machine}/>
     {latest && <p className="subtle">{t("最近检查")} · {new Date(latest.updatedAt).toLocaleString(locale())}{typeof latest.result?.version==="string" ? ` · ${t("主机返回版本")} ${latest.result.version}` : ""}</p>}
     {(recent ? latest.error?.message : value("agentUpdateError")) && <p className="catalog-error">{recent ? latest.error?.message : value("agentUpdateError")}</p>}
     {(value("agentUpdateVerifiedAt") || value("agentRollbackVersion")) && <details className="host-technical"><summary>{t("上次升级记录")}</summary>

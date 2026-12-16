@@ -165,3 +165,65 @@ it('search lands on its message and remains there through stream updates, resizi
   expect(screen.getByText('c').getBoundingClientRect().top).toBe(position);
   fireEvent.click(screen.getByRole('button',{name:'新消息'}));expect(exit).toHaveBeenCalledOnce();
 });
+
+it("preserves a visible startup disclosure when prepending changes its first event ID", () => {
+  function Grouped({older}: {older:boolean}) {
+    return <ConversationViewport events={initial}>
+      {older && <article data-scroll-anchor="old">older</article>}
+      <article key={older ? "1" : "2"} data-scroll-anchor={older ? "1" : "2"} data-diagnostic-first={older ? "1" : "2"} data-diagnostic-last="9">MCP</article>
+      {initial.map(item => <article key={item.id} data-scroll-anchor={item.id}>{item.body}</article>)}
+    </ConversationViewport>;
+  }
+  const {rerender} = render(<Grouped older={false} />);
+  const view = screen.getByRole("region", {name: "会话记录"});
+  view.scrollTop = 10; fireEvent.scroll(view);
+  rerender(<Grouped older />);
+  expect(view.scrollTop).toBe(110);
+});
+
+it("renders a collapsed MCP disclosure alongside the failing service", async () => {
+  const { Timeline } = await import("./App");
+  const { mapEvent } = await import("./lib/api");
+  const { timelineItems } = await import("./lib/timeline-items");
+  const statuses = [
+    { serverName: "docs", status: "starting" }, { serverName: "docs", status: "ready" },
+    { serverName: "shop", status: "failed", failureReason: "reauthenticationRequired" },
+  ];
+  const rows = timelineItems(statuses.map((payload, seq) => mapEvent({
+    eventId: String(seq), sessionSeq: seq, type: "codex.mcp_status", nativeThreadId: "thread", payload,
+  })));
+  const {container} = render(<Timeline events={rows} sessionId="session" provider="codex" />);
+  expect(container.querySelectorAll("article")).toHaveLength(2);
+  const disclosure = container.querySelector("details")!;
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.querySelector("summary")!.textContent).toContain("MCP 连接状态 (2)");
+  expect(screen.getByText("MCP 需要重新授权").closest("details")).toBeNull();
+  expect(screen.getByText("shop").closest("details")).toBeNull();
+  fireEvent.click(disclosure.querySelector("summary")!);
+  expect(disclosure.open).toBe(true);
+  expect(disclosure.textContent).toContain("docs · 已连接");
+});
+
+it("does not remeasure unchanged logs when another message streams", () => {
+  const { rerender } = render(<CommandExecution output="history" />);
+  const log = screen.getByRole("region", { name: "命令与输出内容" });
+  const reads = vi.fn(() => 500);
+  Object.defineProperty(log, "scrollHeight", { get: reads });
+  for (let i = 0; i < 40; i++) rerender(<CommandExecution output="history" />);
+  expect(reads).not.toHaveBeenCalled();
+  rerender(<CommandExecution output="history and new data" />);
+  expect(log.scrollTop).toBe(300);
+});
+
+it("触屏向上翻阅时，滚动事件到达前也不会被实时消息拉回底部", () => {
+  const {rerender} = render(<History events={initial} />);
+  const view = screen.getByRole("region", { name: "会话记录" });
+  fireEvent.touchStart(view, {touches:[{clientY:100}]});
+  fireEvent.touchMove(view, {touches:[{clientY:103}]});
+  expect(screen.queryByText("回到最新")).toBeNull();
+  fireEvent.touchMove(view, {touches:[{clientY:130}]});
+  rerender(<History events={[...initial, event("live")]} />);
+  expect(view.scrollTop).toBe(300);
+  fireEvent.click(screen.getByRole("button", { name: "新消息" }));
+  expect(view.scrollTop).toBe(400);
+});

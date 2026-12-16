@@ -14,7 +14,7 @@ export interface ConnectionTicket {
 export async function obtainConnectionTicket(options: {
   pairing: PairingCredential;
   identity: MachineIdentity;
-  producerEpoch: string;
+  producerEpoch?: string;
   requestedUrl: string;
   transportGeneration: number;
   signal?: AbortSignal;

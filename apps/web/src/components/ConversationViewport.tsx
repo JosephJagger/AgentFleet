@@ -1,12 +1,14 @@
 import { t } from "../i18n";
 import { ArrowDown } from "lucide-react";
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import type { TimelineEvent } from "../lib/types";
 import { useFollowScroll } from "../lib/follow-scroll";
 
 export function ConversationViewport({ events, children, wholeMessagesDuringHeartbeat = false, targetEventId, onReturnToLatest }: { events: TimelineEvent[]; children: ReactNode; wholeMessagesDuringHeartbeat?: boolean; targetEventId?:string; onReturnToLatest?:()=>void }) {
   const last = events.at(-1);
-  const scroll = useFollowScroll(JSON.stringify(last ? [last.id, last.body, last.command, last.output, last.diff, last.images, last.payloadState] : []), !targetEventId);
+  const version = useMemo(() => JSON.stringify(last ? [last.id, last.body, last.command, last.output, last.diff, last.images, last.payloadState, last.diagnosticGroup?.lastSeq] : []), [last]);
+  const scroll = useFollowScroll(version, !targetEventId, children);
+  const touchY = useRef<number | undefined>(undefined);
   const located = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
     if (!targetEventId || located.current === targetEventId) return;
@@ -54,10 +56,21 @@ export function ConversationViewport({ events, children, wholeMessagesDuringHear
       content.querySelectorAll<HTMLElement>('[data-heartbeat-clipped]').forEach(restore);
     };
   });
+  const jumpLabel = scroll.hasNewContent ? t("新消息") : t("回到最新");
   return <div className="conversation-viewport">
-    <div className="timeline-scroll" ref={scroll.viewport} onScroll={scroll.onScroll} onWheelCapture={event => { if (event.deltaY < 0) scroll.pause(); }} role="region" aria-label={t("会话记录")} tabIndex={0}>
+    <div className="timeline-scroll" ref={scroll.viewport} onScroll={scroll.onScroll} onTouchStartCapture={event => {
+      touchY.current = event.touches.length === 1 ? event.touches[0].clientY : undefined;
+    }} onTouchMoveCapture={event => {
+      if (touchY.current === undefined || event.touches.length !== 1) return;
+      if (event.touches[0].clientY - touchY.current > 6 && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
+        touchY.current = undefined;
+        scroll.pause();
+      }
+    }} onWheelCapture={event => { if (event.deltaY < 0) scroll.pause(); }} role="region" aria-label={t("会话记录")} tabIndex={0}>
       <div ref={scroll.content}>{children}</div>
     </div>
-    {!scroll.following && <button type="button" className="timeline-jump" onClick={onReturnToLatest ?? scroll.jumpToLatest}><ArrowDown size={14} aria-hidden="true" />{scroll.hasNewContent ? t("新消息") : t("回到最新")}</button>}
+    {!scroll.following && <button type="button" className="timeline-jump" aria-label={jumpLabel} title={jumpLabel} onClick={onReturnToLatest ?? scroll.jumpToLatest}>
+      <ArrowDown size={17} aria-hidden="true" /><span data-unread={scroll.hasNewContent}>{jumpLabel}</span>
+    </button>}
   </div>;
 }

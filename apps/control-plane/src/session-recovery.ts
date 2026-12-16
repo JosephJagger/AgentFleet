@@ -38,6 +38,7 @@ export class SessionRecoveryService {
     const commands=recoveryCommands(this.db,sessionId);
     if(r && r.logical_session_id!==sessionId) return {...blocked("RECOVERY_OTHER_SESSION","同一目录的另一个会话需要恢复，请先打开该会话"),recoverySessionId:r.logical_session_id};
     if(!connection?.app_server_epoch)return blocked("MACHINE_RECONNECTING","等待主机重新连接后重试恢复");
+    if(!r && !commands.length && !s.active_turn_id && !s.managed)return blocked("RECOVERY_NOT_NEEDED","先接管并同步这个宿主机会话");
     if(!r && !commands.length && !s.active_turn_id && s.execution_state!=="unknown")return blocked("RECOVERY_NOT_NEEDED","会话已无挂起锁定，请刷新后继续");
     if(!retry){
       if (!r || r.binding_state !== "bound" || !r.native_turn_id || !r.bound_app_server_epoch || r.state === "migration_conflict")

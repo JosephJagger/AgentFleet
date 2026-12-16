@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {execFile as workspaceExecFile} from "node:child_process";
 import {promisify as workspacePromisify} from "node:util";
 import assert from "node:assert/strict";
@@ -372,7 +373,8 @@ test("structured answers are one-shot, session-bound and invalidated on native r
   assert.equal(server.inputCalls.length, 1);
   assert.equal(store.snapshot().approvals[request.approvalId]?.state, "decided");
   const second = { ...request, approvalId: "input-2", nativeRequestId: 11 };
-  await server.callbacks.onApproval(second); await server.callbacks.onApprovalResolved(11, server.appServerEpoch);
+  await server.callbacks.onApproval(second); await server.callbacks.onApprovalResolved(11, server.appServerEpoch, "expired");
+  assert.equal(store.snapshot().outbox.find(e => e.type === "approval.resolved" && e.payload.approvalId === second.approvalId)?.payload.resolution, "expired");
   assert.equal(store.snapshot().approvals[second.approvalId]?.state, "invalidated");
   await runtime.handleCommand({ ...reply, attemptId: "input-stale", commandId: "input-stale", precondition: { ...reply.precondition, approvalId: second.approvalId } }, 1);
   assert.equal(server.inputCalls.length, 1);
@@ -887,6 +889,54 @@ for (const snapshotIds of [true, false]) test(`${snapshotIds ? "ACP replay" : "s
   assert.equal(store.snapshot().outbox.filter(e => e.type === "item.completed").length, 5);
 });
 
+test("Codex legacy replay matches remapped replies across turns and imports only subsequent history", async t => {
+  const { store, projects } = await fixture();
+  const project = projects[0]!;
+  const nativeThreadId = "codex-legacy-reply";
+  let server!: FakeAppServer;
+  const runtime = new AgentRuntime({store, identity, pairing, support, appServerFactory: callbacks =>
+    server = new FakeAppServer("epoch-replay", callbacks)});
+  t.after(async () => { await runtime.shutdown(); store.close(); });
+  await runtime.initialize();
+  await store.setManagedThread({nativeThreadId, projectId:project.id, logicalSessionId:"history-session",
+    executionSegmentId:"history-segment", appServerEpoch:server.appServerEpoch, policyVersion:"remote-restricted-v1",
+    policyVerified:true, contentEpoch:1, createdAt:new Date().toISOString()});
+  const snapshot: ThreadHistorySnapshot = {nativeThreadId, cwd:project.root, historyMode:"legacy",
+    executionState:"idle", updatedAt:null, items:[]};
+  const sync = () => (runtime as unknown as {syncManagedHistory(thread:ManagedThread, snapshot:ThreadHistorySnapshot, importExisting:boolean):Promise<number>})
+    .syncManagedHistory(store.managedThread(nativeThreadId)!, snapshot, true);
+  function replay(turnId: string, text: string) {
+    const id = `item-${snapshot.items.length + 1}`;
+    snapshot.items.push({nativeTurnId:turnId, nativeItemId:id, item:{id, type:"agentMessage", text}});
+  }
+  async function live(turnId: string) {
+    const id = `msg_${turnId}`;
+    await server.callbacks.onEvent({type:"item.completed", nativeThreadId, nativeTurnId:turnId, nativeItemId:id,
+      payload:{item:{id, type:"agentMessage", text:"Same answer"}}}, server.appServerEpoch);
+  }
+  function warnings() {
+    return store.snapshot().outbox.filter(e => e.payload.code === "HISTORY_CURSOR_REBASED").length;
+  }
+  for (const turn of ["first", "second"]) {
+    await live(turn);
+    replay(turn, "Same answer");
+    replay(turn, "Host-only follow-up");
+    assert.equal(await sync(), 1);
+    assert.equal(await sync(), 0);
+    assert.equal(warnings(), 0);
+  }
+  assert.equal(store.snapshot().outbox.filter(e => e.payload.synchronizedFromHost).length, 2);
+  await live("third");
+  replay("third", "Different answer");
+  assert.equal(await sync(), 0);
+  assert.equal(warnings(), 1, "same text in an earlier turn cannot mask a missing reply");
+  await live("fourth");
+  replay("fourth", "Same answer");
+  replay("fourth", "Same answer");
+  assert.equal(await sync(), 0);
+  assert.equal(warnings(), 2, "ambiguous replies cannot establish the boundary");
+});
+
 test("validated read-only discovery stays available without enabling writes", async () => {
   const { store, projects } = await fixture();
   const project = projects[0]!;
@@ -945,7 +995,9 @@ test("background discovery preserves a completed catalog but never conceals init
   assert.equal(runtime.readyForHealthCheck(), false, "A failed scan cannot validate an update");
   assert.ok(registryChanges.count > beforeFailure);
   pending = deferred(); server.listThreadsHook = () => pending.promise;
+  const beforeRetry = server.listCount;
   const retry = runtime.refreshCatalog();
+  await waitFor(() => server.listCount > beforeRetry, "retry discovery did not start");
   assert.equal(runtime.getDiscoveryStatus().state, "scanning");
   assert.equal(runtime.getDiscoveryStatus().backgroundSync, false);
   pending.resolve(threads); await retry;
@@ -1396,7 +1448,7 @@ for (const code of ["PROVIDER_NATIVE_BUSY", "PROVIDER_OWNERSHIP_UNKNOWN", "PROVI
   }
 }
 
-for(const commandType of ["turn.start","turn.queue"] as const) for(const code of ["CLAUDE_SESSION_MISSING","THREAD_CWD_MISMATCH"]) test(`resume metadata failure ${code} cannot freeze or resend ${commandType}`,async t=>{
+for(const commandType of ["turn.start","turn.queue"] as const) for(const code of ["CLAUDE_SESSION_MISSING","THREAD_CWD_MISMATCH","APP_SERVER_TIMEOUT"]) test(`resume metadata failure ${code} cannot freeze or resend ${commandType}`,async t=>{
  const {store,projects}=await fixture(),project=projects[0]!;
  let server!:FakeAppServer;
  const runtime=new AgentRuntime({store,identity,pairing,support,appServerFactory:callbacks=>{
@@ -1412,18 +1464,21 @@ for(const commandType of ["turn.start","turn.queue"] as const) for(const code of
  const thread=store.snapshot().managedThreads.original!;assert.ok(thread);
  await store.update(state=>{state.managedThreads.original!.subscribed=false;});
  const resume=server.resumeThread.bind(server);let failures=0;
- server.resumeThread=async()=>{failures++;throw new AgentError(code,"Native metadata preflight refused");};
+ server.resumeThread=async()=>{failures++;throw new AgentError(code,code==="APP_SERVER_TIMEOUT"?"thread/resume did not respond in time":"Native metadata preflight refused");};
+ const expectedError = code === "APP_SERVER_TIMEOUT"
+   ? { code: "TURN_RESUME_TIMEOUT", message: "恢复 Codex 会话超时，本次任务未启动。请重试发送。" }
+   : { code, message: "Native metadata preflight refused" };
  const first=command(project,"attempt-refused","command-refused","session-original","epoch-resume");
  first.type=commandType;
  if(commandType==="turn.queue")first.precondition.queueVersion=1;
  await runtime.handleCommand(first,1);
  assert.equal(store.snapshot().commandJournal[first.commandId]?.state,"applied");
- assert.equal(store.snapshot().commandJournal[first.commandId]?.error?.code,code);
+ assert.deepEqual(store.snapshot().commandJournal[first.commandId]?.error,expectedError);
  assert.equal(store.snapshot().projectReservations[project.id],undefined);
  assert.equal(server.startTurnCount,0);
  await runtime.handleCommand({...first,attemptId:"attempt-replay"},1);
  assert.equal(failures,1);assert.equal(server.startTurnCount,0);
- assert.deepEqual(acks.find(a=>a.dispatchAttemptId==="attempt-replay"&&a.state==="applied")?.detail,{ok:false,error:{code,message:"Native metadata preflight refused"}});
+ assert.deepEqual(acks.find(a=>a.dispatchAttemptId==="attempt-replay"&&a.state==="applied")?.detail,{ok:false,error:expectedError});
  server.resumeThread=resume;
  await runtime.handleCommand(command(project,"attempt-next","command-next","session-original","epoch-resume"),1);
  assert.equal(server.startTurnCount,1);
@@ -1638,6 +1693,81 @@ test("sending immediately after a rename resumes the same thread after writer re
   assert.equal(store.snapshot().managedThreads[nativeThreadId]?.logicalSessionId, "session-rename");
 });
 
+test("next Codex send resumes after a timed-out handoff even with a persisted subscription", async t => {
+  const { store, projects } = await fixture();
+  const project = projects[0]!;
+  const id = "handoff-timeout-thread";
+  let server!: FakeAppServer;
+  const runtime = new AgentRuntime({store, identity, pairing, support, appServerFactory: callbacks => {
+    server = new FakeAppServer("handoff-epoch", callbacks);
+    return Object.assign(server, {needsThreadResume:(target:string) => target === id});
+  }});
+  t.after(async () => { await runtime.shutdown(); store.close(); });
+  runtime.setTransportGeneration(1);
+  await runtime.initialize();
+  const send = command(project, "next-attempt", "next-command", "handoff-session", server.appServerEpoch);
+  await store.setManagedThread({nativeThreadId:id, projectId:project.id, logicalSessionId:send.logicalSessionId,
+    executionSegmentId:send.executionSegmentId, appServerEpoch:server.appServerEpoch, subscribed:true, policyVerified:true,
+    policyVersion:"remote-restricted-v1", contentEpoch:1, createdAt:new Date().toISOString(), sessionCwd:project.root});
+  server.histories.set(id, {nativeThreadId:id, cwd:project.root, historyMode:"legacy", executionState:"idle", updatedAt:1, items:[]});
+  await runtime.handleCommand(send, 1);
+  await runtime.handleCommand(send, 1);
+  assert.equal(store.snapshot().commandJournal[send.commandId]?.state, "applied");
+  assert.equal(server.createThreadCount, 0);
+  assert.equal(server.resumeCount, 1);
+  assert.equal(server.startTurnCount, 1);
+});
+
+test("resumed Codex sends before paged history is read and idle sync resumes the saved cursor", async t => {
+  const { store, projects } = await fixture();
+  const project = projects[0]!;
+  const id = "paged-codex-resume";
+  const timeout = new AgentError("APP_SERVER_TIMEOUT", "thread/items/list did not respond in time");
+  const reads: (string | null)[] = [];
+  let server!: FakeAppServer;
+  let historyAvailable = false;
+  const runtime = new AgentRuntime({ store, identity, pairing, support, appServerFactory: callbacks => {
+    server = new FakeAppServer("paged-resume-epoch", callbacks);
+    server.histories.set(id, { nativeThreadId: id, cwd: project.root, executionState: "idle", historyMode: "paginated", updatedAt: 1, items: [], paged: true });
+    return Object.assign(server, { readHistoryPage: async (_id: string, cursor: string | null) => {
+      reads.push(cursor);
+      assert.equal(store.snapshot().managedThreads[id]?.subscribed, false);
+      if (!historyAvailable) throw timeout;
+      return { items: [{ nativeTurnId: "old-turn", nativeItemId: "old-item", item: { id: "old-item", type: "agentMessage", text: "Previous reply" } }], nextCursor: null };
+    } });
+  } });
+  t.after(async () => { await runtime.shutdown(); store.close(); });
+  runtime.setTransportGeneration(1);
+  await runtime.initialize();
+  const send = command(project, "send-attempt", "send-command", "paged-resume-session", server.appServerEpoch);
+  await store.setManagedThread({
+    nativeThreadId: id, projectId: project.id, logicalSessionId: send.logicalSessionId, executionSegmentId: send.executionSegmentId,
+    contentEpoch: 1, appServerEpoch: server.appServerEpoch, policyVersion: "remote-restricted-v1", policyVerified: false,
+    subscribed: false, sessionCwd: project.root, createdAt: new Date().toISOString(), historyMode: "paginated",
+    historySyncInitialized: true, historyPage: { cursor: "saved-cursor", complete: false },
+  });
+
+  await runtime.handleCommand(send, 1);
+  assert.equal(server.resumeCount, 1);
+  assert.equal(server.startTurnCount, 1);
+  assert.equal(store.snapshot().commandJournal[send.commandId]?.state, "applied");
+  assert.equal(store.snapshot().commandJournal[send.commandId]?.error, undefined);
+  assert.deepEqual(reads, []);
+  const active = store.snapshot().managedThreads[id]?.activeTurnId;
+  assert.ok(active);
+
+  await server.callbacks.onEvent({ type: "turn.completed", nativeThreadId: id, nativeTurnId: active, payload: { turn: { status: "completed" } } }, server.appServerEpoch);
+  await runtime.refreshCatalog(false);
+  assert.deepEqual(reads, ["saved-cursor"]);
+  assert.deepEqual(store.snapshot().managedThreads[id]?.historyPage, { cursor: "saved-cursor", complete: false });
+  historyAvailable = true;
+  await runtime.refreshCatalog(false);
+  assert.deepEqual(reads, ["saved-cursor", "saved-cursor"]);
+  assert.equal(store.snapshot().managedThreads[id]?.historyPage?.complete, true);
+  assert.ok(store.snapshot().outbox.some(event => event.nativeItemId === "old-item" && event.payload.synchronizedFromHost === true));
+  assert.equal(server.startTurnCount, 1);
+});
+
 for (const mode of ["interrupted", "completed", "failed", "inProgress", "missing", "wrong-cwd", "changed-turn", "cleared-on-reconnect", "advanced-after-reconnect"] as const) test(`restart recovery requires exact persisted terminal evidence: ${mode}`, async t => {
   const { store, projects } = await fixture(); const project = projects[0]!;
   const old: ManagedThread = { nativeThreadId:"reboot-native", logicalSessionId:"reboot-session", executionSegmentId:"reboot-segment", projectId:project.id, sessionCwd:project.root, appServerEpoch:"old-runtime", policyVersion:"remote-restricted-v1", policyVerified:true, contentEpoch:1, createdAt:"2026-09-08T00:00:00Z", activeTurnId:"old-turn", lastTurnId:"old-turn", lastTurnStatus:"inProgress" };
@@ -1779,16 +1909,20 @@ for (const releaseFails of [false, true]) test(`repair legacy history timeout re
 for (const mode of ["skip-existing","legacy-anchor"] as const) test(`paged baseline never reimports skipped prefixes: ${mode}`,async t=>{
  const {store,projects}=await fixture();const project=projects[0]!;const id="baseline-pages";
  const items=Array.from({length:220},(_,i)=>({nativeTurnId:"turn",nativeItemId:`item-${i}`,item:{id:`item-${i}`,type:"agentMessage",text:`history ${i}`}}));
- const runtime=new AgentRuntime({store,identity,pairing,support,appServerFactory:callbacks=>Object.assign(new FakeAppServer("baseline-epoch",callbacks),{readHistoryPage:async(_id:string,cursor:string|null)=>{
-   const offset=Number(cursor??0);return {items:items.slice(offset,offset+100),nextCursor:offset+100<items.length?String(offset+100):null};
- }})});
+ const runtime=new AgentRuntime({store,identity,pairing,support,appServerFactory:callbacks=>{
+  const server=new FakeAppServer("baseline-epoch",callbacks);
+  server.histories.set(id,{nativeThreadId:id,cwd:project.root,executionState:"idle",historyMode:"paginated",updatedAt:1,items:[],paged:true});
+  return Object.assign(server,{readHistoryPage:async(_id:string,cursor:string|null)=>{
+    const offset=Number(cursor??0);return {items:items.slice(offset,offset+100),nextCursor:offset+100<items.length?String(offset+100):null};
+  }});
+ }});
  t.after(async()=>{await runtime.shutdown();store.close();});await runtime.initialize();
- await store.setManagedThread({nativeThreadId:id,projectId:project.id,logicalSessionId:"baseline-session",executionSegmentId:"baseline-segment",appServerEpoch:"baseline-epoch",policyVersion:"remote-restricted-v1",policyVerified:false,contentEpoch:1,createdAt:new Date().toISOString(),...(mode==="legacy-anchor"?{historySyncInitialized:true,historyCursor:"item-215"}:{})});
- const sync=async()=>{const thread=store.snapshot().managedThreads[id]!;return (runtime as unknown as {syncPagedHistory(t:typeof thread,existing:boolean):Promise<number>}).syncPagedHistory(thread,false);};
- await sync();await sync();
+ await store.setManagedThread({nativeThreadId:id,projectId:project.id,logicalSessionId:"baseline-session",executionSegmentId:"baseline-segment",appServerEpoch:"baseline-epoch",policyVersion:"remote-restricted-v1",policyVerified:false,contentEpoch:1,createdAt:new Date().toISOString(),historyMode:"paginated",...(mode==="legacy-anchor"?{historySyncInitialized:true,historyCursor:"item-215"}:{})});
+ await runtime.refreshCatalog(false);await runtime.refreshCatalog(false);
+ assert.equal(store.snapshot().managedThreads[id]?.historySyncInitialized,true);
  assert.equal(store.snapshot().outbox.filter(e=>e.type==="item.completed").length,mode==="legacy-anchor"?4:0);
  items.push({nativeTurnId:"turn",nativeItemId:"item-new",item:{id:"item-new",type:"agentMessage",text:"New host message"}});
- await sync();await sync();
+ await runtime.refreshCatalog(false);await runtime.refreshCatalog(false);
  const events=store.snapshot().outbox.filter(e=>e.type==="item.completed");
  assert.equal(events.length,mode==="legacy-anchor"?5:1);assert.equal(events.filter(e=>e.nativeItemId==="item-new").length,1);
 });
@@ -1981,6 +2115,28 @@ test("workspace snapshot is captured before execution and delivered on completio
  assert.equal(store.snapshot().outbox.filter(e=>e.nativeItemId==='workspace-diff-turn').length,1,'content-disabled task must not emit a snapshot');
 });
 
+test("worker can connect after catalog discovery while idle history is still pending", { timeout: 5_000 }, async () => {
+  const { store, projects } = await fixture();
+  const project = projects[0]!;
+  const id = "startup-slow-history";
+  await store.setManagedThread({ nativeThreadId: id, projectId: project.id, logicalSessionId: "session", executionSegmentId: "segment", contentEpoch: 1, appServerEpoch: "previous", policyVersion: "remote-restricted-v1", policyVerified: false, historySyncInitialized: true, createdAt: new Date().toISOString() });
+  const history = deferred<ThreadHistorySnapshot>();
+  let reading = false;
+  const runtime = new AgentRuntime({ store, identity, pairing, support, appServerFactory: callbacks => {
+    const server = new FakeAppServer("startup", callbacks);
+    server.readThread = async () => { reading = true; return history.promise; };
+    return server;
+  } });
+  try {
+    await runtime.initialize({ backgroundHistory: true });
+    assert.equal(reading, true);
+    assert.equal(runtime.readyForHealthCheck(), true);
+  } finally {
+    history.resolve({ nativeThreadId: id, cwd: project.root, historyMode: "legacy", executionState: "idle", updatedAt: null, items: [] });
+    await runtime.shutdown();
+  }
+});
+
 test("new projects and lanes can execute their first task while unrelated history hydration is blocked", { timeout: 6_000 }, async t => {
   const { directory, store, projects } = await fixture(); const project = projects[0]!;
   const git = (...args: string[]) => workspacePromisify(workspaceExecFile)("git", ["-C", project.root, ...args], { env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
@@ -2019,6 +2175,32 @@ test("new projects and lanes can execute their first task while unrelated histor
   assert.equal(server.startTurnCount, 2, "the first lane task must not wait for unrelated history");
   assert.equal(hydrationDone, false);
   assert.equal(modelRefreshes, 0, "registering a directory does not change the provider's model catalog");
+});
+
+test("shared project registration scans once and permits the first turn without a native session", async t => {
+  const { directory, store } = await fixture();
+  let server!: FakeAppServer;
+  const runtime = new AgentRuntime({ store, identity, pairing, support, appServerFactory: callbacks => {
+    server = new FakeAppServer("epoch-shared-registration", callbacks);
+    return Object.assign(server, { getAgentRuntimes: () => ({
+      claude: { installed: true }, antigravity: { installed: true, state: "login_required" },
+    }) });
+  }});
+  runtime.setTransportGeneration(1);
+  await runtime.initialize();
+  t.after(async () => { await runtime.shutdown(); store.close(); });
+  const before = server.listCount;
+  const { projects, discoveryReady } = await runtime.addProjectProviders(join(directory, "shared"), "shared", true, ["codex", "claude", "antigravity"]);
+  assert.equal(discoveryReady, true);
+  assert.deepEqual(projects.map(project => project.provider), ["codex", "claude", "antigravity"]);
+  assert.equal(server.listCount - before, 1);
+  assert.equal(server.createThreadCount, 0);
+  const codex = projects[0]!;
+  assert.equal(store.externalProjectActivity(codex.id, server.appServerEpoch), undefined);
+  assert.equal(store.externalProjectActivity(projects[1]!.id, server.appServerEpoch), undefined);
+  await runtime.handleCommand(command(codex, "shared-attempt", "shared-command", "shared-first-session", server.appServerEpoch), 1);
+  assert.equal(store.snapshot().commandJournal["shared-command"]?.state, "applied");
+  assert.equal(server.startTurnCount, 1);
 });
 
 test("registration waits for activity metadata and its first task refuses an external running thread", async t => {
@@ -2298,4 +2480,179 @@ for(const shape of ['before-invoke','existing-original','unknown-invocation'] as
   assert.equal(server.readCount,shape==='existing-original'?1:0);assert.equal(store.canSafelyRestart(),true);
  }
  assert.equal(server.createThreadCount,0);assert.equal(server.startTurnCount,0);
+});
+
+
+test("unchanged verified native history skips body reads across restart; appends and file replacement invalidate it", async t => {
+  const {store,projects}=await fixture();const project=projects[0]!;const id="fingerprint-native";
+  const home=await mkdtemp(join(tmpdir(),"history-source-"));await mkdir(join(home,"sessions"));
+  const path=join(home,"sessions","rollout.jsonl");
+  const header=JSON.stringify({type:"session_meta",payload:{id,cwd:project.root}})+"\n";
+  await writeFile(path,header);
+  const snapshot:ThreadHistorySnapshot={nativeThreadId:id,cwd:project.root,historyMode:"paginated",executionState:"idle",updatedAt:1,items:[],paged:true,rolloutPath:path};
+  let reads=0;
+  const runtime=new AgentRuntime({store,identity,pairing,support:{...support,codexProfile:{...support.codexProfile!,codexHome:home}},appServerFactory:cb=>Object.assign(new FakeAppServer("fingerprint-epoch",cb),{
+    readHistoryPage:async()=>{reads++;return {items:[{nativeTurnId:"turn",nativeItemId:`item-${reads}`,item:{type:"agentMessage",id:`item-${reads}`,text:"unchanged text"}}],nextCursor:null,pageSize:4};}
+  })});
+  await runtime.initialize();t.after(async()=>{await runtime.shutdown();store.close();await (await import("node:fs/promises")).rm(home,{recursive:true,force:true});});
+  await store.setManagedThread({nativeThreadId:id,projectId:project.id,logicalSessionId:"fingerprint-session",executionSegmentId:"fingerprint-segment",appServerEpoch:"fingerprint-epoch",policyVersion:"remote-restricted-v1",policyVerified:false,contentEpoch:1,createdAt:new Date().toISOString(),historySyncInitialized:true});
+  const sync=()=> (runtime as unknown as {syncPagedHistory(t:ManagedThread,existing:boolean,snapshot:ThreadHistorySnapshot):Promise<number>}).syncPagedHistory(store.snapshot().managedThreads[id]!,false,snapshot);
+  await sync();assert.equal(reads,1);await sync();assert.equal(reads,1);
+  const reopened=new StateStore(store.dataDir);await reopened.initialize();
+  assert.equal(reopened.snapshot().managedThreads[id]?.historySourceFingerprint,store.snapshot().managedThreads[id]?.historySourceFingerprint);
+  assert.equal(reopened.snapshot().managedThreads[id]?.historyPageSize,4);reopened.close();
+  await (await import("node:fs/promises")).appendFile(path,'{"new":true}\n');await sync();assert.equal(reads,2);
+  await sync();assert.equal(reads,2);
+  await (await import("node:fs/promises")).unlink(path);await writeFile(path,header);await sync();assert.equal(reads,3);
+  await (await import("node:fs/promises")).unlink(path);await sync();assert.equal(reads,4,"unverified source must never suppress reads");
+});
+
+test("history byte budget yields at a committed page and resumes with persisted smaller limits", async t => {
+  const {store,projects}=await fixture();const id="byte-budget";const project=projects[0]!;const requests:unknown[]=[];
+  const runtime=new AgentRuntime({store,identity,pairing,support,appServerFactory:cb=>Object.assign(new FakeAppServer("bytes-epoch",cb),{
+    readHistoryPage:async(_id:string,cursor:string|null,size?:number)=>{requests.push([cursor,size]);return {items:[{nativeTurnId:"turn",nativeItemId:cursor??"first",item:{type:"agentMessage",id:cursor??"first",text:"body"}}],nextCursor:cursor?null:"second",bytesRead:9*1024*1024,pageSize:4};}
+  })});
+  await runtime.initialize();t.after(async()=>{await runtime.shutdown();store.close();});
+  await store.setManagedThread({nativeThreadId:id,projectId:project.id,logicalSessionId:"byte-session",executionSegmentId:"byte-segment",appServerEpoch:"bytes-epoch",policyVersion:"remote-restricted-v1",policyVerified:false,contentEpoch:1,createdAt:new Date().toISOString(),historySyncInitialized:true});
+  const sync=()=> (runtime as unknown as {syncPagedHistory(t:ManagedThread,b:boolean):Promise<number>}).syncPagedHistory(store.snapshot().managedThreads[id]!,false);
+  await sync();assert.deepEqual(requests,[[null,undefined]]);assert.equal(store.snapshot().managedThreads[id]?.historyPage?.cursor,"second");
+  await sync();assert.deepEqual(requests,[[null,undefined],["second",4]]);assert.equal(store.snapshot().managedThreads[id]?.historyPage?.complete,true);
+  assert.equal(store.snapshot().outbox.filter(e=>e.type==="item.completed").length,2);
+});
+
+
+test("file references reach native turns as complete original files; failed downloads never start a turn",async t=>{
+  const {store,projects}=await fixture(2);
+  let server!:FakeAppServer;
+  const runtime=new AgentRuntime({store,identity,pairing,support,appServerFactory:cb=>(server=new FakeAppServer("epoch-files",cb))});
+  runtime.setTransportGeneration(1);const {acks}=captureCallbacks(runtime);await runtime.initialize();t.after(()=>runtime.shutdown());
+  const content=Buffer.alloc(5*1024*1024+15,97),hash=createHash('sha256').update(content).digest('hex');
+  const file={id:'upl_'+'b'.repeat(32),name:'report.txt',relativePath:'docs/report.txt',mimeType:'text/plain',size:content.length,sha256:hash};
+  let downloads=0;
+  const fetch=t.mock.method(globalThis,'fetch',async(input:any)=>{
+    const url=new URL(String(input));assert.match(url.pathname,/file-uploads/);assert.equal(url.searchParams.get('commandId'),'file-command');downloads++;
+    const offset=Number(url.pathname.split('/').at(-1));return new Response(content.subarray(offset,offset+1024*1024));
+  });
+  server.startTurnHook=async()=>{assert.equal(downloads,6);assert.deepEqual(await readFile(join(server.receivedExtras!.attachments![0]!.path,'report.txt')),content);return {nativeTurnId:'turn-files',status:'inProgress'};};
+  const first=command(projects[0]!,'file-attempt','file-command','file-session',server.appServerEpoch);first.payload={prompt:'',fileReferences:[file]};
+  await runtime.handleCommand(first,1);
+  assert.equal(server.startTurnCount,1);assert.equal(server.receivedExtras!.attachments![0]!.name,'docs');assert.ok(ackStates(acks,'file-attempt').includes('applied'));
+  assert.equal((await readFile(join(server.receivedExtras!.attachments![0]!.path,'..','.gitignore'),'utf8')),'*\n');
+  fetch.mock.mockImplementation(async()=>new Response('',{status:401}));
+  const second=command(projects[1]!,'file-denied','file-denied','denied-session',server.appServerEpoch);second.payload={prompt:'Use this file',fileReferences:[file]};
+  await runtime.handleCommand(second,1);assert.equal(server.startTurnCount,1);assert.ok(ackStates(acks,'file-denied').includes('applied'));
+  assert.equal(store.snapshot().inbox['file-denied']?.error?.code,'ATTACHMENT_PREPARATION_FAILED');
+  assert.equal(ackStates(acks,'file-denied').includes('unknown'),false);
+  assert.equal(store.snapshot().projectReservations[projects[1]!.id],undefined);
+});
+
+for(const provider of ['devin','antigravity'] as const)test(`claim publishes native configuration metadata before any prompt: ${provider}`,async t=>{
+ const {store,projects}=await fixture();const project=projects[0]!;project.provider=provider;
+ await store.update(s=>{s.projects[0]!.provider=provider;});
+ const id=`acp_${provider}_${Buffer.from('native-empty').toString('base64url')}`;
+ const options=[{id:'model',name:'Model',category:'model',current:'native-model',values:[{value:'native-model',name:'Native model'}]}];
+ let server!:FakeAppServer;
+ const runtime=new AgentRuntime({store,identity,pairing,support,appServerFactory:callbacks=>{
+  server=new FakeAppServer('native-options',callbacks);
+  server.listThreadsHook=async()=>[{nativeThreadId:id,cwd:project.root,title:'Empty',executionState:'idle',historyMode:'legacy'}];
+  const resume=server.resumeThread.bind(server);
+  server.resumeThread=async(native,root)=>({...await resume(native,root),rawSummary:{provider,[provider+'Options']:options}});
+  return Object.assign(server,{getAgentRuntimes:()=>({[provider]:{installed:true,state:'ready',capabilities:{resume:true,history:true}}})});
+ }});
+ t.after(async()=>{await runtime.shutdown();store.close();});captureCallbacks(runtime);runtime.setTransportGeneration(1);await runtime.initialize();
+ const claim=claimCommand(project,id,'native-options-session',server.appServerEpoch);await runtime.handleCommand(claim,1);
+ assert.equal(store.snapshot().commandJournal[claim.commandId]?.state,'applied');
+ const event=store.snapshot().outbox.find(e=>e.type==='thread.claimed');
+ assert.ok(event);assert.deepEqual((event.payload.effectivePolicy as Record<string,unknown>)[provider+'Options'],options);
+ assert.equal(server.createThreadCount,0,'taking control must retain the original session');
+ assert.equal(store.snapshot().managedThreads[id]?.activeTurnId,undefined,'configuration must not require a model task');
+});
+
+test("project-only native discovery registers Antigravity projects without synthetic sessions",async()=>{
+ const {directory,store}=await fixture();const cwd=join(directory,'empty-agy-project');await mkdir(cwd);
+ let server!:FakeAppServer;
+ const runtime=new AgentRuntime({store,identity,pairing,support,appServerFactory:callbacks=>{
+   server=new FakeAppServer('epoch-empty-project',callbacks);
+   return Object.assign(server,{listProjectDirectories:async()=>[{provider:'antigravity' as const,cwd}]});
+ }});
+ captureCallbacks(runtime);
+ try{
+   await runtime.initialize();
+   const state=store.snapshot(),project=state.projects.find(p=>p.provider==='antigravity'&&p.root===cwd);
+   assert.ok(project);
+   assert.equal(Object.values(state.discoveredThreads).filter(t=>t.projectId===project.id).length,0);
+   const hello=runtime.helloPayload() as {projects:Array<{externalId:string}>};
+   assert.ok(hello.projects.some(p=>p.externalId===project.id));
+   assert.equal(server.createThreadCount,0);assert.equal(server.startTurnCount,0);assert.equal(server.readCount,0);
+ }finally{await runtime.shutdown();}
+});
+
+test("routine turn notifications use durable events without redundant registry resets or full snapshots per delta", async t => {
+  const { store, projects } = await fixture();
+  let server!: FakeAppServer;
+  const runtime = new AgentRuntime({ store, identity, pairing, support,
+    appServerFactory: callbacks => (server = new FakeAppServer("epoch-performance", callbacks)) });
+  runtime.setTransportGeneration(1);
+  const signals: Record<string, unknown>[] = [];
+  let registrations = 0;
+  runtime.setCallbacks({ onOutboxChanged: () => undefined, onCommandAck: () => undefined,
+    onRegistryChanged: () => { registrations++; }, onVolatile: event => signals.push(event) });
+  await runtime.initialize();
+  t.after(() => runtime.shutdown());
+  const epoch = server.appServerEpoch;
+  const nativeTurnId = "turn-perf";
+  server.startTurnHook = async thread => {
+    const before = registrations;
+    await server.callbacks.onEvent({ type: "turn.started", nativeThreadId: thread.nativeThreadId, nativeTurnId, payload: {} }, epoch);
+    assert.equal(registrations, before);
+    return { nativeTurnId, status: "inProgress" };
+  };
+  await runtime.handleCommand(command(projects[0]!, "attempt", "command", "session", epoch), 1);
+  const thread = Object.values(store.snapshot().managedThreads)[0]!;
+  assert.equal(thread.activeTurnId, nativeTurnId);
+  const nativeThreadId = thread.nativeThreadId;
+  const updates = registrations;
+  const snapshots = t.mock.method(store, "snapshot");
+  for (let i = 0; i < 40; i++) server.callbacks.onVolatile({
+    type: "agent_message.delta", nativeThreadId, nativeTurnId, payload: { delta: "a" },
+  }, epoch);
+  assert.equal(signals.length, 40);
+  assert.equal(snapshots.mock.callCount(), 0);
+  const hello = runtime.helloPayload();
+  assert.equal(hello.capacity, "busy");
+  assert.equal(snapshots.mock.callCount(), 1);
+  assert.equal(runtime.heartbeatPayload().activeTurns, 1);
+  assert.equal(snapshots.mock.callCount(), 2);
+  await server.callbacks.onEvent({ type: "turn.started", nativeThreadId, nativeTurnId, payload: {} }, epoch);
+  await server.callbacks.onEvent({ type: "turn.completed", nativeThreadId, nativeTurnId, payload: { turn: { status: "completed" } } }, epoch);
+  assert.equal(registrations, updates);
+  assert.equal(store.managedThread(nativeThreadId)?.activeTurnId, undefined);
+  assert.ok(store.snapshot().outbox.some(e => e.type === "turn.completed" && e.nativeTurnId === nativeTurnId));
+  await server.callbacks.onEvent({ type: "turn.started", nativeThreadId, nativeTurnId: "external", payload: {} }, epoch);
+  assert.equal(registrations, updates + 1);
+});
+
+test("repeated hello bindings skip unchanged writes, never rewind epochs and validate before applying", async t => {
+  const { store, projects } = await fixture();
+  const runtime = new AgentRuntime({ store, identity, pairing, support });
+  t.after(() => store.close());
+  await store.setManagedThread({ nativeThreadId: "native", projectId: projects[0]!.id, logicalSessionId: "logical",
+    executionSegmentId: "segment", appServerEpoch: "epoch", policyVersion: "remote-restricted-v1",
+    policyVerified: true, contentEpoch: 1, createdAt: new Date().toISOString() });
+  const policies = new Map(Array.from({ length: 40 }, (_, i) => ["project-"+i, { syncContent: true, retentionDays: 7 }] as const));
+  const epochs = new Map<string, number>(Array.from({ length: 180 }, (_, i) => ["session-"+i, 1]));
+  epochs.set("logical", 3);
+  const writes = t.mock.method(store, "update");
+  const snapshots = t.mock.method(store, "snapshot");
+  await runtime.applyContentBindings(policies, epochs);
+  await runtime.applyContentBindings(policies, epochs);
+  epochs.set("logical", 2);
+  await runtime.applyContentBindings(policies, epochs);
+  assert.equal(writes.mock.callCount(), 1);
+  assert.equal(snapshots.mock.callCount(), 0);
+  assert.equal(store.managedThread("native")?.contentEpoch, 3);
+  assert.equal(store.snapshot().nativeThreadBindings.native?.contentEpoch, 3);
+  epochs.set("logical", 4);
+  await assert.rejects(runtime.applyContentBindings(new Map([["bad", { syncContent: true, retentionDays: 2 }]]), epochs), /retentionDays/);
+  assert.equal(store.managedThread("native")?.contentEpoch, 3);
 });

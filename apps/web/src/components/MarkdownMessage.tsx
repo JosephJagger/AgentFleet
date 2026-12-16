@@ -1,10 +1,13 @@
 import {InlineMedia} from "./InlineMedia";
 import { api } from "../lib/api";
-import { Children, isValidElement, memo, useMemo, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Copy, Check, Download, Eye } from "lucide-react";
+import { Copy, Check, Download, Eye, WrapText } from "lucide-react";
 import { t, useLocale } from "../i18n";
+import { useCopyFeedback } from "../lib/copy-feedback";
+import { INK_SETTLE_MS, rehypeInk, type InkState } from "../lib/ink-reveal";
+import { streamingParts } from "../lib/streaming-markdown";
 import "./markdown-message.css";
 
 async function copyText(text: string) {
@@ -18,10 +21,12 @@ async function copyText(text: string) {
   temporary.style.position = "fixed";
   temporary.style.opacity = "0";
   document.body.appendChild(temporary);
-  temporary.select();
-  const copied = document.execCommand("copy");
-  temporary.remove();
-  if (!copied) throw new Error("copy failed");
+  try {
+    temporary.select();
+    if (!document.execCommand("copy")) throw new Error("copy failed");
+  } finally {
+    temporary.remove();
+  }
 }
 
 function CodeBlock({ children }: { children?: ReactNode }) {
@@ -29,7 +34,9 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const props = isValidElement<{ children?: ReactNode; className?: string }>(code) ? code.props : {};
   const text = typeof props.children === "string" ? props.children : "";
   const language = /language-([^\s]+)/.exec(props.className ?? "")?.[1];
-  const [copiedText, setCopiedText] = useState<string>();
+  // Start wrapped on phones, then keep the reader's choice as code streams in.
+  const [wrap, setWrap] = useState(() => window.matchMedia?.("(max-width: 660px)").matches ?? false);
+  const [copiedText, setCopiedText] = useCopyFeedback();
   const [failed, setFailed] = useState(false);
   const copied = copiedText === text;
   async function copy() {
@@ -37,9 +44,17 @@ function CodeBlock({ children }: { children?: ReactNode }) {
     catch { setFailed(true); }
   }
   return <div className="markdown-code">
-    <div className="markdown-code__header"><span>{language || t("代码")}</span><button type="button" onClick={() => void copy()}>{copied ? <Check size={14} /> : <Copy size={14} />}{copied ? t("已复制") : t("复制代码")}</button></div>
+    <div className="markdown-code__header">
+      <span title={language}>{language || t("代码")}</span>
+      <button type="button" aria-label={t("自动换行")} title={t("自动换行")} aria-pressed={wrap} onClick={() => setWrap(!wrap)}>
+        <WrapText size={16} aria-hidden="true" />
+      </button>
+      <button type="button" data-copied={copied} aria-live="polite" onClick={() => void copy()}>
+        {copied ? <Check size={15} className="copy-pop" /> : <Copy size={15} />}{copied ? t("已复制") : t("复制代码")}
+      </button>
+    </div>
     {failed && <span className="markdown-code__notice" role="status">{t("复制失败，请手动选择代码复制。")}</span>}
-    <pre tabIndex={0} aria-label={t("代码")}>{children}</pre>
+    <pre tabIndex={0} aria-label={t("代码")} data-wrap={wrap}>{children}</pre>
   </div>;
 }
 
@@ -177,7 +192,7 @@ function LocalFileLink({ sessionId, path, children }: { sessionId: string; path:
       const result = await api.prepareFileDelivery(sessionId, path, crypto.randomUUID());
       for (let i = 0; i < 35; i++) {
         await new Promise(resolve => window.setTimeout(resolve, 1500));
-        const receipt = (await api.commandReceipts(sessionId)).find(c => c.id === result.command.id);
+        const receipt = (await api.commandReceipts(sessionId, [result.command.id])).find(c => c.id === result.command.id);
         if (receipt?.outcome === "succeeded") {
           if (receipt.codexResult?.status !== "completed") throw new Error(t("交付未完成，请在操作记录中查看主机返回；不会自动重试。"));
           setDelivered(result.path); setOutside(false); return;
@@ -200,12 +215,48 @@ function LocalFileLink({ sessionId, path, children }: { sessionId: string; path:
   </span>;
 }
 
+/**
+ * Tracks streamed growth of one message. The first render is plain text (history never animates);
+ * once the body grows by appending, only the new characters are wrapped so earlier ones never replay.
+ */
+function useInkReveal(body: string): InkState {
+  const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const memory = useRef({ body, total: 0, active: false, baseline: Infinity, chunkStart: Infinity, timer: undefined as number | undefined });
+  const [, settle] = useState(0);
+  const m = memory.current;
+  const growing = !reduced && m.body !== body && m.body.length > 0 && body.startsWith(m.body);
+  const state = useMemo<InkState>(() => ({ baseline: Infinity, chunkStart: Infinity, total: 0 }), []);
+  state.baseline = growing ? (m.active ? m.baseline : m.total) : (m.active ? m.baseline : Infinity);
+  state.chunkStart = growing ? m.total : m.chunkStart;
+  useLayoutEffect(() => {
+    m.body = body;
+    m.total = state.total;
+    if (growing) {
+      m.active = true; m.baseline = state.baseline; m.chunkStart = state.chunkStart;
+      window.clearTimeout(m.timer);
+      m.timer = window.setTimeout(() => { m.active = false; settle(n => n + 1); }, INK_SETTLE_MS);
+    }
+  }, [body, growing, m, state]);
+  useLayoutEffect(() => () => window.clearTimeout(m.timer), [m]);
+  return state;
+}
+
+const MarkdownPart = memo(function MarkdownPart({ body, components, files, complete }: {
+  body: string; components: Components; files: boolean; complete: boolean;
+}) {
+  const ink = useInkReveal(body);
+  return <><Markdown remarkPlugins={[remarkGfm, remarkFileCitations, ...(files ? [remarkHostFilePaths] : [])]}
+    rehypePlugins={complete ? [] : [[rehypeInk, ink]]} components={components}
+    urlTransform={(url) => hostFilePath(url) ? url : defaultUrlTransform(url)} skipHtml>{body}</Markdown>{complete && "\n"}</>;
+});
+
 /** Parse assistant prose only; raw view and execution logs retain their original bytes. */
-export const MarkdownMessage = memo(function MarkdownMessage({ body, sessionId }: { body: string; sessionId?: string }) {
+export const MarkdownMessage = memo(function MarkdownMessage({ body, sessionId, streaming }: { body: string; sessionId?: string; streaming?: boolean }) {
   const activeLocale = useLocale();
-  const [copiedText, setCopiedText] = useState<string>();
+  const [copiedText, setCopiedText] = useCopyFeedback();
   const [failed, setFailed] = useState(false);
   const copied = copiedText === body;
+  const parts = useMemo(() => streaming ? streamingParts(body) : [body], [body, streaming]);
   async function copyReply() {
     try { await copyText(body); setCopiedText(body); setFailed(false); }
     catch { setFailed(true); }
@@ -227,10 +278,12 @@ export const MarkdownMessage = memo(function MarkdownMessage({ body, sessionId }
     img: ({ src, alt }) => src && sessionId && hostFilePath(src) ? <InlineMedia key={src} url={fileUrl(sessionId,hostFilePath(src)!)} label={alt||t("图片")}/> : src ? <a href={src} target="_blank" rel="noopener noreferrer">{alt || t("查看图片")}</a> : <span>{alt}</span>,
   }), [activeLocale, sessionId]);
   return <div className="message-markdown">
-    <div className="message-markdown__body"><Markdown remarkPlugins={[remarkGfm, remarkFileCitations, ...(sessionId ? [remarkHostFilePaths] : [])]} components={components} urlTransform={(url) => hostFilePath(url) ? url : defaultUrlTransform(url)} skipHtml>{body}</Markdown></div>
+    <div className="message-markdown__body">{parts.map((part, index) =>
+      <MarkdownPart key={index} body={part} components={components} files={!!sessionId} complete={index < parts.length - 1} />
+    )}</div>
     <div className="message-markdown__actions">
-      <button type="button" onClick={() => void copyReply()} aria-label={copied ? t("回复已复制") : t("复制回复")}>
-        {copied ? <Check size={14} /> : <Copy size={14} />}{copied ? t("已复制") : t("复制回复")}
+      <button type="button" data-copied={copied} aria-live="polite" onClick={() => void copyReply()} aria-label={copied ? t("回复已复制") : t("复制回复")}>
+        {copied ? <Check size={14} className="copy-pop" /> : <Copy size={14} />}{copied ? t("已复制") : t("复制回复")}
       </button>
       {failed && <span role="status">{t("复制失败，请手动选择回复内容。")}</span>}
     </div>

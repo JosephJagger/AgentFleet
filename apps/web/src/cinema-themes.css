@@ -56,9 +56,6 @@
 :root:is([data-theme="cyber"],[data-theme="starwars"],[data-theme="spirited"],[data-theme="rivendell"],[data-theme="mario"]) .inspector--empty {
   background-image: var(--scene); background-position: center bottom; background-repeat: no-repeat; background-size: 100% auto;
 }
-:is(.theme-option--cyber,.theme-option--starwars,.theme-option--spirited,.theme-option--rivendell,.theme-option--mario) .theme-option__preview { display: block; padding: 0; }
-:is(.theme-option--cyber,.theme-option--starwars,.theme-option--spirited,.theme-option--rivendell,.theme-option--mario) .theme-option__preview::before { display: none; }
-.theme-option__preview img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .theme-scene--cyber { background: #151c29; }
 .theme-scene--starwars { background: #0b1528; }
 .theme-scene--spirited { background: #253a3a; }

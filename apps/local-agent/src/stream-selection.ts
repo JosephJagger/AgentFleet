@@ -18,7 +18,7 @@ export interface SelectedDurableStreams {
   resumeStreams: ResumeStreamWatermark[];
 }
 
-const MAX_RECONCILIATION_STREAMS = 32;
+const MAX_RECONCILIATION_STREAMS = 128;
 
 /**
  * Selects the exact bounded stream set used by both hello.resumeStreams and

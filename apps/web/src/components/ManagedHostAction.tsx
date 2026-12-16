@@ -1,4 +1,5 @@
-import {useEffect,useRef,useState} from 'react';
+import { useVisiblePoll } from "./useVisiblePoll";
+import {useCallback, useEffect,useRef,useState} from 'react';
 import {Download,Check,LoaderCircle} from 'lucide-react';
 import {api} from '../lib/api';
 import type {HostOperation,Machine} from '../lib/types';
@@ -23,11 +24,20 @@ export function ManagedHostAction({machine,provider,target,onAccepted}:{machine:
   useEffect(()=>{
     if(!operation)return;
     if(['failed','expired'].includes(operation.state)){setAccepted(undefined);setPolicyAccepted(undefined);setError(operation.error?.message??t('操作未完成'));return;}
-    if(operation.state==='succeeded')return;
-    const controller=new AbortController();let reading=false;
-    const refresh=async()=>{if(reading)return;reading=true;try{const next=await api.readHostOperation(operation.id,controller.signal);if(!controller.signal.aborted){setOperation(next);if(next.state==='unknown')setError(t('操作结果待核验，请勿重复提交。'));}}catch{if(!controller.signal.aborted)setError(t('操作记录暂时无法读取'));}finally{reading=false;}};
-    void refresh();const timer=setInterval(()=>void refresh(),3000);return()=>{controller.abort();clearInterval(timer);};
   },[operation?.id,operation?.state]);
+  const operationId = operation?.id;
+  const refresh = useCallback(async (signal: AbortSignal) => {
+    if (!operationId) return;
+    try {
+      const next = await api.readHostOperation(operationId, signal);
+      if (signal.aborted) return;
+      setOperation(next);
+      if (next.state === 'unknown') setError(t('操作结果待核验，请勿重复提交。'));
+    } catch {
+      if (!signal.aborted) setError(t('操作记录暂时无法读取'));
+    }
+  }, [operationId]);
+  useVisiblePoll(!!operation && !['failed','expired','succeeded'].includes(operation.state), 3_000, refresh);
   const [rollback,setRollback]=useState(false);
   const job=machine.discovery?.managedUpdates?.[provider];
   const active=Boolean(job&&['accepted','downloading','verifying','waiting_idle','activating'].includes(job.phase));

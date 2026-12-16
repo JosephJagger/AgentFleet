@@ -50,6 +50,7 @@ it("native configuration uses the selected host without borrowing a session",asy
 it("voice selection is directly discoverable and its draft survives default-category navigation",async()=>{
  vi.mocked(api.voicePreferences).mockResolvedValue({voice:"sol",revision:0,voices:["sol","coral"]});
  render(<CodexConfiguration machines={machines}/>);
+ expect(api.voicePreferences).not.toHaveBeenCalled();
  fireEvent.click(screen.getByRole("button",{name:"语音音色"}));
  const select=await screen.findByRole("combobox");
  fireEvent.change(select,{target:{value:"coral"}});
@@ -57,4 +58,8 @@ it("voice selection is directly discoverable and its draft survives default-cate
  expect(screen.queryByRole("combobox")).toBeNull();
  fireEvent.click(screen.getByRole("button",{name:"语音音色"}));
  expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("coral");
+ expect(api.voicePreferences).toHaveBeenCalledTimes(1);
+ fireEvent.click(screen.getByRole("button",{name:"重新读取配置"}));
+ expect((await screen.findByRole("combobox") as HTMLSelectElement).value).toBe("sol");
+ expect(api.voicePreferences).toHaveBeenCalledTimes(2);
 });

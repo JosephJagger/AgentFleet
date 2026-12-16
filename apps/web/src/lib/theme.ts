@@ -50,8 +50,20 @@ function updateDocument() {
 export const theme = () => current;
 
 let themeFrame: number | undefined;
+let prepareStyles: ((value: Theme) => Promise<void> | undefined) | undefined;
+let selection = 0;
+export function registerThemeStyles(prepare: typeof prepareStyles) {
+  prepareStyles = prepare;
+}
 export function setTheme(value: Theme) {
-  if (!isTheme(value) || value === current) return;
+  if (!isTheme(value)) return;
+  const request = ++selection;
+  if (value === current) return;
+  const pending = prepareStyles?.(value);
+  if (pending) return pending.then(() => { if (selection === request) applyTheme(value); });
+  applyTheme(value);
+}
+function applyTheme(value: Theme) {
   // Apply the palette as one update rather than animating every surface independently.
   if (typeof requestAnimationFrame === "function") {
     if (themeFrame !== undefined) cancelAnimationFrame(themeFrame);
@@ -72,7 +84,7 @@ export function setTheme(value: Theme) {
 export function useTheme() {
   return useSyncExternalStore(listener => {
     listeners.add(listener);
-    return () => listeners.delete(listener);
+    return () => { listeners.delete(listener); };
   }, theme, () => "eyecare" as Theme);
 }
 

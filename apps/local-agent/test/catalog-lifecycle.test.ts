@@ -21,7 +21,7 @@ test("catalog keeps a listed App display name when remote plugin details are una
   const server = new CodexAppServer({} as AppServerCallbacks);
   const internal = server as unknown as { request(method: string): Promise<unknown>; refreshCodexCatalog(): Promise<void> };
   internal.request = async method => {
-    if (method === "model/list") return { data: [], nextCursor: null };
+    if (method === "model/list") return { data: [{ model: "fixture", supportedReasoningEfforts: [] }], nextCursor: null };
     if (method === "collaborationMode/list") return { data: [] };
     if (method === "plugin/list") return { marketplaces: [{ name: "openai-curated-remote", path: null, plugins: [{ id: "app-id@openai-curated-remote", name: "app-id", installed: true, enabled: true, remotePluginId: "plugin_app-id", interface: { displayName: "Etsy" } }] }] };
     if (method === "plugin/read") throw new Error("remote App has no readable plugin bundle");
@@ -57,7 +57,7 @@ test("catalog pages cover active and archived collections without mixing native 
 test("host archive and restore update metadata while preserving identity and history", async t => {
   const store = await fixture(t);
   const original = store.snapshot().managedThreads.native!;
-  assert.equal(await store.reconcileDiscoveredCatalog([], [observed(true)], "epoch"), true);
+  assert.equal(await store.reconcileDiscoveredCatalog([], [observed(true)], "epoch"), "catalog");
   assert.equal(store.snapshot().managedThreads.native?.archived, true);
   assert.equal(store.snapshot().managedThreads.native?.logicalSessionId, original.logicalSessionId);
   assert.equal(store.snapshot().managedThreads.native?.executionSegmentId, original.executionSegmentId);
@@ -99,6 +99,7 @@ test("a newer native name is not overwritten by a command accepted against an ol
   internal.initialized = true; internal.child = {};
   const mutations: string[] = [];
   internal.request = async (method) => {
+    if (method === "thread/list") return { data: [], nextCursor: null };
     if (method === "thread/read") return { thread: { id: "native", cwd: store.dataDir, name: "New host title", status: { type: "notLoaded" } } };
     mutations.push(method); return {};
   };
@@ -164,4 +165,38 @@ test("explicit catalog refresh requests fresh model pages, retains last good dat
   fail=true;await server.refreshCodexCatalog();assert.equal(server.getCodexCatalog().models[0]?.model,"new-model");
   assert.equal(server.getCodexCatalog().fetchedAt,successfulAt);assert.match(server.getCodexCatalog().error!,/unavailable/);
   fail=false;await server.refreshCodexCatalog();assert.equal(server.getCodexCatalog().error,undefined);
+});
+
+test("batch registration creates one directory, preserves existing project identity and rolls back conflicting batches", async t => {
+  const { addProjectProvidersFromPanel } = await import("../src/projects.js");
+  const { realpath, stat } = await import("node:fs/promises");
+  const store = await fixture(t);
+  const path = join(store.dataDir, "shared-project");
+  const [original] = await addProjectProvidersFromPanel(store, path, "shared", true, ["codex"]);
+  assert.ok(original);
+  await store.setProjectContentPolicy(original.id, false, 3);
+  const [same, claude] = await addProjectProvidersFromPanel(store, path, "secondary", false, ["codex", "claude"]);
+  assert.deepEqual(same, original);
+  assert.ok(claude);
+  assert.equal(claude.root, await realpath(path));
+  assert.deepEqual(store.snapshot().projectContentPolicies[claude.id], { syncContent: false, retentionDays: 3 });
+  assert.deepEqual(await addProjectProvidersFromPanel(store, path, "secondary", true, ["codex", "claude"]), [same, claude]);
+
+  const conflictPath = join(store.dataDir, "conflict");
+  await assert.rejects(addProjectProvidersFromPanel(store, conflictPath, "secondary", true, ["codex", "claude"]), { code: "PROJECT_ALIAS_EXISTS" });
+  assert.equal(store.snapshot().projects.some(row => row.root === conflictPath), false);
+  await assert.rejects(stat(conflictPath), { code: "ENOENT" });
+});
+
+test("usage-only scans retain totals without immediately publishing the catalog, and repeated failures do not republish", async t => {
+  const store = await fixture(t);
+  const row = observed(false);
+  await store.reconcileDiscoveredCatalog([], [row], "epoch");
+  const sample = {...row, nativeUsage:{occurredAt:"2026-12-15T07:00:00Z",usage:{totalTokens:1000}}};
+  assert.equal(await store.reconcileDiscoveredCatalog([], [sample], "epoch"), "usage");
+  assert.deepEqual(store.snapshot().managedThreads.native?.nativeUsage, sample.nativeUsage);
+  assert.equal(await store.reconcileDiscoveredCatalog([], [sample], "epoch"), "unchanged");
+  assert.equal(await store.markAllDiscoveryUnavailable("epoch"), true);
+  assert.equal(await store.markAllDiscoveryUnavailable("epoch"), false);
+  assert.equal(await store.markAllDiscoveryUnavailable("new-epoch"), true);
 });

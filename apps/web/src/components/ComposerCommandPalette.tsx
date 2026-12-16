@@ -15,11 +15,11 @@ export function ComposerCommandPalette({ref,anchor,prompt,commands,onPrompt,onAp
  const [dismissed,setDismissed]=useState<string>(),[active,setActive]=useState(0),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const [confirmation,setConfirmation]=useState<{command:ComposerCommand;choice:CommandChoice;prompt:string}>();
  const parsed=parseComposerCommand(prompt),command=commands.find(c=>c.name===parsed?.name);
- const choosing=!!command?.choices;
+ const choosing=!!command?.choices&&!command.unavailable;
  const choices=choosing?command!.choices!.filter(c=>commandMatches(c,parsed?.args??'')):[];
- const matches=parsed&&!parsed.values?commands.filter(c=>c.name.startsWith(parsed.name)):[];
+ const matches=parsed&&!parsed.values?commands.filter(c=>!c.unavailable&&c.name.startsWith(parsed.name)):[];
  const count=choosing?choices.length:matches.length;
- const visible=!!parsed&&dismissed!==prompt&&(count>0||choosing||!!error||!!confirmation);
+ const visible=!!parsed&&dismissed!==prompt&&(count>0||choosing||!!error||!!confirmation||!!command?.unavailable);
  useEffect(()=>{setActive(0);setError('');setConfirmation(undefined);},[prompt]);
  useEffect(()=>{live.current=true;return()=>{live.current=false;onBusy?.(false);};},[onBusy]);
  useEffect(()=>{
@@ -49,8 +49,9 @@ export function ComposerCommandPalette({ref,anchor,prompt,commands,onPrompt,onAp
   if(disabled||saving.current)return;
   setError('');setDismissed(undefined);anchor.current?.focus();
   if(cmd.name==='help'){onPrompt('/');return;}
-  if(cmd.choices){onPrompt(`/${cmd.name} `);return;}
   if(cmd.unavailable){setError(cmd.unavailable);return;}
+  if(cmd.choices){onPrompt(`/${cmd.name} `);return;}
+  if(cmd.execute){cmd.execute('');return;}
   // Native actions still require explicit submission and retain their own safeguards.
   const next=`/${cmd.name} `;onPrompt(next);setDismissed(next);
  }
@@ -59,10 +60,11 @@ export function ComposerCommandPalette({ref,anchor,prompt,commands,onPrompt,onAp
   if(!parsed)return false;
   if(saving.current||disabled)return true;
   if(parsed.name==='help'){onPrompt('/');setDismissed(undefined);return true;}
+  if(command?.unavailable){setDismissed(undefined);setError(command.unavailable);return true;}
+  if(command?.execute){command.execute(parsed.args);return true;}
   if(choosing){
    setDismissed(undefined);
    if(confirmation)return true;
-   if(command!.unavailable){setError(command!.unavailable!);return true;}
    if(!parsed.args){onPrompt(`/${command!.name} `);return true;}
    const choice=exactCommandChoice(command!.choices!,parsed.args);
    if(choice)void apply(command!,choice);else setError(t('请选择列出的有效选项；未发送聊天消息。'));
@@ -80,6 +82,7 @@ export function ComposerCommandPalette({ref,anchor,prompt,commands,onPrompt,onAp
   if(event.key==='Escape'){close();return true;}
   if(event.key==='ArrowDown'||event.key==='ArrowUp'){if(count)setActive(n=>(n+(event.key==='ArrowDown'?1:count-1))%count);return true;}
   if(confirmation)return true;
+  if(event.key==='Enter'&&(command?.unavailable||(command?.execute&&parsed?.values))){submit();return true;}
   if(choosing&&!parsed?.values){select(command!);return true;}
   if(event.key==='Enter'&&choosing&&parsed?.args&&(!choices.length||exactCommandChoice(command!.choices!,parsed.args)))submit();else accept();
   return true;

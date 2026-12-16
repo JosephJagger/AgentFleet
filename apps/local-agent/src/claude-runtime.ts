@@ -1,3 +1,4 @@
+import { assertUniqueTitle } from "./session-title.js";
 import { parseImages } from "./images.js";
 import { sshAccess } from "./ssh-access.js";
 import { type ClaudeSettings } from "./claude-settings.js";
@@ -9,7 +10,7 @@ import { promisify } from "node:util";
 import { access, readlink, readdir, readFile } from "node:fs/promises";
 import { delimiter, join, isAbsolute } from "node:path";
 import { homedir } from "node:os";
-import { query, listSessions, getSessionInfo, getSessionMessages, listSubagents, getSubagentMessages, type Query, type SDKUserMessage, type PermissionResult, type Options } from "@anthropic-ai/claude-agent-sdk";
+import { query, renameSession, listSessions, getSessionInfo, getSessionMessages, listSubagents, getSubagentMessages, type Query, type SDKUserMessage, type PermissionResult, type Options } from "@anthropic-ai/claude-agent-sdk";
 import { validateSubagentRequest, type NativeSubagent, type NativeSubagentMessage, type NativeSubagentsPage } from "./native-subagents.js";
 import type { AppServerClient, AppServerCallbacks, ThreadHistorySnapshot, ThreadHistoryPage } from "./app-server.js";
 import type { ManagedThread, ProjectRecord, ApprovalRecord } from "./types.js";
@@ -32,7 +33,7 @@ function supportsClaudeSteering(version: string | null): boolean {
   return Boolean(v && (Number(v[1]) > 2 || Number(v[1]) === 2 && (Number(v[2]) > 1 || Number(v[2]) === 1 && Number(v[3]) >= 265)));
 }
 
-export interface ClaudeAvailability { steerSupported?: boolean; managed?: boolean; installed: boolean; version: string | null; error?: string; models?: ClaudeModel[]; quota?: ClaudeQuota; permissionModes?: string[]; }
+export interface ClaudeAvailability { renameSupported?: boolean; steerSupported?: boolean; managed?: boolean; installed: boolean; version: string | null; error?: string; models?: ClaudeModel[]; quota?: ClaudeQuota; permissionModes?: string[]; }
 
 /** Probe the selected binary, including managed installations outside PATH. No prompt or settings writes. */
 export async function detectClaudePermissionModes(executable: string): Promise<string[]> {
@@ -123,7 +124,7 @@ interface Writer { query: Query; input: SDKUserMessage[]; wake?: () => void; clo
 interface Pending { writer: Writer; resolve: (result: PermissionResult) => void; input: Record<string, unknown>; toolName: string; }
 
 const sshInstructions = () => sshAccess.instructions();
-const defaults = { query, listSessions, getSessionInfo, getSessionMessages, listSubagents, getSubagentMessages, detectClaude, nativeClaudeRunning, inspectClaudeMetadata, sshInstructions };
+const defaults = { query, renameSession, listSessions, getSessionInfo, getSessionMessages, listSubagents, getSubagentMessages, detectClaude, nativeClaudeRunning, inspectClaudeMetadata, sshInstructions };
 
 export class ClaudeRuntime implements AppServerClient {
   availability: ClaudeAvailability = { installed: false, version: null };
@@ -171,7 +172,7 @@ export class ClaudeRuntime implements AppServerClient {
         delete this.availability.quota;
       }
       this.binary = path;
-      this.availability = path ? {...this.availability,...availability,managed:availability.managed===true,steerSupported:supportsClaudeSteering(availability.version)} : availability;
+      this.availability = path ? {...this.availability,...availability,renameSupported:true,managed:availability.managed===true,steerSupported:supportsClaudeSteering(availability.version)} : availability;
       void this.refreshMetadata();
     } catch {
       if(generation!==this.discoveryGeneration)return;
@@ -185,7 +186,7 @@ export class ClaudeRuntime implements AppServerClient {
     const thread = this.callbacks.findManagedThread(id);
     // SDK customTitle also includes aiTitle. A panel-authored name is stable
     // even when discovery later returns a generated native summary.
-    return thread?.origin === "agentfleet" && thread.titleSource === "name" ? thread.title : undefined;
+    return thread?.origin === "agentfleet" && !thread.nativeTitleSynced && thread.titleSource === "name" ? thread.title : undefined;
   }
   private sessionInfo(id: string) {
     const thread = this.callbacks.findManagedThread?.(id);
@@ -195,14 +196,34 @@ export class ClaudeRuntime implements AppServerClient {
     // Scope to the existing binding; never manufacture metadata or a new session.
     return this.sdk.getSessionInfo(nativeId(id), cwd ? { dir: cwd } : undefined);
   }
-  async listThreads() {
+  async listThreads(usePanelTitles = true) {
     await this.start();
     if (!this.binary) return [];
     const running = new Map<string, Promise<boolean>>();
     const isRunning = (cwd: string) => { if (!running.has(cwd)) running.set(cwd, this.sdk.nativeClaudeRunning(cwd, this.owned)); return running.get(cwd)!; };
     const sessions = await Promise.all((await this.sdk.listSessions()).map(async s => s.cwd ? s : this.callbacks.findManagedThread?.(CLAUDE_PREFIX + s.sessionId) ? await this.sessionInfo(CLAUDE_PREFIX + s.sessionId) : s));
-    return Promise.all(sessions.filter((s): s is NonNullable<typeof s> => Boolean(s?.cwd)).map(async s => ({ nativeThreadId: CLAUDE_PREFIX + s.sessionId, cwd: s.cwd!, title: this.panelTitle(CLAUDE_PREFIX + s.sessionId) ?? s.customTitle ?? (s.summary || s.firstPrompt || "Claude Code"), titleSource: this.panelTitle(CLAUDE_PREFIX + s.sessionId) || s.customTitle ? "name" as const : "preview" as const, executionState: await isRunning(s.cwd!) ? "running" as const : "idle" as const, historyMode: "paginated" as const })));
+    return Promise.all(sessions.filter((s): s is NonNullable<typeof s> => Boolean(s?.cwd)).map(async s => {
+      const nativeThreadId = CLAUDE_PREFIX + s.sessionId;
+      const name = (usePanelTitles ? this.panelTitle(nativeThreadId) : undefined) || s.customTitle;
+      return { nativeThreadId, cwd: s.cwd!, title: name || s.summary || s.firstPrompt || "Claude Code",
+        titleSource: name ? "name" as const : "preview" as const, executionState: await isRunning(s.cwd!) ? "running" as const : "idle" as const,
+        historyMode: "paginated" as const };
+    }));
   }
+  async threadAction(thread: ManagedThread, project: ProjectRecord, action: string, name?: string, expectedTitle?: string) {
+    if (action !== "rename" || !name) throw new AgentError("AGENT_CAPABILITY_UNAVAILABLE", "Claude Code 不支持此操作");
+    const id = thread.nativeThreadId;
+    const cwd = thread.sessionCwd ?? project.root;
+    const rows = await this.listThreads(false);
+    const row = rows.find(item => item.nativeThreadId === id);
+    if (!row || row.cwd !== cwd || row.executionState !== "idle" || this.writers.get(id)?.turnId) throw new AgentError("THREAD_BUSY", "请在原会话空闲时重试");
+    assertUniqueTitle(rows, id, name);
+    if (expectedTitle !== undefined && row.title !== expectedTitle && this.panelTitle(id) !== expectedTitle) throw new AgentError("THREAD_NAME_CONFLICT", "宿主机标题已变化，请刷新后重试");
+    await this.unsubscribeThread(id);
+    await this.sdk.renameSession(nativeId(id), name, { dir: cwd });
+    return { title: name };
+  }
+
   async readHistoryPage(id: string, cursor: string | null): Promise<ThreadHistoryPage> {
     const offset = cursor ? Number(cursor) : 0;
     if (!Number.isSafeInteger(offset) || offset < 0) throw new AgentError("INVALID_CURSOR", "Invalid Claude history cursor");
@@ -234,7 +255,7 @@ export class ClaudeRuntime implements AppServerClient {
     if (!info?.cwd && !this.fresh.has(id)) throw new AgentError("CLAUDE_SESSION_MISSING", "Claude 原会话不存在，未创建替代会话");
     const thread = this.callbacks.findManagedThread(id);
     const cwd = info?.cwd ?? thread?.sessionCwd ?? this.callbacks.findProject(thread?.projectId ?? "")?.root ?? "";
-    return { nativeThreadId: id, cwd, paged: true, historyMode: "paginated", executionState: this.writers.get(id)?.turnId || await this.sdk.nativeClaudeRunning(cwd, this.owned) ? "running" : "idle", updatedAt: info?.lastModified ?? null, items: [] };
+    return { nativeThreadId: id, cwd, rolloutPath: join(process.env.CLAUDE_CONFIG_DIR || join(homedir(),".claude"),"projects",cwd.replace(/[^a-zA-Z0-9]/g,"-"),nativeId(id)+".jsonl"), paged: true, historyMode: "paginated", executionState: this.writers.get(id)?.turnId || await this.sdk.nativeClaudeRunning(cwd, this.owned) ? "running" : "idle", updatedAt: info?.lastModified ?? null, items: [] };
   }
   async readNativeSubagents(id: string, _project: ProjectRecord, cwd: string, childId?: string, cursor: string | null = null): Promise<NativeSubagentsPage> {
     validateSubagentRequest(childId, cursor);
@@ -381,7 +402,7 @@ export class ClaudeRuntime implements AppServerClient {
         return new Promise<PermissionResult>((resolve, reject) => {
           const settle = (result: PermissionResult) => { clearTimeout(timer); context.signal.removeEventListener("abort", abort); resolve(result); };
           const abort = () => { this.pending.delete(approvalId); settle({ behavior: "deny", message: "任务已取消" }); void this.callbacks.onApprovalResolved(approvalId, this.appServerEpoch).catch(() => undefined); };
-          const timer = setTimeout(() => { if (!this.pending.delete(approvalId)) return; settle({ behavior: "deny", message: "审批已过期" }); void this.callbacks.onApprovalResolved(approvalId, this.appServerEpoch).catch(() => undefined); }, 600_000);
+          const timer = setTimeout(() => { if (!this.pending.delete(approvalId)) return; settle({ behavior: "deny", message: "审批已过期" }); void this.callbacks.onApprovalResolved(approvalId, this.appServerEpoch, "expired").catch(() => undefined); }, 600_000);
           timer.unref();
           this.pending.set(approvalId, { writer, resolve: settle, input, toolName: name });
           if (context.signal.aborted) { abort(); return; }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { expect, it } from "vitest";
 import { mapEvent } from "./lib/api";
-import { timelineItems } from "./lib/timeline-items";
+import { conversationTimelineItems, createTimelineProjection, timelineItems } from "./lib/timeline-items";
 import { isBuzhoushanChatEvent } from "./lib/buzhoushan-events";
 import type { TimelineEvent } from "./lib/types";
 const start: TimelineEvent = { id: "start", type: "item.started", sessionSeq: 304, occurredAt: "2026-09-07T11:29:07Z", nativeThreadId: "thread", nativeTurnId: "turn", nativeItemId: "item", actor: "user", body: "这是什么图片", payloadState: "present", images: ["image"] };
@@ -223,4 +223,187 @@ it.each(["completed", "failed"])("Claude 工具输入与 %s 回执保留同一�
   const other = { ...done, nativeThreadId: "claude_other" };
   expect(timelineItems([running, other])).toHaveLength(2);
   expect(timelineItems([running, other])[1].command).toBeNull();
+});
+
+it('shows Antigravity native eligibility failures in the conversation',()=>{
+ const message='Antigravity 暂不支持当前账号所在地区。';
+ const event=mapEvent({eventId:'agy-rejected',sessionSeq:1,type:'turn.failed',nativeTurnId:'agy-turn',payload:{message,turn:{id:'agy-turn',status:'failed',error:{code:'ANTIGRAVITY_REGION',message}}}});
+ expect(event.body).toBe(message);expect(event.status).toBe('failed');
+});
+
+ it('distinguishes approval expiry from a normal turn ending and preserves native failure states',()=>{
+  const expired=mapEvent({type:'approval.resolved',payload:{resolution:'expired'}});
+  expect(expired.title).toBe('审批已超时');expect(expired.body).toContain('待批准操作已取消');
+  const raw={type:'turn.interrupted',payload:{stopReason:'end_turn',turn:{status:'interrupted',error:{code:'APPROVAL_EXPIRED'}}}};
+  const result=mapEvent(raw);expect(result.title).toBe('本轮因审批超时结束');expect(result.body).toContain('本轮未确认完成');expect(result.status).toBe('interrupted');expect(isBuzhoushanChatEvent(result)).toBe(true);
+  expect(mapEvent({type:'turn.completed',payload:{turn:{status:'completed'}}}).title).toBe('本轮结束');
+  expect(mapEvent({type:'turn.completed',payload:{turn:{status:'failed'}}}).title).toBe('Turn 失败');
+  expect(mapEvent({type:'turn.completed',payload:{turn:{status:'interrupted'}}}).title).toBe('Turn 已取消');
+  expect(mapEvent({type:'approval.resolved',payload:{}}).title).toBe('审批请求已结束');
+ });
+
+it("counts unfinished native commands once per turn, including partial history and late receipts",()=>{
+  const scoped={nativeThreadId:"acp_antigravity_a",nativeTurnId:"t1",executionSegmentId:"segment"};
+  const command=(id:string,seq:number,status:string)=>mapEvent({...scoped,nativeItemId:id,sessionSeq:seq,type:"item.completed",payload:{item:{id,type:"commandExecution",status}}});
+  const ended=(ids?:string[])=>mapEvent({...scoped,type:"turn.completed",sessionSeq:6,payload:{turn:{status:"completed"},pendingCommandIds:ids}});
+  const items=["a","b","c"].map((id,i)=>command(id,i+1,"inProgress"));
+  const title=(rows:TimelineEvent[])=>timelineItems(rows).find(e=>e.type==="turn.completed")!.title;
+  expect(title([...items,items[0],ended()])).toBe("本轮已结束，3 项后台结果待确认");
+  expect(title([ended(["a","b","c"]),command("b",8,"failed")])).toBe("本轮已结束，2 项后台结果待确认");
+  expect(title([...items,ended(),...items.map((e,i)=>command(e.nativeItemId!,9+i,"completed"))])).toBe("本轮结束");
+  expect(title([{...items[0],nativeTurnId:"other"},ended()])).toBe("本轮结束");
+});
+
+it.each([["completed","后台命令执行成功"],["failed","后台命令执行失败"],["interrupted","后台命令已中断"]])("places a %s background receipt after the reply in chat", (status, title) => {
+  const scope = {nativeThreadId:"acp_antigravity_a", nativeTurnId:"turn", executionSegmentId:"segment"};
+  const command = {id:"cmd", type:"commandExecution"};
+  const running = mapEvent({...scope,type:"item.completed",sessionSeq:1,payload:{item:{...command,command:"check",status:"inProgress"}}});
+  const ended = mapEvent({...scope,type:"turn.completed",sessionSeq:2,payload:{pendingCommandIds:["cmd"],turn:{status:"completed"}}});
+  const receipt = mapEvent({...scope,type:"item.completed",sessionSeq:3,payload:{backgroundResultReceipt:true,item:{...command,status,aggregatedOutput:"report"}}});
+  for (const rows of [[running,ended,receipt,receipt],[ended,receipt]]) {
+    const items = timelineItems(rows);
+    expect(items.map(item => item.title)).toEqual(["本轮结束", title]);
+    expect(items[1]).toMatchObject({output:"report",occurredAt:receipt.occurredAt});
+    expect(isBuzhoushanChatEvent(items[1])).toBe(true);
+  }
+  expect(timelineItems([running,ended,receipt])[1].command).toBe("check");
+});
+
+it("keeps a delegated image task visible in chat until its native result arrives",()=>{
+  const shared={nativeThreadId:"acp_antigravity_a",nativeTurnId:"t",nativeItemId:"t:subagent:child",type:"item.completed"};
+  const waiting=mapEvent({...shared,sessionSeq:1,payload:{backgroundResultPending:true,item:{type:"commandExecution",command:"等待生图子任务返回结果",status:"inProgress"}}});
+  const done=mapEvent({...shared,sessionSeq:2,payload:{backgroundResultReceipt:true,item:{type:"commandExecution",status:"interrupted",aggregatedOutput:"cancelled"}}});
+  const [pending]=timelineItems([waiting]);
+  expect(pending.title).toBe("等待生图子任务返回结果");
+  expect(isBuzhoushanChatEvent(pending)).toBe(true);
+  expect(timelineItems([waiting,done])).toMatchObject([{title:"子任务已中断",output:"cancelled",command:null}]);
+});
+
+const nativeStatus = (seq: number, type: string, payload?: unknown) => mapEvent({
+  eventId: `native-${seq}`, sessionSeq: seq, type, nativeThreadId: "thread", executionSegmentId: "seg",
+  occurredAt: "2026-11-27T09:33:20Z", payload, payloadState: payload == null ? "suppressed" : "present",
+});
+
+it("folds the legacy ten-notification startup, including idle and active around nonvisual usage", () => {
+  const events = [
+    ...Array.from({ length: 10 }, (_, i) => nativeStatus(i, "codex.mcp_status")),
+    nativeStatus(10, "thread.status_changed", {status: {type: "idle"}}),
+    nativeStatus(11, "thread.usage"),
+    nativeStatus(12, "thread.status_changed", {status: {type: "active", activeFlags: []}}),
+    nativeStatus(13, "turn.started", {}),
+  ];
+  expect(timelineItems(events)).toMatchObject([
+    {id: "native-0", title: "MCP 连接状态 / 会话状态", diagnosticGroup: {lines: ["空闲", "执行中"], unreported: 10, lastSeq: 12}},
+    {type: "turn.started"},
+  ]);
+  const [before, hit, after] = timelineItems(events, "native-10");
+  expect(before.diagnosticGroup?.unreported).toBe(10);
+  expect(hit).toMatchObject({id: "native-10", title: "会话状态", body: "空闲"});
+  expect(hit.diagnosticGroup).toBeUndefined();
+  expect(after.diagnosticGroup?.lines).toEqual(["执行中"]);
+});
+
+it("keeps MCP and thread problems visible, including older reporting agents", () => {
+  const mcp = (seq: number, payload: unknown) => nativeStatus(seq, "codex.mcp_status", payload);
+  const thread = (seq: number, status: unknown) => nativeStatus(seq, "thread.status_changed", {status});
+  const events = timelineItems([
+    mcp(1, {serverName: "alpha", status: "starting"}), mcp(2, {message: "alpha · ready"}),
+    mcp(3, {message: "beta · failed"}), mcp(4, {serverName: "gamma", status: "failed", failureReason: "reauthenticationRequired"}),
+    mcp(5, {serverName: "delta", status: "cancelled"}), thread(6, {type: "active", activeFlags: ["waitingOnApproval"]}),
+    thread(7, {type: "systemError"}), thread(8, {type: "active", activeFlags: ["waitingOnUserInput"]}),
+  ]);
+  expect(events.map(e => [e.title, e.diagnosticGroup?.lines ?? e.body])).toEqual([
+    ["MCP 连接状态", ["alpha · 正在连接", "alpha · 已连接"]], ["MCP 连接失败", "beta · 原生未上报"],
+    ["MCP 需要重新授权", "gamma"], ["MCP 连接已取消", "delta"], ["会话状态", "等待一次性审批"],
+    ["会话状态", "会话出错"], ["会话状态", "等待回答"],
+  ]);
+});
+
+it("keeps diagnostics scoped to their own thread, segment and turn; honours the payload state", () => {
+  const event = nativeStatus(1, "codex.mcp_status", {serverName: "alpha", status: "starting"});
+  const hidden = mapEvent({ type:"codex.mcp_status", payloadState:"deleted", payload:{serverName:"hidden", status:"failed"} });
+  const input = [event, {...event, id:"2", nativeThreadId:"other"}, {...event, id:"3", executionSegmentId:"other"},
+    {...event, id:"4", nativeTurnId:"turn"}, {...event, id:"5", nativeTurnId:"next"}, hidden];
+  expect(timelineItems(input)).toHaveLength(6);
+  expect(JSON.stringify(timelineItems([hidden]))).not.toContain("hidden");
+});
+
+it("counts repeated MCP failures on the newest occurrence and preserves a search hit", () => {
+  const payload = {serverName: "docs", status: "failed", failureCategory: "timeout"};
+  const failure = (seq: number) => nativeStatus(seq, "codex.mcp_status", payload);
+  const earlier = failure(1);
+  const later = failure(3);
+  const other = {...failure(4), executionSegmentId: "other"};
+  const events = [earlier, nativeStatus(2, "thread.status_changed", {status: {type: "idle"}}), later, other];
+  const projected = timelineItems(events);
+  expect(projected.map(event => event.id)).toEqual(["native-2", later.id, other.id]);
+  expect(projected[1]).toMatchObject({
+    title: "MCP 连接失败 · 当前记录共 2 次", body: "docs · MCP 启动超时", occurredAt: later.occurredAt,
+  });
+  expect(timelineItems(events, earlier.id)[0]?.id).toBe(earlier.id);
+});
+
+it("default conversation hides routine Codex updates and keeps failures, turn outcomes, and search targets", () => {
+  const starting = mapEvent({ eventId: "starting", type: "codex.mcp_status", payload: { serverName: "data", status: "starting" } });
+  const ready = mapEvent({ eventId: "ready", type: "codex.mcp_status", payload: { serverName: "data", status: "ready" } });
+  const idle = mapEvent({ eventId: "idle", type: "thread.status_changed", payload: { status: { type: "idle" } } });
+  const failed = mapEvent({ eventId: "failed", type: "codex.mcp_status", payload: { serverName: "data", status: "failed", failureCategory: "timeout" } });
+  const waiting = mapEvent({ eventId: "waiting", type: "thread.status_changed", payload: { status: { type: "active", activeFlags: ["waitingOnUserInput"] } } });
+  const completed = mapEvent({ eventId: "completed", type: "turn.completed" });
+  const events = [starting, ready, idle, failed, waiting, completed];
+  expect(conversationTimelineItems(events).map(event => event.id)).toEqual(["failed", "waiting", "completed"]);
+  expect(conversationTimelineItems(events, "ready").map(event => event.id)).toEqual(["ready", "failed", "waiting", "completed"]);
+  expect(starting.body).toContain("正在连接");
+  expect(failed.body).toContain("MCP 启动超时");
+});
+
+it("falls back to turn last usage when cumulative totals switch baseline and would exceed 100% cache hit", () => {
+  const legacyUsage = mapEvent({
+    eventId: "u1", type: "thread.usage", sessionSeq: 1, nativeThreadId: "agy-1", nativeTurnId: "t1",
+    payload: { usage: {
+      total: { inputTokens: 150000, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 150000 },
+      last: { inputTokens: 150000, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 150000 },
+    } },
+  });
+  const legacyDone = mapEvent({ eventId: "d1", type: "turn.completed", sessionSeq: 2, nativeThreadId: "agy-1", nativeTurnId: "t1" });
+  const upgradedUsage = mapEvent({
+    eventId: "u2", type: "thread.usage", sessionSeq: 3, nativeThreadId: "agy-1", nativeTurnId: "t2",
+    payload: { usage: {
+      total: { inputTokens: 1090000, outputTokens: 7571, cachedInputTokens: 1080000, reasoningOutputTokens: 1000, totalTokens: 1097571 },
+      last: { inputTokens: 120000, outputTokens: 1200, cachedInputTokens: 114000, reasoningOutputTokens: 300, totalTokens: 121200 },
+    } },
+  });
+  const upgradedDone = mapEvent({ eventId: "d2", type: "turn.completed", sessionSeq: 4, nativeThreadId: "agy-1", nativeTurnId: "t2" });
+  const nextUsage = mapEvent({
+    eventId: "u3", type: "thread.usage", sessionSeq: 5, nativeThreadId: "agy-1", nativeTurnId: "t3",
+    payload: { usage: {
+      total: { inputTokens: 1215000, outputTokens: 8571, cachedInputTokens: 1200000, reasoningOutputTokens: 1200, totalTokens: 1223571 },
+      last: { inputTokens: 125000, outputTokens: 1000, cachedInputTokens: 120000, reasoningOutputTokens: 200, totalTokens: 126000 },
+    } },
+  });
+  const nextDone = mapEvent({ eventId: "d3", type: "turn.completed", sessionSeq: 6, nativeThreadId: "agy-1", nativeTurnId: "t3" });
+
+  const items = timelineItems([legacyUsage, legacyDone, upgradedUsage, upgradedDone, nextUsage, nextDone]);
+  expect(items.map(item => [item.id, item.turnTokens, item.turnCacheHitRate])).toEqual([
+    ["d1", 150000, 0],
+    ["d2", 121200, 95],
+    ["d3", 126000, 96],
+  ]);
+});
+
+it("reuses the persisted projection for live deltas but invalidates it on edits and prepends", () => {
+  const project = createTimelineProjection(conversationTimelineItems);
+  const history = [start, done];
+  const delta = { id:"volatile-1", type:"agent_message.delta", sessionSeq:306, occurredAt:done.occurredAt, body:"first" };
+  const first = project(history);
+  expect(project([...history, delta])[0]).toBe(first[0]);
+  const updated = project([...history, {...delta, body:"next"}]);
+  expect(updated[0]).toBe(first[0]);
+  expect(updated[1].body).toBe("next");
+  const deleted = {...done, payloadState:"deleted" as const, body:null};
+  expect(project([start, deleted, delta])[0].body).toBeNull();
+  const earlier = {...delta, id:"older", type:"message", sessionSeq:303};
+  const mixed = [earlier, start, done, delta];
+  expect(project(mixed)).toEqual(conversationTimelineItems(mixed));
+  expect(project([])).toEqual([]);
 });

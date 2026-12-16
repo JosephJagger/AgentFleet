@@ -3,6 +3,7 @@ import { isRecord, nowIso } from "./util.js";
 
 export interface CodexSettings {
   model: string;
+  approvalsReviewer?: "user" | "auto_review";
   effort?: string;
   mode?: "default" | "plan";
   serviceTier?: string | null;
@@ -18,6 +19,7 @@ export interface CodexModel {
   supportsPersonality?: boolean;
 }
 export interface CodexCatalog {
+  nativeSettingsV2?: boolean;
   imageInput?: boolean;
   fileInput?: boolean;
   plugins?: Array<{ pluginId: string; pluginName: string }>;
@@ -61,11 +63,12 @@ export function parseModels(value: unknown): CodexModel[] {
 
 export function validateSettings(value: unknown, catalog: CodexCatalog | undefined): CodexSettings | undefined {
   if (value === undefined) return undefined;
-  if (!isRecord(value) || Object.keys(value).some((key) => !["model", "effort", "mode", "serviceTier", "personality", "summary", "multiAgentMode", "disabledPluginIds"].includes(key)) || typeof value.model !== "string") {
+  if (!isRecord(value) || Object.keys(value).some((key) => !["model", "effort", "mode", "serviceTier", "personality", "summary", "multiAgentMode", "disabledPluginIds", "approvalsReviewer"].includes(key)) || typeof value.model !== "string") {
     throw new AgentError("CODEX_SETTINGS_INVALID", "Only documented runtime settings are accepted");
   }
   if (value.summary !== undefined && !["auto", "concise", "detailed", "none"].includes(String(value.summary)) || value.multiAgentMode !== undefined && !["explicitRequestOnly", "proactive"].includes(String(value.multiAgentMode))) throw new AgentError("CODEX_SETTINGS_INVALID", "Invalid summary or delegation mode");
   if (value.disabledPluginIds !== undefined && (!Array.isArray(value.disabledPluginIds) || value.disabledPluginIds.length > 100 || value.disabledPluginIds.some(id => typeof id !== "string" || !id || id.length > 256 || id.includes("\0")))) throw new AgentError("CODEX_SETTINGS_INVALID", "Invalid disabled plugins");
+  if (value.approvalsReviewer !== undefined && (!catalog?.nativeSettingsV2 || !["user", "auto_review"].includes(String(value.approvalsReviewer)))) throw new AgentError("CODEX_SETTINGS_INVALID", "此主机尚未验证原生自动审核设置");
   const model = catalog?.models.find((item) => item.model === value.model);
   if (!model || catalog?.error) throw new AgentError("CODEX_MODEL_UNAVAILABLE", "Refresh the host model catalog before selecting a model");
   if (value.effort !== undefined && (typeof value.effort !== "string" || !model.efforts.includes(value.effort))) {
@@ -75,9 +78,9 @@ export function validateSettings(value: unknown, catalog: CodexCatalog | undefin
     throw new AgentError("CODEX_MODE_UNAVAILABLE", "This Codex runtime does not support the selected mode");
   }
   if (value.serviceTier !== undefined && value.serviceTier !== null && !model.serviceTiers?.some((tier) => tier.id === value.serviceTier)) throw new AgentError("CODEX_SETTINGS_INVALID", "Host model does not advertise this service tier");
-  if (value.personality !== undefined && (!model.supportsPersonality || !["none", "friendly", "pragmatic"].includes(String(value.personality)))) throw new AgentError("CODEX_SETTINGS_INVALID", "Host model does not support this personality");
-  return { ...(value.disabledPluginIds === undefined ? {} : { disabledPluginIds: [...value.disabledPluginIds as string[]] }), ...(value.summary === undefined ? {} : { summary: value.summary as NonNullable<CodexSettings["summary"]> }), ...(value.multiAgentMode === undefined ? {} : { multiAgentMode: value.multiAgentMode as NonNullable<CodexSettings["multiAgentMode"]> }), model: model.model, ...(value.effort === undefined ? {} : { effort: value.effort as string }), ...(value.mode === undefined ? {} : { mode: value.mode as "default" | "plan" }),
-    ...(value.serviceTier === undefined ? {} : { serviceTier: value.serviceTier as string | null }), ...(value.personality === undefined ? {} : { personality: value.personality as NonNullable<CodexSettings["personality"]> }) };
+  if (value.personality !== undefined && (!catalog?.nativeSettingsV2 && !model.supportsPersonality || !["none", "friendly", "pragmatic"].includes(String(value.personality)))) throw new AgentError("CODEX_SETTINGS_INVALID", "Host model does not support this personality");
+  return { ...(value.approvalsReviewer === undefined ? {} : { approvalsReviewer: value.approvalsReviewer as "user" | "auto_review" }), ...(value.disabledPluginIds === undefined ? {} : { disabledPluginIds: [...value.disabledPluginIds as string[]] }), ...(value.summary === undefined ? {} : { summary: value.summary as NonNullable<CodexSettings["summary"]> }), ...(value.multiAgentMode === undefined || catalog?.nativeSettingsV2 ? {} : { multiAgentMode: value.multiAgentMode as NonNullable<CodexSettings["multiAgentMode"]> }), model: model.model, ...(value.effort === undefined ? {} : { effort: value.effort as string }), ...(value.mode === undefined ? {} : { mode: value.mode as "default" | "plan" }),
+    ...(value.serviceTier === undefined ? {} : { serviceTier: value.serviceTier as string | null }), ...(value.personality === undefined || catalog?.nativeSettingsV2 ? {} : { personality: value.personality as NonNullable<CodexSettings["personality"]> }) };
 }
 
 export function settingsAfterPlan(settings: CodexSettings | undefined, previous: CodexSettings | undefined, catalog: CodexCatalog | undefined): CodexSettings | undefined {
@@ -96,12 +99,17 @@ export function resolveTurnMode(settings: CodexSettings | undefined, observed: C
   return validateSettings({ ...base, mode }, catalog);
 }
 
-export function turnSettingsParams(settings: CodexSettings | undefined): Record<string, unknown> {
+export function turnSettingsParams(settings: CodexSettings | undefined, nativeSettingsV2 = false): Record<string, unknown> {
   if (!settings) return {};
-  return { ...(settings.disabledPluginIds === undefined ? {} : { disabledPluginIds: settings.disabledPluginIds }), ...(settings.summary ? { summary: settings.summary } : {}), ...(settings.multiAgentMode ? { multiAgentMode: settings.multiAgentMode } : {}), model: settings.model, ...(settings.effort ? { effort: settings.effort } : {}),
-    ...(settings.serviceTier === undefined ? {} : { serviceTier: settings.serviceTier }), ...(settings.personality ? { personality: settings.personality } : {}),
+  return { ...(settings.disabledPluginIds === undefined ? {} : { disabledPluginIds: settings.disabledPluginIds }), ...(settings.summary ? { summary: settings.summary } : {}), ...(!nativeSettingsV2 && settings.multiAgentMode ? { multiAgentMode: settings.multiAgentMode } : {}), model: settings.model, ...(settings.effort ? { effort: settings.effort } : {}),
+    ...(settings.serviceTier === undefined ? {} : { serviceTier: settings.serviceTier }), ...(!nativeSettingsV2 && settings.personality ? { personality: settings.personality } : {}),
     ...(settings.mode ? { collaborationMode: { mode: settings.mode, settings: {
       model: settings.model, reasoning_effort: settings.effort ?? null, developer_instructions: null,
     } } } : {}),
   };
+}
+
+/** Only versions whose schema and handshake were reviewed advertise these controls. */
+export function supportsNativeSettingsV2(userAgent: unknown): boolean {
+  return typeof userAgent === "string" && /(?:^|[\s/])0\.(?:(?:171|172|173)\.0|177\.[14])(?:[\s;)]|$)/.test(userAgent);
 }

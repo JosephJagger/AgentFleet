@@ -5,7 +5,7 @@ import { AGENT_VERSION } from "./constants.js";
 import { AgentError } from "./errors.js";
 import { prepareUpdateTransaction, readUpdateTransaction, stableAgentExecutable, writeUpdateTransaction } from "./supervisor.js";
 import { StateStore } from "./store.js";
-import { restoreUpdateTransaction } from "./supervisor.js";
+import { restoreUpdateTransaction, UPDATE_HEALTH_TIMEOUT_SECONDS } from "./supervisor.js";
 import { delay } from "./util.js";
 
 /** Both interactive installers and background updates use the same durable activation record. */
@@ -26,6 +26,11 @@ export async function installationStep(dataDir: string, action: string): Promise
       const state = store.snapshot();
       const failedClaims = Object.keys(state.commandJournal).filter(id => state.commandJournal[id]?.commandType === "thread.claim");
       if (!store.canSafelyRestart(failedClaims)) throw new AgentError("UPDATE_HOST_BUSY", "主机仍有任务、通话或待核验操作，请先恢复连接；不会强制终止任务。");
+      // A completed rollback may leave the old installer admission fence behind.
+      // Clear only that exact terminal transaction's fence after workload checks.
+      if (transaction?.phase === "rolled_back" && state.maintenanceDrain?.operationId === `installer-update-${transaction.targetVersion}`) {
+        await store.finishUpdateAdmission(state.maintenanceDrain.operationId);
+      }
       await store.setMaintenanceDrain(`installer-update-${AGENT_VERSION}`);
       try { await prepareUpdateTransaction(dataDir, AGENT_VERSION); }
       catch (error) { await store.setMaintenanceDrain(undefined); throw error; }
@@ -45,7 +50,9 @@ export async function installationStep(dataDir: string, action: string): Promise
   }
   if (action !== "wait") throw new AgentError("ARGUMENT_INVALID", "installation requires prepare, staged or wait");
   const id = transaction.updateId;
-  for (let attempt = 0; attempt < 150; attempt++) {
+  // A failed candidate may consume its whole deadline before the previous
+  // worker starts and acknowledges recovery.
+  for (let attempt = 0; attempt < 2 * UPDATE_HEALTH_TIMEOUT_SECONDS + 10; attempt++) {
     transaction = await readUpdateTransaction(dataDir);
     if (!transaction || transaction.updateId !== id) throw new AgentError("UPDATE_TARGET_CHANGED", "升级记录已变化，请查看主机实际状态。");
     if (transaction.phase === "succeeded" && transaction.verifiedAt) return;

@@ -19,3 +19,10 @@ Settings are resolved when a task is submitted. Running tasks, already queued ta
 Schema 45 adds workspace defaults and field overrides. Existing whole-group preferences preserve omitted fields as native values, so adding a global default does not silently change old overrides. Users can restore individual fields to inheritance. This changes the control plane and web UI only; the Agent wire format is unchanged. Before deployment, back up the database. Older control-plane binaries cannot open schema 45; do not roll them back against a migrated database.
 
 Schema 46 extends durable host operation receipts for native management and preserves existing receipts. Back up before deployment; older control-plane binaries cannot open schema 46.
+
+
+## Codex 0.171.0, 0.172.0 and 0.173.0 review and provider settings
+
+Reviewed 0.171.0, 0.172.0 and 0.173.0 connections advertise `nativeSettingsV2`. The `approvalsReviewer` preference inherits through workspace, machine, project and session scopes independently of sandbox permissions. `user` is the default; `auto_review` delegates approval review to native Codex. Full access still uses `approvalPolicy=never`. Older or unreviewed writer connections reject an explicit reviewer setting instead of silently ignoring it. Existing pending commands keep their snapshots.
+
+For these versions, the adapter omits the deprecated personality and multi-agent mode fields. Saved defaults remain available for older hosts. Native provider catalog/default/custom gateway management is host-scoped; it preserves omitted authentication and accepts environment-variable names instead of credential values. A catalog fingerprint detects changes before submission but is not an atomic config lock.

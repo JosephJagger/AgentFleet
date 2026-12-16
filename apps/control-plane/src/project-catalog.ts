@@ -1,3 +1,4 @@
+import { visibleProject, visibleSession } from "./panel-visibility.js";
 import type { ControlPlaneDatabase } from './db.js';
 import type { Principal } from './auth.js';
 import type { ListOptions } from './pagination.js';
@@ -18,12 +19,12 @@ interface CatalogRow {
 export function projectCatalog(db: ControlPlaneDatabase, principal: Principal, options: ListOptions, includeProjectId?: string) {
   invariant(!options.cursor && !options.q, 400, 'INVALID_PAGINATION', 'Grouped projects use offset pagination without search');
   const params: (string | number)[] = [principal.workspaceId];
-  const where = ["p.workspace_id=?", "m.identity_state='active'", 'p.worktree_removed=0'];
+  const where = ["p.workspace_id=?", "m.identity_state='active'", 'p.worktree_removed=0',visibleProject()];
   if (options.machineId) { where.push('p.machine_id=?'); params.push(options.machineId); }
   if (options.provider) { where.push('p.provider=?'); params.push(options.provider); }
   const cte = `WITH catalog AS (SELECT p.*, COALESCE((SELECT root.project_id FROM projects root
     WHERE root.workspace_id=p.workspace_id AND root.machine_id=p.machine_id AND root.provider=p.provider
-      AND root.canonical_root=p.repo_root AND p.repo_root<>p.canonical_root AND root.worktree_removed=0
+      AND root.canonical_root=p.repo_root AND p.repo_root<>p.canonical_root AND root.worktree_removed=0 AND ${visibleProject("root")}
       AND (root.repo_root IS NULL OR root.repo_root=root.canonical_root)
     ORDER BY root.project_id LIMIT 1),p.project_id) AS family_id
     FROM projects p JOIN machines m ON m.machine_id=p.machine_id WHERE ${where.join(' AND ')})`;
@@ -34,11 +35,19 @@ export function projectCatalog(db: ControlPlaneDatabase, principal: Principal, o
     if (selected && !families.includes(selected.family_id)) families.unshift(selected.family_id);
   }
   if (!families.length) return { items: [], nextCursor: null, total };
-  const rows = db.all<CatalogRow>(`${cte} SELECT c.*,
-    (SELECT count(*) FROM logical_sessions s WHERE s.project_id=c.project_id AND s.workspace_id=c.workspace_id AND s.deleted_at IS NULL AND s.execution_state='running') AS running,
-    (SELECT count(*) FROM logical_sessions s WHERE s.project_id=c.project_id AND s.workspace_id=c.workspace_id AND s.deleted_at IS NULL AND s.execution_state='awaiting_approval') AS waiting,
-    (SELECT count(*) FROM logical_sessions s WHERE s.project_id=c.project_id AND s.workspace_id=c.workspace_id AND s.deleted_at IS NULL AND s.execution_state='unknown') AS uncertain
-    FROM catalog c WHERE c.family_id IN (${families.map(()=>'?').join(',')}) ORDER BY c.alias,c.project_id`, ...params, ...families);
+  const rows = db.all<CatalogRow>(`${cte}, selected AS (
+    SELECT * FROM catalog WHERE family_id IN (${families.map(()=>'?').join(',')})
+  ), activity AS (
+    SELECT s.project_id,
+      SUM(CASE WHEN s.execution_state='running' THEN 1 ELSE 0 END) AS running,
+      SUM(CASE WHEN s.execution_state='awaiting_approval' THEN 1 ELSE 0 END) AS waiting,
+      SUM(CASE WHEN s.execution_state='unknown' THEN 1 ELSE 0 END) AS uncertain
+    FROM selected c JOIN logical_sessions s ON s.project_id=c.project_id AND s.workspace_id=c.workspace_id
+    WHERE s.deleted_at IS NULL AND s.execution_state IN ('running','awaiting_approval','unknown') AND ${visibleSession()}
+    GROUP BY s.project_id
+  )
+  SELECT c.*,COALESCE(a.running,0) AS running,COALESCE(a.waiting,0) AS waiting,COALESCE(a.uncertain,0) AS uncertain
+  FROM selected c LEFT JOIN activity a ON a.project_id=c.project_id ORDER BY c.alias,c.project_id`, ...params, ...families);
   const items = rows.map(row => ({ projectId: row.project_id, machineId: row.machine_id, provider: row.provider, alias: row.alias, canonicalRoot: row.canonical_root,
     identityHash: row.identity_hash, repoRoot: row.repo_root, worktreeBase: row.worktree_base, branch: row.branch, dirty: row.dirty===null?null:row.dirty===1,
     leaseVersion: row.lease_version, lastReportedAt: row.last_reported_at, syncContent: row.sync_content===1, retentionDays: row.retention_days,

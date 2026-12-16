@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from "react";
 import {api} from "./api";
+import {watchPreferenceRefresh} from "./preference-refresh";
 export interface GrokSettings {model?:string;contextWindow?:number;xSearch?:{fromDate?:string;toDate?:string}|null;rules?:string;systemPromptOverride?:string;agentProfile?:string;effort?:string;permissionMode?:"default"|"always"|"auto";mode?:"default"|"plan";}
 export interface GrokConfigOption {id:string;name?:string;current?:string;values:string[];}
 export interface GrokModel {id:string;name:string;efforts:string[];contextWindows?:number[];}
@@ -25,10 +26,10 @@ export function useGrokPreferences(sessionId:string|undefined,sessionSeq?:number
     const controller=new AbortController();
     revision.current=0;readyRef.current=false;chain.current=Promise.resolve();
     const epoch=++generation.current;
-    let pending=false,queued=false,lastSequence:number|undefined,lastRead=0;
+    let pending=false,lastSequence:number|undefined,lastRead=0;
     const fetch=()=>{
-      if(pending){queued=true;return;}
-      pending=true;queued=false;
+      if(pending||controller.signal.aborted||document.hidden)return;
+      pending=true;
       const readSeq=sequence.current;lastSequence=readSeq;lastRead=Date.now();
       api.grokPreferences(sessionId,controller.signal).then(data=>{
         if(controller.signal.aborted||generation.current!==epoch||active.current!==sessionId||data.revision<revision.current)return;
@@ -37,13 +38,14 @@ export function useGrokPreferences(sessionId:string|undefined,sessionSeq?:number
       }).catch(()=>{
         if(!controller.signal.aborted&&active.current===sessionId&&!readyRef.current)
           setState({id:sessionId,data:empty,ready:false,error:"会话配置读取失败，请重试。",readSeq:undefined});
-      }).finally(()=>{pending=false;if(queued||sequence.current!==readSeq)fetch();});
+      }).finally(()=>{pending=false;if(sequence.current!==readSeq)fetch();});
     };
     // Token/event traffic must neither abort the initial read nor postpone it forever.
     fetchNow.current=fetch;
-    const timer=window.setTimeout(fetch,0);
-    const poll=window.setInterval(()=>{if(sequence.current!==lastSequence||!readyRef.current||Date.now()-lastRead>=30000)fetch();},5000);
-    return()=>{fetchNow.current=undefined;controller.abort();window.clearTimeout(timer);window.clearInterval(poll);};
+    const stop=watchPreferenceRefresh(()=>{
+      if(sequence.current!==lastSequence||!readyRef.current||Date.now()-lastRead>=30000)fetch();
+    },true);
+    return()=>{fetchNow.current=undefined;controller.abort();stop();};
   },[sessionId,retry]);
   useEffect(()=>{
     if(!sessionId){observedSeq.current={};return;}

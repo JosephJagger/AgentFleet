@@ -1,0 +1,59 @@
+name: Windows desktop MSI
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &desktop-paths
+      - 'apps/desktop-windows/**'
+      - 'apps/web/public/favicon.svg'
+      - 'packaging/build-windows-desktop.py'
+      - 'packaging/desktop_notices.py'
+      - 'LICENSE'
+      - '.github/scripts/smoke-desktop-msi.py'
+      - '.github/scripts/smoke-desktop-wizard.py'
+      - '.github/workflows/windows-desktop.yml'
+  push:
+    branches: [main]
+    paths: *desktop-paths
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Select stable Rust
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable
+      - run: cargo +stable test --locked --manifest-path apps/desktop-windows/Cargo.toml
+      - run: python packaging/build-windows-desktop.py
+      - name: Select an installation folder and finish the installer
+        run: python .github/scripts/smoke-desktop-wizard.py
+      - name: Ensure WebView2 is installed on the test runner
+        shell: pwsh
+        run: |
+          $runtime = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$runtime", "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$runtime"
+          foreach ($key in $keys) {
+            $version = Get-ItemPropertyValue -Path $key -Name pv -ErrorAction SilentlyContinue
+            if ($version -and ([version]$version -gt [version]'0.0.0.0')) { exit 0 }
+          }
+          $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
+          exit (Start-Process $setup -ArgumentList '/silent','/install' -Wait -PassThru).ExitCode
+      - name: Install, open a local panel, and uninstall
+        run: python .github/scripts/smoke-desktop-msi.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentFleets-Desktop-windows-x64
+          path: apps/desktop-windows/dist/*.msi
+          if-no-files-found: error

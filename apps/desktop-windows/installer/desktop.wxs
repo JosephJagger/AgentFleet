@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.ProductCode)" Name="AgentFleets Desktop" Language="2052" Codepage="936"
+           Version="$(var.ProductVersion)" Manufacturer="AgentFleets"
+           UpgradeCode="9BE527F4-084D-44CB-A907-3AB7CBD1C4D9">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" SummaryCodepage="936"/>
+    <Media Id="1" Cabinet="desktop.cab" EmbedCab="yes"/>
+    <Upgrade Id="9BE527F4-084D-44CB-A907-3AB7CBD1C4D9">
+      <UpgradeVersion Maximum="$(var.ProductVersion)" IncludeMaximum="no" Property="OLDERPRODUCTS"/>
+      <UpgradeVersion Minimum="$(var.ProductVersion)" IncludeMinimum="no"
+                      OnlyDetect="yes" Property="NEWERPRODUCTS"/>
+    </Upgrade>
+    <Condition Message="此电脑已安装更高版本的 AgentFleets Desktop。">Installed OR NOT NEWERPRODUCTS</Condition>
+    <Property Id="INSTALLFOLDER" Secure="yes"/>
+    <Property Id="PREVIOUSFOLDER">
+      <RegistrySearch Id="FindInstallFolder" Root="HKLM" Key="Software\AgentFleets\Desktop"
+                      Name="InstallFolder" Type="raw" Win64="yes"/>
+    </Property>
+    <CustomAction Id="UsePreviousFolder" Property="INSTALLFOLDER" Value="[PREVIOUSFOLDER]"/>
+    <InstallUISequence>
+      <Custom Action="UsePreviousFolder" After="AppSearch">PREVIOUSFOLDER AND NOT INSTALLFOLDER</Custom>
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <Custom Action="UsePreviousFolder" After="AppSearch">PREVIOUSFOLDER AND NOT INSTALLFOLDER</Custom>
+      <RemoveExistingProducts After="InstallInitialize"/>
+    </InstallExecuteSequence>
+    <Icon Id="AgentFleets.ico" SourceFile="agentfleets.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="AgentFleets.ico"/>
+    <!-- Use the installed executable and its embedded icon for the Start menu. -->
+    <Property Id="DISABLEADVTSHORTCUTS" Value="1"/>
+
+    <UIRef Id="AgentFleetsWizard"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="AgentFleets Desktop">
+          <Component Id="InstallLocation" Guid="B7EE5699-FCF9-461E-975D-E704B5215999" Win64="yes">
+            <RegistryValue Root="HKLM" Key="Software\AgentFleets\Desktop" Name="InstallFolder"
+                           Value="[INSTALLFOLDER]" Type="string" KeyPath="yes"/>
+          </Component>
+          <Component Id="DesktopApp" Guid="20E29AE6-C9D4-4C7C-9462-42C9C8999EF9" Win64="yes">
+            <File Id="DesktopExe" Source="agentfleets-desktop.exe" KeyPath="yes">
+              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="AgentFleets Desktop"
+                        WorkingDirectory="INSTALLFOLDER" Advertise="yes"/>
+            </File>
+          </Component>
+          <Component Id="ThirdPartyNotices" Guid="097BBE4E-EDCB-4A71-A806-FB804AE12478" Win64="yes">
+            <File Id="NoticesFile" Source="ThirdPartyNotices.txt" KeyPath="yes"/>
+          </Component>
+          <?if $(var.LoaderDll) = 1 ?>
+          <Component Id="WebViewLoader" Guid="941FDFBE-E0E3-440F-AEC8-B4F3A28B143D" Win64="yes">
+            <File Id="LoaderDll" Source="WebView2Loader.dll" KeyPath="yes"/>
+          </Component>
+          <?endif?>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder"/>
+    </Directory>
+
+    <Feature Id="Desktop" Title="AgentFleets Desktop" Level="1">
+      <ComponentRef Id="InstallLocation"/>
+      <ComponentRef Id="DesktopApp"/>
+      <ComponentRef Id="ThirdPartyNotices"/>
+      <?if $(var.LoaderDll) = 1 ?>
+      <ComponentRef Id="WebViewLoader"/>
+      <?endif?>
+    </Feature>
+  </Product>
+  <Fragment>
+    <?include wizard.wxi?>
+  </Fragment>
+</Wix>

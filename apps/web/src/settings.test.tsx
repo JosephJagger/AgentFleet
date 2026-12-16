@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SettingsView } from "./components/SettingsView";
 import { api } from "./lib/api";
 import type { ClientSessionInfo, Dashboard, Page, Project } from "./lib/types";
-vi.mock("./lib/api", () => ({ api: { takeoverPolicy: vi.fn(), projects: vi.fn(), clientSessions: vi.fn(), revokeClientSession: vi.fn(), updateProjectContentPolicy: vi.fn() } }));
+vi.mock("./lib/api", () => ({ api: { directoryReminderSettings: vi.fn().mockResolvedValue({disabled:[]}), projectImagePolicy: vi.fn().mockResolvedValue({loading:"on-demand"}), saveProjectImagePolicy: vi.fn().mockResolvedValue({loading:"automatic"}), totpStatus: vi.fn().mockResolvedValue({bound:false,recoveryCodesRemaining:0}), takeoverPolicy: vi.fn(), projects: vi.fn(), clientSessions: vi.fn(), revokeClientSession: vi.fn(), updateProjectContentPolicy: vi.fn() } }));
 vi.mock("./components/CodexConfiguration", () => ({ CodexConfiguration: () => <div>Codex defaults</div> }));
 afterEach(cleanup);
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(api.takeoverPolicy).mockResolvedValue({idleDays:14,revision:0}); vi.mocked(api.clientSessions).mockResolvedValue({ sessions: [] }); });
@@ -69,6 +69,25 @@ it("dashboard heartbeats preserve unsaved policy choices and do not reload proje
  expect(api.projects).toHaveBeenCalledTimes(1); expect(api.updateProjectContentPolicy).not.toHaveBeenCalled();
 });
 
+it("keeps a mobile category selection and draft when the desktop directory takes over", async () => {
+ const layout=Object.assign(new EventTarget(), {matches:true});
+ vi.stubGlobal("matchMedia", () => layout);
+ try {
+  vi.mocked(api.projects).mockResolvedValue({items:[project("first")],nextCursor:null});
+  render(<SettingsView dashboard={dashboard} onUpdated={onUpdated} onToast={onToast} />);
+  const picker=screen.getByRole("combobox",{name:"设置分类"});
+  fireEvent.change(picker,{target:{value:"history"}});
+  fireEvent.change(await screen.findByLabelText("历史保存时长"),{target:{value:"14"}});
+  fireEvent.change(picker,{target:{value:"appearance"}});
+  fireEvent.change(picker,{target:{value:"history"}});
+  act(()=>{layout.matches=false;layout.dispatchEvent(new Event("change"));});
+  expect(screen.queryByRole("combobox",{name:"设置分类"})).toBeNull();
+  expect(screen.getByRole("button",{name:"云端历史",pressed:true})).toBeTruthy();
+  expect((screen.getByLabelText("历史保存时长") as HTMLSelectElement).value).toBe("14");
+  expect(api.updateProjectContentPolicy).not.toHaveBeenCalled();
+ } finally { vi.unstubAllGlobals(); }
+});
+
 it("browser logout targets the chosen login and leaves the current login visible", async () => {
  vi.mocked(api.projects).mockResolvedValue({ items: [], nextCursor: null });
  vi.mocked(api.clientSessions).mockResolvedValue({ sessions: [{ id: "current", current: true }, { id: "other", current: false }] as ClientSessionInfo[] });
@@ -80,4 +99,17 @@ it("browser logout targets the chosen login and leaves the current login visible
  await waitFor(() => expect(api.revokeClientSession).toHaveBeenCalledWith("other"));
  await waitFor(() => expect(screen.queryByRole("button", { name: "退出浏览器 2" })).toBeNull());
  expect(screen.getByText("当前浏览器")).toBeTruthy();
+});
+
+it("persists image loading only for the selected project without changing retention",async()=>{
+ vi.mocked(api.projects).mockResolvedValue({items:[project("images-project")],nextCursor:null});
+ render(<SettingsView dashboard={dashboard} onUpdated={onUpdated} onToast={onToast}/>);
+ fireEvent.click(screen.getByRole("button",{name:/云端历史/}));
+ const choice=await screen.findByLabelText("会话图片");
+ await waitFor(()=>expect((choice as HTMLSelectElement).disabled).toBe(false));
+ fireEvent.change(choice,{target:{value:"automatic"}});
+ expect(api.saveProjectImagePolicy).not.toHaveBeenCalled();
+ fireEvent.click(screen.getByRole("button",{name:"保存图片设置"}));
+ await waitFor(()=>expect(api.saveProjectImagePolicy).toHaveBeenCalledWith("images-project","automatic"));
+ expect(api.updateProjectContentPolicy).not.toHaveBeenCalled();
 });

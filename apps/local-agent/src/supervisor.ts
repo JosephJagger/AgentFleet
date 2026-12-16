@@ -10,6 +10,9 @@ import { AGENT_VERSION } from "./constants.js";
 import { acquireSupervisorLease, hasLiveRuntimeOwner } from "./supervisor-ownership.js";
 import { AgentError } from "./errors.js";
 import { isPathInside } from "./util.js";
+import { ActivationDeadline, MAX_ACTIVATION_SECONDS, startupStage } from "./startup.js";
+
+export const UPDATE_HEALTH_TIMEOUT_SECONDS = MAX_ACTIVATION_SECONDS;
 
 export interface UpdateTransaction {
   updateId: string;
@@ -222,30 +225,46 @@ async function superviseOwnedAgent(dataDir: string, signal: AbortSignal): Promis
       } catch { /* child already exited */ }
     };
     signal.addEventListener("abort", terminate, { once: true });
-    const timeout = verifying ? setTimeout(() => { timedOut = true; terminate(); }, 90_000) : undefined;
-    let checking = false;
+    const started = performance.now();
+    const deadline = new ActivationDeadline();
+    let failureReason = "";
+    let checking: Promise<void> | undefined;
+    let exited = false;
     const healthCheck = setInterval(() => {
-      if (checking || healthy) return;
-      checking = true;
-      void (async () => {
-        if (!await regularFile(healthPath)) return;
-        const health = JSON.parse(await readFile(healthPath, "utf8")) as { token?: string; version?: string; runtimeVersion?: string };
-        if (health.token !== token || (verifying && health.version !== transaction?.targetVersion)) return;
-        if (verifying && transaction?.targetRuntimeVersion && health.runtimeVersion !== transaction.targetRuntimeVersion) return;
+      if (checking || healthy || timedOut) return;
+      checking = (async () => {
+        const health = await regularFile(healthPath).then(exists => exists
+          ? readFile(healthPath, "utf8").then(text => JSON.parse(text))
+          : undefined).catch(() => undefined);
+        if (exited || signal.aborted) return;
+        if (!health || health.token !== token || (verifying && health.version !== transaction?.targetVersion) ||
+            (verifying && transaction?.targetRuntimeVersion && health.runtimeVersion !== transaction.targetRuntimeVersion)) {
+          if (verifying) {
+            const stage = await startupStage(dataDir, token);
+            const elapsed = (performance.now() - started) / 1000;
+            if (!exited && !signal.aborted && deadline.expired(elapsed, stage)) {
+              timedOut = true;
+              failureReason = `new agent did not become healthy within ${Math.floor(elapsed)} seconds (stage: ${stage ?? "unknown"})`;
+              terminate();
+            }
+          }
+          return;
+        }
         if (!verifying && transaction?.phase === "rolled_back" && health.version === transaction.previousVersion) {
           await writeUpdateTransaction(dataDir, { ...transaction, rollbackVerifiedAt: new Date().toISOString() });
         }
-        healthy = true;
-        if (timeout) clearTimeout(timeout);
         if (verifying && transaction) await writeUpdateTransaction(dataDir, { ...transaction, phase: "succeeded", verifiedAt: new Date().toISOString() });
-      })().catch(() => undefined).finally(() => { checking = false; });
+        healthy = true;
+      })().catch(() => undefined).finally(() => { checking = undefined; });
     }, 1_000);
     const code = await new Promise<number | null>((finish) => {
       child.once("error", () => finish(null));
       child.once("exit", (exitCode) => finish(exitCode));
     });
+    exited = true;
     clearInterval(healthCheck);
-    if (timeout) clearTimeout(timeout);
+    // Finish an in-flight transaction write before deciding whether to restore.
+    await checking;
     signal.removeEventListener("abort", terminate);
     await unlink(healthPath).catch(() => undefined);
     if (signal.aborted) return;
@@ -254,7 +273,7 @@ async function superviseOwnedAgent(dataDir: string, signal: AbortSignal): Promis
       // A surviving worker owns the directory; never roll its profile back
       // because a competing wrapper failed to acquire the worker lease.
       if (await hasLiveRuntimeOwner(dataDir)) return;
-      await restoreUpdateTransaction(dataDir, transaction, timedOut ? "new agent did not become healthy within 90 seconds" : `new agent exited before health confirmation (${code ?? "spawn error"})`);
+      await restoreUpdateTransaction(dataDir, transaction, timedOut ? failureReason : `new agent exited before health confirmation (${code ?? "spawn error"})`);
     }
     if (!shouldRestartWorker(code, rolledBack)) return;
     if (code !== 75) await new Promise<void>((finish) => { const timer = setTimeout(finish, 5_000); signal.addEventListener("abort", () => { clearTimeout(timer); finish(); }, { once: true }); });

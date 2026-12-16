@@ -20,8 +20,12 @@ services:
       AGENTFLEET_RELEASE_MANIFEST_URL: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN in .env}/downloads/manifest.json
       RUNTIME_RELEASE_DIR: /app/runtime-releases
       AUTH_MODE: email
+      APPLE_WEB_CLIENT_ID: ${APPLE_WEB_CLIENT_ID:-}
+      APPLE_WEB_REDIRECT_URI: ${APPLE_WEB_REDIRECT_URI:-}
+      ACCOUNT_DELETION_REQUESTS_ENABLED: ${ACCOUNT_DELETION_REQUESTS_ENABLED:-false}
       DJANGO_AUTH_URL: http://identity:8000
-      # Only Django needs the email-provider key and signing secret.
+      # These credentials belong only to the identity service.
+      APPLE_PRIVATE_KEY: ""
       RESEND_API_KEY: ""
       DJANGO_SECRET_KEY: ""
       DJANGO_DATABASE_URL: ""
@@ -53,6 +57,12 @@ services:
       DJANGO_AUTH_SERVICE_TOKEN: ${DJANGO_AUTH_SERVICE_TOKEN:?Set DJANGO_AUTH_SERVICE_TOKEN in .env}
       DJANGO_DATABASE_PATH: /data/identity.sqlite
       DJANGO_DATABASE_URL: ${DJANGO_DATABASE_URL:-}
+      APPLE_CLIENT_IDS: ${APPLE_CLIENT_IDS:-}
+      APPLE_WEB_CLIENT_ID: ${APPLE_WEB_CLIENT_ID:-}
+      APPLE_WEB_REDIRECT_URI: ${APPLE_WEB_REDIRECT_URI:-}
+      APPLE_TEAM_ID: ${APPLE_TEAM_ID:-}
+      APPLE_KEY_ID: ${APPLE_KEY_ID:-}
+      APPLE_PRIVATE_KEY: ${APPLE_PRIVATE_KEY:-}
       RESEND_API_KEY: ${RESEND_API_KEY:?Set RESEND_API_KEY in .env}
       RESEND_FROM_EMAIL: ${RESEND_FROM_EMAIL:-}
       RESEND_FROM_NAME: ${RESEND_FROM_NAME:-AgentFleets}

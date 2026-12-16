@@ -140,6 +140,23 @@ test("native activity events show useful status without raw hook commands or aut
   assert.ok(!JSON.stringify(recovery).includes("token secret"));
 });
 
+test("Codex MCP startup notifications carry scoped server state and only the recognized failure reason", async () => {
+  const { codexNotification } = await import("../src/codex-notifications.js");
+  const method = "mcpServer/startupStatus/updated";
+  const params = { threadId: "thread", name: " docs ", status: "failed", error: "handshake timed out; Authorization: Bearer sampleCredential", environmentId: "private" };
+  const event = codexNotification(method, { ...params, failureReason: "reauthenticationRequired" });
+  assert.deepEqual(event, { nativeThreadId: "thread", type: "codex.mcp_status", payload: { serverName: "docs", status: "failed", failureReason: "reauthenticationRequired" } });
+  for (const status of ["starting", "ready", "cancelled"]) {
+    assert.deepEqual(codexNotification(method, { ...params, status, failureReason: "unexpected" })?.payload, { serverName: "docs", status });
+  }
+  assert.deepEqual(codexNotification(method, { ...params, name: "docs\nBearer sampleCredential" })?.payload, { serverName: "docs [REDACTED]", status: "failed", failureCategory: "timeout" });
+  assert.deepEqual(codexNotification(method, { ...params, error: "unspecified native error" })?.payload, { serverName: "docs", status: "failed", failureCategory: "other" });
+  assert.deepEqual(codexNotification(method, { ...params, error: null })?.payload, { serverName: "docs", status: "failed" });
+  assert.equal(codexNotification(method, { ...params, threadId: null }), null);
+  assert.equal(codexNotification(method, { ...params, status: "verbose unknown" }), null);
+  assert.equal(codexNotification(method, { ...params, name: "  " }), null);
+});
+
 test("native turn-start identity grants references before cloud task projection catches up", async () => {
   const { CodexAppServer } = await import("../src/app-server.js");
   const dir = await mkdtemp(join(tmpdir(), "af-reference-start-"));

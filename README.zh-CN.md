@@ -1,3 +1,5 @@
+> [更新说明](CHANGELOG.md) · 连接服务 0.30.242
+
 <p align="center">
   <img src="docs/assets/hero.svg" alt="AgentFleets — 在多台电脑上管理 AI 智能体" width="100%">
 </p>
@@ -10,7 +12,7 @@
 
 <p align="center">
   <a href="README.md">English</a> · 简体中文<br><br>
-  <a href="https://www.agentfleets.cn">打开 AgentFleets</a> · <a href="#快速安装">安装教程</a> · <a href="#特色功能">特色功能</a> · <a href="#自行部署">自行部署</a> · <a href="#常见问题">常见问题</a>
+  <a href="https://agentfleets.cn/workbench">打开 AgentFleets</a> · <a href="#快速安装">安装教程</a> · <a href="#特色功能">特色功能</a> · <a href="#自行部署">自行部署</a> · <a href="#常见问题">常见问题</a>
 </p>
 
 <p align="center"><strong>一个网页工作台，管理多台电脑上的 AI 工作。</strong><br>
@@ -23,7 +25,9 @@
 
 ## 快速安装
 
-可以直接使用 **[免费在线面板](https://www.agentfleets.cn)**，也可以[自行部署面板](#自行部署)。在每台需要执行 AI 任务的电脑上安装主机连接服务即可。打开网页的电脑可以是另一台电脑，也可以换成手机。
+可以直接使用 **[免费在线面板](https://agentfleets.cn/workbench)**，也可以[自行部署面板](#自行部署)。在每台需要执行 AI 任务的电脑上安装主机连接服务即可。打开网页的电脑可以是另一台电脑，也可以换成手机。
+
+Windows 10/11 x64 用户也可以安装 **AgentFleets Desktop**，从开始菜单打开工作台，连接官方或自托管面板。[桌面版 MSI 安装与构建说明](apps/desktop-windows/README.md)
 
 ### 第一步：准备要连接的电脑
 
@@ -91,6 +95,12 @@ agentfleets connect --url https://panel.example.com
 按主机、项目和 AI 工具找到工作。**“正在运行”**用于查看执行中的任务；**“已接管”**用于回到仍由面板控制的会话，查看结果或继续追问。继续的是原来的 Codex 或 Claude Code 会话，无需另起对话重新交代背景。
 
 没有图形桌面的 Linux 服务器也能使用。完成连接后，日常对话管理可以直接在浏览器进行，不必逐台打开 SSH。
+
+### 归档与恢复项目和会话
+
+所有 Agent 的项目和会话均可归档，在「设置 → 归档中心」查看和恢复；归档会暂停关联定时任务，恢复后需手动启用。归档、恢复、永久删除使用六位动态验证码验证，首次操作会引导绑定 Microsoft Authenticator 等验证器。请保存绑定时提供的一次性恢复码。
+
+永久删除只清理面板及对应云端内容，保留主机代码目录和原生会话。归档不延长云端历史保留期限。验证服务使用现有面板 HTTPS，无需额外域名；自行部署时，备份数据库时也应备份数据目录中的 `panel-totp.key`，不要将密钥提交到仓库。
 
 ### 用语音总控派发任务
 

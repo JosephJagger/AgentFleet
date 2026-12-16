@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from "react";
 import {api} from "./api";
+import {watchPreferenceRefresh} from "./preference-refresh";
 export interface ClaudeSettings {model:string;effort?:string;permissionMode?:"default"|"auto"|"acceptEdits"|"dontAsk";mode?:"default"|"plan";}
 export interface ClaudePreferences {settings:ClaudeSettings|null;revision:number;}
 const defaults:ClaudeSettings={model:"host",mode:"default"};
@@ -23,9 +24,10 @@ export function useClaudePreferences(sessionId:string|undefined,sessionSeq?:numb
         revision.current=data.revision;readyRef.current=true;setState({id:sessionId,data,ready:true,error:""});
       }).catch(()=>{if(!controller.signal.aborted&&active.current===sessionId&&!readyRef.current)setState({id:sessionId,data:{settings:null,revision:0},ready:false,error:"会话配置读取失败，请重试。"});}).finally(()=>{pending=false;});
     };
-    fetch();
-    const poll=window.setInterval(()=>{if(sequence.current!==lastSequence||!readyRef.current||Date.now()-lastRead>=30000)fetch();},5000);
-    return()=>{controller.abort();window.clearInterval(poll);};
+    const stop=watchPreferenceRefresh(()=>{
+      if(sequence.current!==lastSequence||!readyRef.current||Date.now()-lastRead>=30000)fetch();
+    });
+    return()=>{controller.abort();stop();};
   },[sessionId,retry]);
   const current=state.id===sessionId?state:undefined;
   async function save(settings:ClaudeSettings){

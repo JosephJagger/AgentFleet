@@ -7,12 +7,12 @@ import { join } from "node:path";
 import type { SQLInputValue } from "node:sqlite";
 import { ControlPlaneDatabase } from "./database-fixture.js";
 import { loadConfig } from "../src/config.js";
-import { RegistryService } from "../src/registry.js";
+import { compactSessionCatalogs, RegistryService } from "../src/registry.js";
 import { UsageService } from "../src/usage.js";
 
 const config = () => loadConfig({ AUTH_MODE: "password", ADMIN_EMAIL: "summary@example.test", ADMIN_PASSWORD: randomUUID(), DATABASE_PATH: ":memory:", PUBLIC_ORIGIN: "http://summary.test", COOKIE_SECURE: "false" });
 
-test("session summaries use an indexed terminal timestamp and preserve event-time ordering across migration", t => {
+test("session summaries use indexed message and terminal timestamps and preserve event-time ordering across migration", t => {
   const directory = mkdtempSync(join(tmpdir(), "session-summary-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, "db.sqlite");
@@ -35,16 +35,20 @@ test("session summaries use an indexed terminal timestamp and preserve event-tim
     VALUES(?,'hash','agent',?,'history','segment-history','m','p',?,1,?,'1',?,?,'suppressed')`);
   db.transaction(() => {
     for (let i = 1; i <= 1_000; i++) insert.run(`event-${i}`, workspaceId, i, "item.output.delta", "2026-10-22T12:00:00.000Z", at);
+    insert.run("message", workspaceId, 1_004, "item.completed", "2026-10-22T13:00:00.000Z", at);
+    insert.run("new-message", workspaceId, 1_005, "item.started", "2026-10-22T14:00:00.000Z", at);
+    insert.run("old-message-replay", workspaceId, 1_006, "item.completed", "2026-10-19T13:00:00.000Z", at);
+    insert.run("metadata", workspaceId, 1_007, "thread.updated", "2026-10-23T13:00:00.000Z", at);
     // A late replay of an older terminal event must not replace the latest time.
     insert.run("completed", workspaceId, 1_001, "turn.completed", "2026-10-20T12:00:00.000Z", at);
     insert.run("interrupted", workspaceId, 1_002, "turn.interrupted", "2026-10-21T12:00:00.000Z", at);
     insert.run("failed-replay", workspaceId, 1_003, "turn.failed", "2026-10-19T12:00:00.000Z", at);
   });
   // Exercise an actual v70 -> v71 upgrade with existing event history.
-  db.sqlite.exec("DROP INDEX durable_events_terminal_time_idx; PRAGMA user_version=70");
+  db.sqlite.exec("DROP INDEX durable_events_terminal_time_idx; DROP INDEX durable_events_message_time_idx; PRAGMA user_version=70");
   db.close();
   db = new ControlPlaneDatabase(path);
-  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 73);
+  assert.equal(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version, 76);
   const originalGet = db.get.bind(db);
   let summarySql = "";
   t.mock.method(db, "get", (sql: string, ...values: SQLInputValue[]) => {
@@ -54,9 +58,14 @@ test("session summaries use an indexed terminal timestamp and preserve event-tim
   const registry = new RegistryService(db, settings);
   assert.equal(registry.getSession(principal, "history").lastTurnEndedAt, "2026-10-21T12:00:00.000Z");
   assert.equal(registry.getSession(principal, "empty").lastTurnEndedAt, null);
+  assert.equal(registry.getSession(principal, "history").lastMessageAt, "2026-10-22T14:00:00.000Z");
+  assert.equal(registry.getSession(principal, "empty").lastMessageAt, null);
+  db.run("UPDATE logical_sessions SET updated_at=? WHERE logical_session_id='history'", "2026-11-08T00:00:00.000Z");
+  assert.equal(registry.getSession(principal, "history").lastMessageAt, "2026-10-22T14:00:00.000Z");
   const plan = db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${summarySql}`, "history", workspaceId);
   assert.ok(plan.some(row => row.detail.includes("durable_events_terminal_time_idx")), JSON.stringify(plan));
-  assert.equal(db.get<{ total: number }>("SELECT count(*) AS total FROM durable_events")?.total, 1_003);
+  assert.ok(plan.some(row => row.detail.includes("durable_events_message_time_idx")), JSON.stringify(plan));
+  assert.equal(db.get<{ total: number }>("SELECT count(*) AS total FROM durable_events")?.total, 1_007);
   db.run("DELETE FROM durable_events WHERE event_id='interrupted'");
   assert.equal(registry.getSession(principal, "history").lastTurnEndedAt, "2026-10-20T12:00:00.000Z");
   assert.throws(() => registry.getSession({ ...principal, workspaceId: "other-workspace" }, "history"), /not found/);
@@ -79,8 +88,13 @@ test("summary pages match individual reads across batches, project conflicts, us
         VALUES(?,?,'m',?,?,1,?,'live',?,?,?)`,id,owner.workspaceId,project,id,i===0?"running":"idle",i===0?"turn":null,at,at);
       db.run("INSERT INTO execution_segments(execution_segment_id,logical_session_id,machine_id,project_id,native_thread_id,created_at) VALUES(?,?,'m',?,?,?)","e"+id,id,project,"native-"+id,at);
     }
+    db.run(`INSERT INTO durable_events(event_id,payload_hash,source_kind,workspace_id,logical_session_id,execution_segment_id,machine_id,project_id,session_seq,projection_epoch,type,schema_version,occurred_at,received_at,payload_state)
+      VALUES('message','hash','agent',?,'s01','es01','m','p1',1,1,'item.completed','1',?,?,'suppressed')`, owner.workspaceId, "2026-11-08T12:00:00.000Z", at);
     for (const [id,expires] of [["s03",future],["s05","2000-01-01T00:00:00.000Z"]]) db.run(`INSERT INTO control_leases(control_lease_id,logical_session_id,holder_client_session_id,version,state,acquired_at,renewed_at,expires_at)
       VALUES(?,?,'browser',1,'active',?,?,?)`,"lease-"+id,id!,at,at,expires!);
+    db.run("UPDATE machines SET codex_catalog_json=? WHERE machine_id='m'",JSON.stringify({
+      models:[], modes:["plan"], plugins:[{pluginId:"notes", pluginName:"Notes"}], fetchedAt:at,
+    }));
     const usage = new UsageService(db);
     usage.quota("m",{observedAt:at,windows:[{bucket:"codex",window:"secondary",usedPercent:10,windowMinutes:10080,resetsAt:Math.floor(Date.now()/1000)+86400}]});
     const total={inputTokens:10,outputTokens:5,cachedInputTokens:2,reasoningOutputTokens:0,totalTokens:15};
@@ -89,8 +103,18 @@ test("summary pages match individual reads across batches, project conflicts, us
   const registry = new RegistryService(db,settings), page = registry.listSessionsPage(principal,{limit:40});
   assert.equal(page.total,40); assert.equal(page.items.length,40);
   assert.deepEqual(page.items,page.items.map(row => registry.getSession(principal,row.logicalSessionId)));
+  const packed = compactSessionCatalogs(page.items);
+  assert.equal(packed.sessionCatalogs.length,1);
+  assert.deepEqual(packed.items.map(row => {
+    const {catalogIndex,...rest} = row as typeof row & {catalogIndex:number};
+    return {...rest,...packed.sessionCatalogs[catalogIndex]};
+  }),page.items);
+
   const rows = new Map(page.items.map(row => [row.logicalSessionId,row]));
   assert.equal(rows.get("s01")!.weeklyTokens,15);
+  assert.equal(rows.get("s01")!.lastMessageAt,"2026-11-08T12:00:00.000Z");
+  assert.equal(rows.get("s00")!.lastMessageAt,null);
+  if (db.backend === "postgresql") assert.ok(db.get("SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname='durable_events_message_time_idx'"));
   assert.equal(rows.get("s01")!.actions.start.allowed,true);
   assert.equal(rows.get("s02")!.actions.start.reasonCode,"PROJECT_TURN_RESERVED");
   assert.equal(rows.get("s03")!.controlLease?.isMine,true);

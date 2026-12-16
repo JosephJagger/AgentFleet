@@ -4,7 +4,9 @@ import { t, systemText } from "../i18n";
 import type { FleetSession, CommandReceipt } from "../lib/types";
 import { useCodexOperation } from "./useCodexOperation";
 
-export function WorkspaceTerminal(props: { session: FleetSession; commands: CommandReceipt[]; onChanged: () => void }) {
+const diffCommand = "git --no-pager diff --no-color --no-ext-diff --no-textconv HEAD --";
+
+export function WorkspaceTerminal(props: { session: FleetSession; commands: CommandReceipt[]; onChanged: () => void; diffPreset?: number }) {
   const op = useCodexOperation(props);
   const [command, setCommand] = useState("git status --short");
   const [cols, setCols] = useState(80);
@@ -17,7 +19,14 @@ export function WorkspaceTerminal(props: { session: FleetSession; commands: Comm
   const [error, setError] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const applied = useRef<string | undefined>(undefined);
+  const appliedPreset = useRef<number | undefined>(undefined);
   const running = ["starting", "running"].includes(state);
+  useEffect(() => {
+    if (props.diffPreset === undefined || appliedPreset.current === props.diffPreset || running || op.pending) return;
+    appliedPreset.current = props.diffPreset;
+    setCommand(diffCommand);
+    setConfirmed(false);
+  }, [props.diffPreset, running, op.pending]);
   useEffect(() => {
     if (!op.result || !op.id || op.id === applied.current) return; applied.current = op.id;
     const result = op.result;

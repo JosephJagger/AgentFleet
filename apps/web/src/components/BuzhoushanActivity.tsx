@@ -1,22 +1,27 @@
 import { isConversationEvent } from "../lib/buzhoushan-events";
-import { timelineItems } from "../lib/timeline-items";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createTimelineProjection, timelineItems } from "../lib/timeline-items";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, Terminal, RotateCcw } from "lucide-react";
 import { useSessionProgress } from "./RuntimeProgress";
 import type { SessionDetail, SessionProgress } from "../lib/types";
-import { locale, t } from "../i18n";
+import { locale, t, useLocale } from "../i18n";
 
 type ActivityItem = SessionProgress["items"][number];
 const HEIGHT_KEY = "agentfleet.buzhoushan.dock-height";
 const clamp = (n: number) => Math.max(130, Math.min(360, window.innerHeight * .36, n));
 
-export function workbenchItems(detail: SessionDetail, progress?: SessionProgress): ActivityItem[] {
+export function useActivityProjection(sessionId?: string) {
+  const language = useLocale();
+  return useMemo(() => createTimelineProjection(timelineItems), [sessionId, language]);
+}
+
+export function workbenchItems(detail: SessionDetail, progress?: SessionProgress, project = timelineItems): ActivityItem[] {
   const matching = progress?.sessionId === detail.session.id && (!detail.session.activeTurnId || progress.nativeTurnId === detail.session.activeTurnId) ? progress : undefined;
   if (matching?.contentAvailable === false) return [];
   const turn = detail.session.activeTurnId || matching?.nativeTurnId || [...detail.events].reverse().find(event=>event.nativeTurnId)?.nativeTurnId;
   const hidden = new Set(detail.events.filter(event=>event.payloadState === "deleted" || event.payloadState === "suppressed").map(event=>event.nativeItemId || event.id));
   const items = new Map<string,ActivityItem>();
-  for (const event of timelineItems(detail.events)) {
+  for (const event of project(detail.events)) {
     const id = event.nativeItemId || event.id;
     if (hidden.has(id) || (turn && event.nativeTurnId && event.nativeTurnId !== turn) || isConversationEvent(event) || event.itemType === "fileChange" || event.diff || event.fileChanges?.length) continue;
     const previous=items.get(id);
@@ -38,13 +43,15 @@ export function workbenchItems(detail: SessionDetail, progress?: SessionProgress
 
 export function BuzhoushanActivity({detail, conversation}: {detail: SessionDetail; conversation?: ReactNode}) {
   const active = Boolean(detail.session.activeTurnId) || detail.session.state.currentTurn === "in_progress" || detail.session.state.unknownFreeze;
-  const {progress, unavailable} = useSessionProgress(detail.session.id, active && detail.session.provider !== "claude", detail.progress, true);
+  const [collapsed,setCollapsed] = useState(true);
+  const live = active && detail.session.provider !== "claude";
+  const {progress, unavailable} = useSessionProgress(detail.session.id, live, detail.progress, live || !collapsed);
   const scoped = progress && (!detail.session.activeTurnId || progress.nativeTurnId === detail.session.activeTurnId) ? progress : undefined;
-  const items = workbenchItems(detail, scoped);
+  const project = useActivityProjection(detail.session.id);
+  const items = workbenchItems(detail, scoped, project);
   const [tab,setTab] = useState<"commandExecution"|"conversation">("commandExecution");
   const [following,setFollowing] = useState(true);
   const [selected,setSelected] = useState<string>();
-  const [collapsed,setCollapsed] = useState(true);
   const [height,setHeight] = useState(() => {try { const n=Number(localStorage.getItem(HEIGHT_KEY));return clamp(n>0?n:220); } catch {return clamp(220);} });
   const output = useRef<HTMLPreElement>(null);
   const drag = useRef<{y:number;height:number} | undefined>(undefined);
@@ -57,7 +64,7 @@ export function BuzhoushanActivity({detail, conversation}: {detail: SessionDetai
   useEffect(()=>{const resize=()=>setHeight(h=>clamp(h));window.addEventListener("resize",resize);return()=>window.removeEventListener("resize",resize);},[]);
   useEffect(()=>{try{localStorage.setItem(HEIGHT_KEY,String(height));}catch{/* Local preference is optional. */}},[height]);
   const reset=()=>{setHeight(clamp(220));setFollowing(true);setTab("commandExecution");};
-  const stateLabel=(value:string)=>({completed:t("已完成"),failed:t("失败"),declined:t("已拒绝"),running:t("执行中"),in_progress:t("执行中")}[value] || t("状态待确认"));
+  const stateLabel=(value:string)=>({completed:t("已完成"),failed:t("失败"),declined:t("已拒绝"),interrupted:t("已停止"),running:t("执行中"),inProgress:t("执行中"),in_progress:t("执行中")}[value] || t("状态待确认"));
   return <section className={`buzhou-dock${collapsed?" buzhou-dock--collapsed":""}`} aria-label={t("代码活动")} style={{height:collapsed?38:height}}>
     {!collapsed && <div className="buzhou-resizer" role="separator" aria-label={t("调整代码活动高度")} aria-orientation="horizontal" aria-valuemin={130} aria-valuemax={Math.floor(Math.min(360,window.innerHeight*.36))} aria-valuenow={Math.round(height)} tabIndex={0}
       onPointerDown={event=>{if(event.button!==0)return;drag.current={y:event.clientY,height};event.currentTarget.setPointerCapture(event.pointerId);}}

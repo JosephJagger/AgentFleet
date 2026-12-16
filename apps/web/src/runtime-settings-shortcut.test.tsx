@@ -127,3 +127,29 @@ it("an unknown native mode is not shown as confirmed execution",()=>{
  render(<RuntimeModeSelect sessionId="s" running={false} summary={{sessionId:"s",loaded:true,changed:false,mode:"default"}} onSaved={()=>{}}/>);
  expect((screen.getByRole("combobox",{name:"切换协作模式"}) as HTMLSelectElement).value).toBe("default");
 });
+
+it("shows Fast alongside execution mode from the bound turn receipt",()=>{
+ render(<RuntimeSettingsShortcut sessionId="s" activeTurnId="turn" running summary={{sessionId:"s",loaded:true,changed:false,settings:{model:"model",effort:"ultra",serviceTier:"priority"}}} observed={{accepted:{nativeTurnId:"turn",acceptedAt:"2026-11-10T00:00:00Z",model:"model",effort:"ultra",serviceTier:"priority",mode:"default"}}} onOpen={()=>{}}/>);
+ expect(screen.getByText("model · ultra · Fast · 普通执行")).toBeTruthy();expect(screen.queryByText("后续任务")).toBeNull();
+});
+it("tier-only changes distinguish the current task from the next task, including reset to default",()=>{
+ const props={sessionId:"s",activeTurnId:"turn",running:true,summary:{sessionId:"s",loaded:true,changed:false,settings:{model:"model",effort:"high",serviceTier:"priority"}},observed:{accepted:{nativeTurnId:"turn",acceptedAt:"2026-11-10T00:00:00Z",model:"model",effort:"high",serviceTier:"flex",mode:"plan" as const}},onOpen:()=>{}};
+ const view=render(<RuntimeSettingsShortcut {...props}/>);
+ expect(screen.getByText("model · high · Flex · 计划模式")).toBeTruthy();expect(screen.getByText("继承 · model · high · Fast")).toBeTruthy();expect(screen.getByText("后续任务")).toBeTruthy();
+ view.rerender(<RuntimeSettingsShortcut {...props} observed={{accepted:{...props.observed.accepted,serviceTier:null}}}/>);
+ expect(screen.getByText("model · high · 默认服务档位 · 计划模式")).toBeTruthy();
+});
+it("saved Fast does not claim the current turn used Fast when its receipt is missing",()=>{
+ render(<RuntimeSettingsShortcut sessionId="s" activeTurnId="new" running summary={{sessionId:"s",loaded:true,changed:false,settings:{model:"model",serviceTier:"priority"}}} observed={{accepted:{nativeTurnId:"old",acceptedAt:"2026-11-10T00:00:00Z",model:"model",serviceTier:"priority"}}} onOpen={()=>{}}/>);
+ expect(screen.getByText("未确认")).toBeTruthy();expect(screen.getByText("后续任务")).toBeTruthy();expect(screen.getByText("继承 · model · 继承强度 · Fast")).toBeTruthy();
+});
+it("uses bound active tier changes and host catalog labels without changing the next turn",()=>{
+ const summary={sessionId:"s",loaded:true,changed:false,settings:{model:"model",serviceTier:"priority"},serviceTierLabels:[{model:"model",id:"custom",name:"Host tier"}]};
+ render(<RuntimeSettingsShortcut sessionId="s" activeTurnId="turn" running summary={summary} observed={{accepted:{nativeTurnId:"turn",acceptedAt:"2026-11-10T00:00:00Z",model:"model",serviceTier:"priority"},active:{nativeTurnId:"turn",changedAt:"2026-11-10T00:01:00Z",serviceTier:"custom"}}} onOpen={()=>{}}/>);
+ expect(screen.getByText("model · 强度未确认 · Host tier · 模式未确认")).toBeTruthy();expect(screen.getByText("继承 · model · 继承强度 · Fast")).toBeTruthy();
+});
+it("saved service-tier catalog labels reach the idle status bar",async()=>{
+ vi.mocked(api.codexPreferences).mockResolvedValue({...fixture,desired:{model:"example-model",effort:"low",serviceTier:"custom"},catalog:{...fixture.catalog!,models:[{...fixture.catalog!.models[0]!,serviceTiers:[{id:"custom",name:"Host tier"}]}]}});
+ function Harness(){const [summary,setSummary]=useState<RuntimeSummary>();return <><CodexSettingsPanel sessionId="s" onSummary={setSummary}/><RuntimeSettingsShortcut sessionId="s" summary={summary} running={false} onOpen={()=>{}}/></>;}
+ render(<Harness/>);expect(await screen.findByText("继承 · example-model · low · Host tier")).toBeTruthy();
+});

@@ -189,6 +189,15 @@ test("busy Agent preparation leaves command admission open", async t => {
     canUpdate:()=>false,onStaged:()=>assert.fail("busy"),logger:{info(){},warn(){}},
     fetchImpl:async input=>new Response(String(input).endsWith("manifest.json")?JSON.stringify({schemaVersion:1,version:"1.1.0"}):"#!/bin/sh\n"),
     prepareUpdate:async()=>{prepared++;},stageUpdate:async()=>assert.fail("busy")});
+  const now = new Date().toISOString();
+  await store.update(state => {
+    state.commandJournal.old = { commandId: "old", commandType: "turn.start", canonicalAttemptId: "attempt",
+      state: "unknown", envelopeHash: "hash", receivedAt: now, updatedAt: now };
+  });
+  await assert.rejects(updater.checkNow(), { code: "UPDATE_RECOVERY_REQUIRED" });
+  await store.update(state => {
+    state.recoveryDisposals = { old: { logicalSessionId: "session", executionSegmentId: "segment", contentEpoch: 1, recoveredAt: now } };
+  });
   assert.equal(await updater.checkNow(),"busy"); assert.equal(prepared,1);
   assert.equal(store.snapshot().maintenanceDrain, undefined);
 });

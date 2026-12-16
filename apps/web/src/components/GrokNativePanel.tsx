@@ -1,4 +1,4 @@
-import {useEffect,useState} from 'react';
+import {useState} from 'react';
 import {api} from '../lib/api';
 import type {FleetSession,CommandReceipt} from '../lib/types';
 import {grokOperations,type GrokOperation} from '../lib/grok-operations';
@@ -32,13 +32,12 @@ export function GrokNativePanel({session,commands,supported,onChanged,onCompose}
  const receipt=submitted?commands.find(c=>c.id===submitted):commands.find(c=>c.type==='grok.manage'&&c.grokResult?.operation===operation),result=receipt?.grokResult;
  const pending=commands.some(c=>c.type==='grok.manage'&&['accepted','dispatching','unknown'].includes(c.state));
  const spec=grokOperations[operation],hasNative=Boolean(session.nativeThreadId);
- useEffect(()=>{if(!submitted||!pending)return;const timer=window.setInterval(onChanged,3000);return()=>window.clearInterval(timer);},[submitted,pending,onChanged]);
  async function run(){
   if(busy||pending||!supported||!hasNative||spec.write&&!confirmed)return;
   setBusy(true);setNotice('');
   const values=Object.fromEntries(spec.fields.map(k=>[k,k==='targetPromptIndex'||k==='offset'?Number(args[k]??0):k==='mode'?(args[k]??'conversation_only'):args[k]]));
   try{
-   const response=await api.command(session.id,{type:'grok.manage',clientMutationId:crypto.randomUUID(),payload:{operation,arguments:values,...(spec.write?{confirmed:true}:{})},precondition:{nativeThreadId:session.nativeThreadId,executionSegmentId:session.executionSegmentId,threadControlVersion:session.threadControlVersion,expectedActiveTurnId:session.activeTurnId??null,projectLeaseVersion:session.projectLeaseVersion}});
+   const response=operation === "session.rename" ? await api.renameSession(session, String(values.title ?? "")) : await api.command(session.id,{type:'grok.manage',clientMutationId:crypto.randomUUID(),payload:{operation,arguments:values,...(spec.write?{confirmed:true}:{})},precondition:{nativeThreadId:session.nativeThreadId,executionSegmentId:session.executionSegmentId,threadControlVersion:session.threadControlVersion,expectedActiveTurnId:session.activeTurnId??null,projectLeaseVersion:session.projectLeaseVersion}});
    setSubmitted(response.command.id);setNotice(t('请求已提交，正在等待宿主机回执。'));setConfirmed(false);onChanged();
   }catch(e){setNotice(e instanceof Error?e.message:t('操作失败'));}finally{setBusy(false);}
  }

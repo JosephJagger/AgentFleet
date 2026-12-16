@@ -1,10 +1,11 @@
+import { uploadFile, removeUploadedFile } from "./file-transfer";
 import { t } from "../i18n";
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 
 export const MAX_ATTACHMENT_FILES = 32;
-export const MAX_ATTACHMENT_FILE_BYTES = 4 * 1024 * 1024;
-export const MAX_ATTACHMENT_TOTAL_BYTES = 8 * 1024 * 1024;
-export interface FileAttachment { id: string; name: string; relativePath: string; mimeType: string; size: number; data: string }
+export const MAX_ATTACHMENT_FILE_BYTES = 50 * 1024 * 1024;
+export const MAX_ATTACHMENT_TOTAL_BYTES = 200 * 1024 * 1024;
+export interface FileAttachment { id: string; name: string; relativePath: string; mimeType: string; size: number; uploadId?: string; progress: number; state: "uploading" | "ready" | "error"; error?: string }
 
 export const ATTACHMENT_ACCEPT = ".pdf,.xlsx,.txt,.md,.markdown,.mdx,.rst,.adoc,.csv,.tsv,.json,.jsonl,.ndjson,.yaml,.yml,.toml,.xml,.html,.htm,.css,.scss,.sass,.less,.svg,.js,.jsx,.mjs,.cjs,.ts,.tsx,.mts,.cts,.py,.pyi,.rb,.php,.java,.kt,.kts,.go,.rs,.c,.h,.cc,.cpp,.cxx,.hpp,.cs,.swift,.scala,.sh,.bash,.zsh,.fish,.ps1,.bat,.cmd,.sql,.graphql,.gql,.proto,.tf,.tfvars,.hcl,.ini,.cfg,.conf,.env,.properties,.gradle,.cmake,.lock,.gitignore,.dockerignore,.editorconfig,.npmrc,.nvmrc";
 const EXTENSIONS = new Set(ATTACHMENT_ACCEPT.split(",").map(value => value.slice(1)));
@@ -59,44 +60,141 @@ export function validateAttachmentBytes(bytes: Uint8Array, name: string): void {
   catch { throw new Error(t("文件不是可读取的 UTF-8 文本：{0}", name)); }
 }
 
-function base64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error(t("文件读取失败，请重新选择")));
-    reader.onload = () => {
-      const value = String(reader.result ?? "");
-      const comma = value.indexOf(",");
-      if (comma < 0) reject(new Error(t("文件读取失败，请重新选择"))); else resolve(value.slice(comma + 1));
-    };
-    reader.readAsDataURL(file);
-  });
+type Snapshot = { files: FileAttachment[]; error: string };
+const empty: Snapshot = { files: [], error: "" };
+
+// Owned by one authenticated App. Only metadata survives successful uploads.
+// Switching inspectors must not cancel queued files or start a second uploader.
+export function createFileDraftStore() {
+  const sessions = new Map<string, ReturnType<typeof createDraft>>();
+  let tail = Promise.resolve();
+  function enqueue(work: () => Promise<void>) {
+    const next = tail.then(work);
+    tail = next.catch(() => {});
+    return next;
+  }
+  function retainedBytes() {
+    let total = 0;
+    for (const draft of sessions.values()) total += draft.retainedBytes();
+    return total;
+  }
+  function discard(session: string) {
+    sessions.get(session)?.clear();
+    sessions.delete(session);
+  }
+  return {
+    discard,
+    reset() { for (const session of sessions.keys()) discard(session); },
+    get(session: string) {
+      const existing = sessions.get(session);
+      if (existing) return existing;
+      const draft = createDraft(session, enqueue, retainedBytes, occupied => {
+        if (occupied) sessions.set(session, draft);
+        else if (sessions.get(session) === draft) sessions.delete(session);
+      });
+      return draft;
+    },
+  };
 }
 
-export function useFileDraft(session?: string) {
-  const [files, setFiles] = useState<FileAttachment[]>([]);
-  const [processing, setProcessing] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => { setFiles([]); setProcessing(false); setError(""); }, [session]);
-  async function add(selected: File[]) {
-    if (!selected.length) return;
-    setError("");
-    if (files.length + selected.length > MAX_ATTACHMENT_FILES) { setError(t("一次最多添加 32 个文件")); return; }
-    if (selected.some(file => file.size <= 0 || file.size > MAX_ATTACHMENT_FILE_BYTES)) { setError(t("单个文件必须小于 4 MB，且不能为空")); return; }
-    if (files.reduce((sum, file) => sum + file.size, 0) + selected.reduce((sum, file) => sum + file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES) { setError(t("文件总大小不能超过 8 MB")); return; }
-    const paths = new Set(files.map(file => file.relativePath));
-    const prepared: FileAttachment[] = [];
-    setProcessing(true);
+function createDraft(session: string, enqueue: (task: () => Promise<void>) => Promise<void>,
+  retainedBytes: () => number, retain: (occupied: boolean) => void) {
+  let snapshot = empty;
+  const listeners = new Set<() => void>();
+  const originals = new Map<string, File>();
+  const controllers = new Map<string, AbortController>();
+  const publish = (next: Snapshot) => {
+    snapshot = next;
+    retain(next.files.length > 0);
+    listeners.forEach(listener => listener());
+  };
+  const setError = (error: string) => publish({ ...snapshot, error });
+  const update = (fn: (files: FileAttachment[]) => FileAttachment[]) => publish({ ...snapshot, files: fn(snapshot.files) });
+  async function start(id:string) {
+    const file=originals.get(id), draft=snapshot.files.find(f=>f.id===id);
+    if(!file || !draft || !session || controllers.has(id))return;
+    const controller=new AbortController();controllers.set(id,controller);
+    const active=()=>!controller.signal.aborted && snapshot.files.some(f=>f.id===id);
+    update(items=>items.map(f=>f.id===id?{...f,state:'uploading',error:undefined}:f));setError("");
     try {
-      for (const file of selected) {
-        const relativePath = (file.webkitRelativePath || file.name).replaceAll("\\", "/");
-        if (!relativePath || relativePath.split("/").some(part => !part || part === "." || part === "..") || paths.has(relativePath)) throw new Error(t("文件路径重复或无效：{0}", relativePath || file.name));
-        paths.add(relativePath);
-        validateAttachmentBytes(new Uint8Array(await file.arrayBuffer()), file.name);
-        prepared.push({ id: crypto.randomUUID(), name: file.name, relativePath, mimeType: file.type.slice(0, 200), size: file.size, data: await base64(file) });
+      const bytes=await file.arrayBuffer();
+      if(!active())return;
+      validateAttachmentBytes(new Uint8Array(bytes),file.name);
+      const digest=await crypto.subtle.digest('SHA-256',bytes);
+      if(!active())return;
+      const sha256=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+      const complete = await uploadFile(session,file,{name:draft.name,relativePath:draft.relativePath,mimeType:draft.mimeType,size:file.size,sha256},controller.signal,status=>{
+        if(active())update(items=>items.map(f=>f.id===id?{...f,uploadId:status.id,progress:Math.floor(status.received/file.size*100),state:'uploading'}:f));
+      });
+      if (active()) {
+        originals.delete(id);
+        update(items => items.map(f => f.id === id ? { ...f, uploadId: complete.id, progress: 100, state: "ready" } : f));
       }
-      setFiles(current => [...current, ...prepared]);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : t("文件读取失败，请重新选择")); }
-    finally { setProcessing(false); }
+    } catch(reason) {
+      if(active()) {
+        const message=reason instanceof Error && reason.message==='FILE_OFFLINE'?t("网络已断开，连接后可重试上传"):reason instanceof Error?reason.message:t("附件上传失败，请重试");
+        update(items=>items.map(f=>f.id===id?{...f,state:'error',error:message}:f));
+      }
+    } finally {if(controllers.get(id)===controller)controllers.delete(id);}
   }
-  return { files, processing, error, add, remove: (id: string) => setFiles(current => current.filter(file => file.id !== id)), clear: () => setFiles([]) };
+  async function add(selected:File[]) {
+    if(!selected.length || !session)return;
+    setError("");
+    if(snapshot.files.length+selected.length>MAX_ATTACHMENT_FILES){setError(t("一次最多添加 32 个文件"));return;}
+    if(selected.some(f=>f.size<=0 || f.size>MAX_ATTACHMENT_FILE_BYTES)){setError(t("单个文件不能超过 50 MiB，且不能为空"));return;}
+    if(Math.max(retainedBytes(), snapshot.files.reduce((sum,f)=>sum+f.size,0))+selected.reduce((sum,f)=>sum+f.size,0)>MAX_ATTACHMENT_TOTAL_BYTES){setError(t("文件总大小不能超过 200 MiB"));return;}
+    const paths=new Set(snapshot.files.map(f=>f.relativePath));const drafts:FileAttachment[]=[];
+    try {
+      for(const file of selected) {
+        const relativePath=(file.webkitRelativePath||file.name).replaceAll("\\","/");
+        if(!relativePath || relativePath.split('/').some(p=>!p || p==='.' || p==='..') || paths.has(relativePath))throw new Error(t("文件路径重复或无效：{0}",relativePath||file.name));
+        paths.add(relativePath);
+        const id=crypto.randomUUID();drafts.push({id,name:file.name,relativePath,mimeType:file.type.slice(0,200),size:file.size,progress:0,state:'uploading'});
+      }
+      drafts.forEach((draft,index)=>originals.set(draft.id,selected[index]!));
+      update(items=>[...items,...drafts]);
+      // Serial files keep peak memory and bandwidth bounded on mobile devices.
+      await enqueue(async () => { for (const draft of drafts) await start(draft.id); });
+    } catch(reason){setError(reason instanceof Error?reason.message:t("附件上传失败，请重试"));}
+  }
+  function remove(id:string) {
+    const draft=snapshot.files.find(f=>f.id===id);
+    controllers.get(id)?.abort();controllers.delete(id);originals.delete(id);
+    update(items=>items.filter(f=>f.id!==id));
+    if(session && draft?.uploadId)void removeUploadedFile(session,draft.uploadId).catch(()=>undefined);
+  }
+  function clear() {
+    controllers.forEach(c => c.abort());
+    controllers.clear();
+    originals.clear();
+    publish(empty);
+  }
+  function retry(id: string) {
+    if (!snapshot.files.some(f => f.id === id && f.state === "error")) return;
+    update(items => items.map(f => f.id === id ? { ...f, state: "uploading", error: undefined } : f));
+    return enqueue(() => start(id));
+  }
+  return {
+    snapshot: () => snapshot,
+    retainedBytes: () => Array.from(originals.values()).reduce((sum, file) => sum + file.size, 0),
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    add, remove, clear, retry,
+  };
+}
+
+export const FileDraftContext = createContext<ReturnType<typeof createFileDraftStore> | null>(null);
+
+export function useFileDraft(session?: string) {
+  const shared = useContext(FileDraftContext);
+  const store = useMemo(() => shared ?? createFileDraftStore(), [shared]);
+  useEffect(() => () => { if (!shared) store.reset(); }, [shared, store]);
+  const draft = useMemo(() => store.get(session ?? ""), [store, session]);
+  const { files, error } = useSyncExternalStore(draft.subscribe, draft.snapshot);
+  return {
+    files, error, processing: files.some(f => f.state === "uploading"), blocked: files.some(f => f.state !== "ready"),
+    add: draft.add, remove: draft.remove, clear: draft.clear, retry: draft.retry,
+  };
 }

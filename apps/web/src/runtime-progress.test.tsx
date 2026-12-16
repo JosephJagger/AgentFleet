@@ -38,3 +38,38 @@ it('aborts the old session request and rejects a response for another session',a
   expect(signal.aborted).toBe(true);
   expect(screen.queryByText('checking module 1')).toBeNull();
 });
+
+it('shares one poll per visible session, pauses in background and reconciles once on return', async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  try {
+    vi.mocked(api.sessionProgress).mockResolvedValue(progress);
+    const view = render(<><RuntimeProgress sessionId="session-a" active/><RuntimeProgress sessionId="session-a" active/></>);
+    await act(async () => {});
+    expect(screen.getAllByText('checking module 1')).toHaveLength(2);
+    expect(api.sessionProgress).toHaveBeenCalledTimes(1);
+    visibility.mockReturnValue('hidden');
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    await act(async () => vi.advanceTimersByTimeAsync(30000).then(() => {}));
+    expect(api.sessionProgress).toHaveBeenCalledTimes(1);
+    visibility.mockReturnValue('visible');
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(api.sessionProgress).toHaveBeenCalledTimes(2);
+    view.rerender(<RuntimeProgress sessionId="session-a" active/>);
+    await act(async () => vi.advanceTimersByTimeAsync(2000).then(() => {}));
+    expect(api.sessionProgress).toHaveBeenCalledTimes(3);
+  } finally { visibility.mockRestore(); }
+});
+
+it('uses the existing live summary until the first polling interval', async () => {
+  vi.useFakeTimers();
+  vi.mocked(api.sessionProgress).mockResolvedValue(progress);
+  render(<RuntimeProgress sessionId="session-a" active initial={progress}/>);
+  expect(screen.getByText('checking module 1')).toBeTruthy();
+  expect(api.sessionProgress).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(2000).then(() => {}));
+  expect(api.sessionProgress).toHaveBeenCalledTimes(1);
+});

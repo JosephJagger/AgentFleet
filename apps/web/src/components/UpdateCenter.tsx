@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useVisiblePoll } from "./useVisiblePoll";
+import {NativeAntigravityUpdate} from './NativeAntigravityUpdate';
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import { api } from "../lib/api";
 import type { Dashboard, HostOperation } from "../lib/types";
@@ -25,33 +27,37 @@ export function UpdateCenter({ dashboard }: { dashboard: Dashboard }) {
   const inFlight = useRef(new Set<string>());
   const hosts = dashboard.machines.filter(machine => machine.identity === "paired");
   const hostKey = hosts.map(machine => machine.id).sort().join(",");
+  const refresh = useCallback(async (signal: AbortSignal) => {
+    try {
+      const next = await api.agentReleaseStatus(signal);
+      if (signal.aborted || document.hidden) return;
+      setRelease(next);
+      setError("");
+      const results = await Promise.all(hostKey.split(",").filter(Boolean).map(async id => [id, await api.hostOperations(id, signal)] as const));
+      if (!signal.aborted) setOperations(Object.fromEntries(results));
+    } catch (reason) {
+      if (!signal.aborted) setError(reason instanceof Error ? reason.message : t("读取升级状态失败"));
+    }
+  }, [hostKey]);
+  const refreshChannels = useCallback(async (signal: AbortSignal) => {
+    try {
+      const value = await api.managedReleases(signal);
+      if (!signal.aborted) setChannels(value.channels);
+    } catch { /* Retain the last successful channel list. */ }
+  }, []);
+  useVisiblePoll(true, 10_000, refresh);
+  useVisiblePoll(true, 10_000, refreshChannels);
   useEffect(() => {
+    if (!dashboard.user.platformAdmin) return;
     const controller = new AbortController();
-    let active = false;
-    const refresh = async () => {
-      if (active) return;
-      active = true;
-      try {
-        const next = await api.agentReleaseStatus(controller.signal);
-        if (!controller.signal.aborted) { setRelease(next); setError(""); }
-        const results = await Promise.all(hostKey.split(",").filter(Boolean).map(async id => [id, await api.hostOperations(id, controller.signal)] as const));
-        if (!controller.signal.aborted) setOperations(Object.fromEntries(results));
-      } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : t("读取升级状态失败")); }
-      finally { active = false; }
-    };
-    const refreshChannels=()=>void api.managedReleases(controller.signal).then(value=>{if(!controller.signal.aborted)setChannels(value.channels);}).catch(()=>undefined);
-    refreshChannels();
-    const channelTimer=window.setInterval(refreshChannels,10_000);
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 10_000);
-    if (dashboard.user.platformAdmin) void api.release().then(value => { if (!controller.signal.aborted) setBuild(value.build); }).catch(() => undefined);
-    return () => { controller.abort(); window.clearInterval(timer);window.clearInterval(channelTimer); };
-  }, [hostKey, dashboard.user.platformAdmin]);
+    void api.release().then(value => { if (!controller.signal.aborted) setBuild(value.build); }).catch(() => undefined);
+    return () => controller.abort();
+  }, [dashboard.user.platformAdmin]);
   const codexOffer = (machine: Machine) => {
     const offer = providerUpdateOffer("codex", machine, undefined, machine.codexVersion);
     return offer?.kind === "codex-confirm" ? offer : undefined;
   };
-  const awaiting = dashboard.user.platformAdmin ? hosts.filter(machine => codexOffer(machine)) : [];
+  const awaiting = hosts.filter(machine => codexOffer(machine));
   /** One explicit approval per host and per exact version; the host re-checks that version is still the pending one. */
   async function confirmCodex(targets: Machine[]) {
     if (confirming) return;
@@ -83,7 +89,7 @@ export function UpdateCenter({ dashboard }: { dashboard: Dashboard }) {
     <dl className="update-center__summary">
       <div><dt>{t("网页面板")}</dt><dd>{build || t("由管理员发布")}</dd></div>
       <div><dt>{t("连接服务发布版本")}</dt><dd>{release?.publicVersion || t("等待核验")}</dd></div>
-      {dashboard.user.platformAdmin && <div><dt>{t("本站托管 Codex 目标")}</dt><dd>{dashboard.compatibilityProfile.managedCodexVersion}</dd></div>}
+      {dashboard.compatibilityProfile.managedCodexVersion && <div><dt>{t("本站托管 Codex 目标")}</dt><dd>{dashboard.compatibilityProfile.managedCodexVersion}</dd></div>}
     </dl>
     {error && <p role="alert" className="catalog-error">{systemText(error)}</p>}
     {notice && <p role="status">{notice}</p>}
@@ -98,9 +104,9 @@ export function UpdateCenter({ dashboard }: { dashboard: Dashboard }) {
         const pending = history.some(item => item.type === "agent.update" && ["accepted", "running", "unknown"].includes(item.state));
         const runtime = runtimeRollout(machine, dashboard.compatibilityProfile.managedCodexVersion, dashboard.compatibilityProfile.schemaHash, dashboard.compatibilityProfile.validationStatus === "verified");
         return <article key={machine.id} className="update-center__host">
-          <header><strong>{displayName(machine.name)}</strong><span>{machine.os} · {t(machine.reachability === "live" ? "在线" : "离线")}</span><button type="button" className="button button--quiet" disabled={Boolean(submitting[machine.id]) || pending || machine.reachability !== "live" || !machine.maintenanceCapabilities?.includes("agent.update") || !dashboard.user.platformAdmin} title={dashboard.user.platformAdmin ? undefined : t("仅平台管理员可更新连接服务")} onClick={() => void check(machine.id)}><RefreshCw size={14}/>{pending ? t("等待主机核验") : t("检查并更新")}</button></header>
+          <header><strong>{displayName(machine.name)}</strong><span>{machine.os} · {t(machine.reachability === "live" ? "在线" : "离线")}</span><button type="button" className="button button--quiet" disabled={Boolean(submitting[machine.id]) || pending || machine.reachability !== "live" || !machine.maintenanceCapabilities?.includes("agent.update")} onClick={() => void check(machine.id)}><RefreshCw size={14}/>{pending ? t("等待主机核验") : t("检查并更新")}</button></header>
           <HostUpdateStatus machine={machine} operations={history} release={release} compact/><div className="update-center__components"><details><summary>{t("连接服务")} <strong>{machine.agentVersion}</strong></summary><HostUpdateStatus machine={machine} operations={history} release={release}/></details>
-          <div><p>Codex <strong>{machine.codexVersion || t("尚未上报")}</strong></p>{dashboard.user.platformAdmin && <><small>{runtime.label}</small>{runtime.error && <p className="catalog-error">{systemText(runtime.error)}</p>}{codexOffer(machine) && <button type="button" className="button button--quiet" disabled={confirming} onClick={() => void confirmCodex([machine])}>{t("确认更新到 {0}", codexOffer(machine)!.latest)}</button>}</>}</div>{(["claude","grok"] as const).map(provider=><div key={provider}><p>{provider==="claude"?"Claude Code":"Grok Build"} <strong>{managedVersion(machine,provider)||t("尚未上报")}</strong></p><ManagedHostAction machine={machine} provider={provider} target={channels.find(c=>c.provider===provider)?.target}/></div>)}</div>
+          <div><p>Codex <strong>{machine.codexVersion || t("尚未上报")}</strong></p><small>{runtime.label}</small>{runtime.error && <p className="catalog-error">{systemText(runtime.error)}</p>}{codexOffer(machine) && <button type="button" className="button button--quiet" disabled={confirming} onClick={() => void confirmCodex([machine])}>{t("确认更新到 {0}", codexOffer(machine)!.latest)}</button>}</div>{(["claude","grok"] as const).map(provider=><div key={provider}><p>{provider==="claude"?"Claude Code":"Grok Build"} <strong>{managedVersion(machine,provider)||t("尚未上报")}</strong></p><ManagedHostAction machine={machine} provider={provider} target={channels.find(c=>c.provider===provider)?.target}/></div>)}<div><p>Antigravity <strong>{machine.agentRuntimes?.antigravity?.version||t("尚未上报")}</strong></p><NativeAntigravityUpdate key={machine.id} machine={machine} operations={history}/></div></div>
         </article>;
       })}
       {!hosts.length && <p>{t("添加主机并连接后，可在这里查看更新进度。")}</p>}

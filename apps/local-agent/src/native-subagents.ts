@@ -6,9 +6,17 @@ import { isRecord } from "./util.js";
 export interface NativeSubagent { id: string; title: string; status: string; description?: string; }
 export interface NativeSubagentMessage { id?: string; role: "user" | "assistant"; text: string; status?: string; truncated?: boolean; textOffset?: number; textLength?: number; }
 export interface NativeSubagentsPage { provider: ProviderId; items: NativeSubagent[]; messages?: NativeSubagentMessage[]; childId?: string; nextCursor: string | null; }
-// Native application context is sticky. Clear the retired panel guidance even
-// when a queued request from an older client still carries the legacy flag.
-export const nativeCollaborationContext = (_legacyEnabled?: boolean) => ({ additionalContext: {} });
+// An explicit application context also clears the retired subagent guidance.
+export function nativeCollaborationContext(nativeQuestions = false) {
+  return {
+    additionalContext: nativeQuestions ? {
+      "agentfleet.required-choice": {
+        kind: "application",
+        value: "When a material decision requires the user's choice before proceeding, call the native request_user_input tool and wait for its answer before starting any work that depends on that choice. If the tool is unavailable or yields no answer, ask in your final message and end the turn before starting dependent work. When the user has already given clear direction or authorized you to decide, proceed independently.",
+      },
+    } : {},
+  };
+}
 type Rpc = (method: string, params: Record<string, unknown>) => Promise<unknown>;
 const record = (value: unknown) => { if (!isRecord(value)) throw new AgentError("SUBAGENTS_INVALID", "原生分工数据无效"); return value; };
 

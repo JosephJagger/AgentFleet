@@ -13,6 +13,7 @@ import { loadOrCreateIdentity } from "./identity.js";
 import { pairMachine } from "./pairing.js";
 import { detectSupport } from "./platform.js";
 import { addProject } from "./projects.js";
+import { StartupTrace } from "./startup.js";
 import { RelayConnection } from "./relay.js";
 import { AgentRuntime } from "./runtime.js";
 import {
@@ -287,26 +288,43 @@ async function run(args: ParsedArgs): Promise<void> {
   let runtime: AgentRuntime | undefined;
   let stop: (() => void) | undefined;
   let updateStagedVersion: string | undefined;
+  const startup = new StartupTrace(dataDir);
+  const abort = new AbortController();
+  let relayTask: Promise<void> | undefined;
   try {
+    void startup.record("profile");
     await clearCompletedAgentUpdateDrain(store, AGENT_VERSION);
     await configureRuntimeProfile(dataDir);
     const pairing = store.snapshot().pairing;
     if (!pairing) throw new AgentError("NOT_PAIRED", "run 'pair' before starting the agent");
     const url = option(args, "url") ?? pairing.controlPlaneUrl;
-    await repairManagedCodeMode(dataDir, url).catch(() => undefined); // Stay connected read-only when repair fails.
+    void startup.record("identity");
     const identity = await loadOrCreateIdentity(store);
-    const support = await detectSupport(identity.metadata.credentialProtectionLevel);
-    runtime = new AgentRuntime({ store, identity, pairing, support });
-    await runtime.initialize();
     const logger = {
       info: (message: string) => process.stderr.write(`${message}\n`),
       warn: (message: string) => process.stderr.write(`warning: ${message}\n`),
     };
-    const abort = new AbortController();
     stop = () => {
       process.exitCode = workerStopExitCode(process.env.AGENTFLEET_SUPERVISED === "1");
       abort.abort(new AgentError("STOPPED", "agent stopping"));
     };
+    let connected = false;
+    let maintenance!: AgentMaintenance;
+    const relay = new RelayConnection({
+      store, identity, pairing, requestedUrl: url, logger,
+      onMaintenance: (offer) => maintenance.handle(offer),
+      onUpdateHint: revision => updater?.notifyRelease(revision),
+      onReady: () => { connected = true; void startup.record("connected"); void maintenance.replay().catch((error) => logger.warn(publicError(error).message)); },
+    });
+    // Connect before Codex probes or catalog discovery. No hello or command
+    // handlers are enabled until the initial catalog is safe to publish.
+    relayTask = relay.run(abort.signal);
+    void startup.record("environment");
+    await repairManagedCodeMode(dataDir, url).catch(() => undefined);
+    const support = await detectSupport(identity.metadata.credentialProtectionLevel);
+    void startup.record("discovery");
+    runtime = new AgentRuntime({ store, identity, pairing: store.snapshot().pairing ?? pairing, support });
+    await runtime.initialize({ backgroundHistory: true });
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
     const updater = process.env.AGENTFLEET_AUTO_UPDATE === "1"
@@ -321,7 +339,7 @@ async function run(args: ParsedArgs): Promise<void> {
           onError: message => { if (support.codexProfile) { support.codexProfile.agentUpdateState = "failed"; support.codexProfile.agentUpdateError = message; } },
           onRuntimePhase: (phase, version) => { if (support.codexProfile) { support.codexProfile.runtimeUpdateState = phase; support.codexProfile.runtimeUpdateTarget = version; support.codexProfile.runtimeUpdateError = null; } },
           onRuntimeError: message => { if (support.codexProfile) { support.codexProfile.runtimeUpdateState = "failed"; support.codexProfile.runtimeUpdateError = message; } },
-          canUpdate: () => store.canSafelyRestart(),
+          canUpdate: () => store.canSafelyRestart() && !(runtime?.hasActiveNativeWork() ?? false),
           needsRuntimeRepair: () => runtime!.support.checks?.some(check => check.id === "tools" && check.state === "failed") ?? false,
           confirmRuntimeUpgrade: process.env.AGENTFLEET_RUNTIME_UPGRADE !== "auto",
           onStaged: (version) => {
@@ -333,16 +351,10 @@ async function run(args: ParsedArgs): Promise<void> {
           logger,
         })
       : undefined;
-    let connected = false;
-    let maintenance!: AgentMaintenance;
-    const relay = new RelayConnection({
-      runtime, store, identity, pairing, requestedUrl: url, logger,
-      onMaintenance: (offer) => maintenance.handle(offer),
-      onUpdateHint: revision => updater?.notifyRelease(revision),
-      onReady: () => { connected = true; void maintenance.replay().catch((error) => logger.warn(publicError(error).message)); },
-    });
     maintenance = new AgentMaintenance({ store, runtime, ...(updater ? { updater } : {}),
       report: (result) => relay.reportMaintenance(result), signal: abort.signal });
+    void startup.record("connecting");
+    relay.attachRuntime(runtime);
     let healthChecking = false;
     let healthySince = 0;
     let providerUpdatePending = false;
@@ -362,7 +374,9 @@ async function run(args: ParsedArgs): Promise<void> {
         }
         if (transaction?.targetRuntimeVersion && ["staged", "verifying"].includes(transaction.phase) &&
           (!runtime!.isWritable() || runtime!.support.codexVersion !== transaction.targetRuntimeVersion)) return;
+        if (!relay.isReady() || !runtime!.readyForHealthCheck()) return;
         await writeWorkerHealth(dataDir, runtime!.support.codexVersion ?? undefined);
+        void startup.record("healthy");
         if (Date.now() >= nextVersionCleanup) {
           nextVersionCleanup = Date.now() + 300_000;
           if (!providerUpdatePending) {
@@ -388,12 +402,17 @@ async function run(args: ParsedArgs): Promise<void> {
     updater?.start();
     if (!runtime.isWritable()) process.stderr.write(`Agent is read-only: ${runtime.readOnlyReasons().join("; ")}\n`);
     try {
-      await relay.run(abort.signal);
+      await relayTask;
     } finally {
       clearInterval(healthTimer);
       await updater?.stop();
     }
+  } catch (error) {
+    await startup.record("failed");
+    throw error;
   } finally {
+    abort.abort();
+    await relayTask?.catch(() => undefined);
     if (stop) {
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);

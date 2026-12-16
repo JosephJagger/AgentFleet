@@ -1,7 +1,7 @@
 import { displayName } from "../lib/display-name";
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Activity, FileCode2, Terminal, MessageSquare } from 'lucide-react';
-import { api } from '../lib/api';
+import { createProgressPolls } from '../lib/progress-poll';
 import type { SessionProgress } from '../lib/types';
 import { locale, t } from '../i18n';
 
@@ -20,23 +20,28 @@ export function ProgressView({progress,unavailable=false}:{progress:SessionProgr
   </section>;
 }
 
-export function useSessionProgress(sessionId:string, active:boolean, initial?:SessionProgress, activity = false) {
-  const [progress,setProgress]=useState(initial);
-  const [unavailable,setUnavailable]=useState(false);
-  useEffect(()=>{if(!activity || initial?.nativeTurnId)setProgress(initial);},[initial,activity]);
-  useEffect(()=>{
-    if(!active && !activity)return;
-    const controller=new AbortController();let timer:ReturnType<typeof setTimeout>;
-    const poll=async()=>{
-      try {
-        const value=await api.sessionProgress(sessionId,controller.signal,activity);
-        if(!controller.signal.aborted&&value.sessionId===sessionId){setProgress(value);setUnavailable(false);}
-      } catch {if(!controller.signal.aborted)setUnavailable(true);}
-      if(!controller.signal.aborted && active)timer=setTimeout(poll,document.visibilityState==='hidden'&&!activity?10000:2000);
-    };
-    void poll();return ()=>{controller.abort();clearTimeout(timer);};
-  },[sessionId,active,activity]);
-  return {progress:progress?.sessionId===sessionId?progress:undefined,unavailable};
+export const ProgressScope = createContext({ polls: createProgressPolls(), broadcast: false });
+
+export function useSessionProgress(sessionId: string, active: boolean, initial?: SessionProgress, activity = false) {
+  const { polls, broadcast } = useContext(ProgressScope);
+  const [progress, setProgress] = useState(initial);
+  const [unavailable, setUnavailable] = useState(false);
+  const seed = useRef(initial);
+  seed.current = initial;
+  useEffect(() => {
+    if (!activity || initial?.nativeTurnId) setProgress(initial);
+  }, [initial, activity]);
+  useEffect(() => {
+    setUnavailable(false);
+    if (!sessionId || (!active && !activity)) return;
+    const snapshot = seed.current;
+    const seeded = !activity && snapshot?.sessionId === sessionId && snapshot.freshness === "live";
+    return polls(sessionId, activity, active, broadcast, seeded, value => {
+      if (value) setProgress(value);
+      setUnavailable(!value);
+    });
+  }, [sessionId, active, activity, polls, broadcast]);
+  return { progress: progress?.sessionId === sessionId ? progress : undefined, unavailable };
 }
 
 export function RuntimeProgress({sessionId,active,initial}:{sessionId:string;active:boolean;initial?:SessionProgress}) {
@@ -47,7 +52,8 @@ export function RuntimeProgress({sessionId,active,initial}:{sessionId:string;act
     document.addEventListener('pointerdown', close);
     return () => document.removeEventListener('pointerdown', close);
   }, []);
-  if(!active||!progress)return null;
+  if (!active) return null;
+  if (!progress) return <div className="runtime-progress-disclosure runtime-progress-placeholder" aria-hidden="true" />;
   const status = unavailable ? t('进度暂时无法更新') : progress.waitingForApproval ? t('等待你确认') : progress.freshness === 'live' ? t('实时更新') : t('最后已知进度');
   return <details ref={details} className="runtime-progress-disclosure" onKeyDown={event => { if(event.key === 'Escape' && details.current) { details.current.open=false; details.current.querySelector('summary')?.focus(); } }}>
     <summary><Activity size={14} aria-hidden="true"/><span>{t('运行进度')}</span><small>{status}</small></summary>

@@ -1,5 +1,6 @@
 # Dependencies and build products
 node_modules/
+apps/desktop-windows/target/
 dist/
 coverage/
 /release/
@@ -47,3 +48,6 @@ README.local.md
 *.local.md
 *.audit.json
 *.audit.md
+*.dump
+*.pfx
+*.bak

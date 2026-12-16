@@ -1,7 +1,10 @@
+import {NativeAntigravityUpdate} from './NativeAntigravityUpdate';
 import { ManagedHostAction, managedVersion } from './ManagedHostAction';
 import type { ManagedChannel } from '../lib/managed-provider';
 import './ManagedUpgradeCenter.css';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useStorageOperation } from './useStorageOperation';
+import { useVisiblePoll } from './useVisiblePoll';
 import { Package, RefreshCw } from 'lucide-react';
 import { api } from '../lib/api';
 import { PROVIDER_NAMES, type ProviderId } from '../lib/provider-catalog';
@@ -13,12 +16,21 @@ import { HostDisclosure } from './HostDisclosure';
 import './HostProviderVersions.css';
 type VersionRow={version?:string|null;hostVersion?:string|null;source?:string;compatibility?:string;sdkVersion?:string;installed?:boolean};
 type Report={checkedAt:string;providers:Partial<Record<ProviderId,VersionRow>> & {claude?:VersionRow & ProviderRuntimeState}};
-const order:ProviderId[]=['codex','claude','cursor','qwen','kimi','codebuddy','grok'];
+const order:ProviderId[]=['codex','claude','qwen','kimi','codebuddy','grok','antigravity','devin'];
 function reportOf(o?:HostOperation):Report|undefined {const r=o?.result;return r&&typeof r.checkedAt==='string'&&r.providers&&typeof r.providers==='object'?r as Report:undefined;}
-export function HostProviderVersions({machine,canConfirmCodex=false}:{machine:Machine;canConfirmCodex?:boolean}) {
-  const [operation,setOperation]=useState<HostOperation>();const [report,setReport]=useState<Report>();const [error,setError]=useState('');const [sending,setSending]=useState(false);const submitting=useRef(false);
+const isRuntimeOperation = (item: HostOperation) => item.type === 'provider.runtime';
+export function HostProviderVersions({machine, operations, active = true}:{machine:Machine; operations?:HostOperation[]; active?:boolean}) {
+  const { operation, setOperation, report, error, setError } = useStorageOperation(machine.id, active, operations, isRuntimeOperation, reportOf);
+  const [sending,setSending]=useState(false);const submitting=useRef(false);
+  const [open,setOpen]=useState(false);
   const [channels,setChannels]=useState<ManagedChannel[]>([]);
-  useEffect(()=>{const c=new AbortController();const refresh=()=>void api.managedReleases(c.signal).then(r=>{if(!c.signal.aborted)setChannels(r.channels);}).catch(()=>{});refresh();const timer=setInterval(refresh,15000);return()=>{c.abort();clearInterval(timer);};},[machine.id]);
+  const refreshChannels = useCallback(async (signal: AbortSignal) => {
+    try {
+      const result = await api.managedReleases(signal);
+      if (!signal.aborted) setChannels(result.channels);
+    } catch { /* Keep the previous targets until the next successful read. */ }
+  }, []);
+  useVisiblePoll(active && open, 15_000, refreshChannels);
   const [mode,setMode]=useState<ProviderRuntimeState['mode']>('host');
   const supported=machine.maintenanceCapabilities?.includes('provider.runtime');
   const pending=sending||Boolean(operation&&['accepted','running','unknown'].includes(operation.state));
@@ -26,20 +38,19 @@ export function HostProviderVersions({machine,canConfirmCodex=false}:{machine:Ma
   const checked=report?.providers.claude;
   const policy=live&&(!checked||live.revision>=checked.revision)?live:checked;
   useEffect(()=>{setMode(policy?.mode??'host');},[policy?.mode,policy?.revision]);
-  useEffect(()=>{const c=new AbortController();void api.hostOperations(machine.id,c.signal).then(rows=>{if(c.signal.aborted)return;const ops=rows.filter(o=>o.type==='provider.runtime');setOperation(ops[0]);setReport(ops.map(reportOf).find(Boolean));}).catch(e=>{if(!c.signal.aborted)setError((e as Error).message);});return()=>c.abort();},[machine.id]);
-  useEffect(()=>{
-    if(!operation||!['accepted','running','unknown'].includes(operation.state))return;
-    let disposed=false,inflight=false;
-    const poll=async()=>{if(inflight)return;inflight=true;try{const next=await api.readHostOperation(operation.id);if(!disposed){setOperation(next);const result=reportOf(next);if(result)setReport(result);setError(next.error?.message??'');}}catch(e){if(!disposed)setError((e as Error).message);}finally{inflight=false;}};
-    const timer=setInterval(()=>void poll(),3000);void poll();return()=>{disposed=true;clearInterval(timer);};
-  },[operation?.id,operation?.state]);
   const operate=async(request:ProviderRuntimeRequest)=>{
     if(submitting.current||pending||!supported||machine.reachability!=='live')return;
     submitting.current=true;setSending(true);setError('');
-    try{const next=await api.providerRuntimeOperation(machine.id,request,crypto.randomUUID());setOperation(next);const result=reportOf(next);if(result)setReport(result);}
+    try{const next=await api.providerRuntimeOperation(machine.id,request,crypto.randomUUID());setOperation(next);}
     catch(e){setError((e as Error).message);}finally{submitting.current=false;setSending(false);}
   };
-  return <HostDisclosure title={t('智能体版本管理')} description={t('查看实际版本、兼容状态与更新方式')} icon={<Package size={20}/>} className="provider-versions">
+  const rescan=async()=>{
+    if(submitting.current||pending||machine.reachability!=='live'||!machine.maintenanceCapabilities?.includes('catalog.refresh'))return;
+    submitting.current=true;setSending(true);setError('');
+    try{setOperation(await api.hostOperation(machine.id,'catalog.refresh',crypto.randomUUID()));}
+    catch(e){setError((e as Error).message);}finally{submitting.current=false;setSending(false);}
+  };
+  return <HostDisclosure onOpenChange={setOpen} title={t('智能体版本管理')} description={t('查看实际版本、兼容状态与更新方式')} icon={<Package size={20}/>} className="provider-versions">
     <p className="subtle">{t('查看主机实际版本，按需更新独立托管程序。')}</p>
     <div className="provider-versions__list">{order.map(id=>{
       const reported=report?.providers[id];const native=id==='codex'?{version:machine.codexVersion,installed:true}:machine.agentRuntimes?.[id];
@@ -47,13 +58,12 @@ export function HostProviderVersions({machine,canConfirmCodex=false}:{machine:Ma
       // Codex's active version is refreshed by heartbeats; inventory reports are historical snapshots.
       const version=id==='codex'?machine.codexVersion||reported?.version:(id==='claude'||id==='grok')?managedVersion(machine,id)??row?.version:row?.version;
       const compatibility=id==='codex'?machine.compatibility:reported?.compatibility;
-      // Codex rollout and validation status belong to the platform administrator; everyone else only sees the version.
-      const codexVisible=id!=='codex'||canConfirmCodex;
       const managedTarget=channels.find(c=>c.provider===id)?.target;
       const managedAction=(id==='claude'||id==='grok')&&Boolean(machine.discovery?.managedProviderSupport||managedTarget||machine.discovery?.managedUpdates?.[id]);
-      const offer=codexVisible&&!managedAction?providerUpdateOffer(id,machine,policy,id==='codex'?machine.codexVersion:version):undefined;
+      const offer=!managedAction?providerUpdateOffer(id,machine,policy,id==='codex'?machine.codexVersion:version):undefined;
       const canAct=supported&&!pending&&machine.reachability==='live';
-      return <div className="provider-versions__row" key={id}><div><strong>{PROVIDER_NAMES[id]}</strong><span className={version?undefined:"provider-versions__empty"}>{version|| (row?.installed===false?t('未安装'):t('尚未上报'))}</span></div>{codexVisible&&<div><span>{source==='managed'?t('独立托管'):source==='host'?t('宿主机安装'):t('尚未上报')}</span><small>{compatibility==='compatible'?t('已通过兼容验证'):compatibility==='protocol_checked'?t('协议检查通过'):t('待验证')}</small></div>}
+      return <div className="provider-versions__row" key={id}><div><strong>{PROVIDER_NAMES[id]}</strong><span className={version?undefined:"provider-versions__empty"}>{version|| (row?.installed===false?t('未安装'):t('尚未上报'))}</span></div><div><span>{source==='managed'?t('独立托管'):source==='host'?t('宿主机安装'):t('尚未上报')}</span><small>{compatibility==='compatible'?t('已通过兼容验证'):compatibility==='protocol_checked'?t('协议检查通过'):t('待验证')}</small></div>
+        {id==='antigravity'&&<div className="provider-versions__offer"><NativeAntigravityUpdate key={machine.id} machine={machine} operations={operations}/><span>{t('在主机运行 {0} 完成 Google 登录，再点击“重新扫描”。','agy acp --login')}</span><a href="https://antigravity.google/docs/cli/quickstart/" target="_blank" rel="noreferrer">{t('安装 Antigravity CLI')}</a><button type="button" className="button button--quiet" disabled={pending||machine.reachability!=='live'||!machine.maintenanceCapabilities?.includes('catalog.refresh')} onClick={()=>void rescan()}>{t('重新扫描')}</button></div>}
         {managedAction&&(id==='claude'||id==='grok')&&<ManagedHostAction machine={machine} provider={id} target={managedTarget}/>}
         {offer&&<div className="provider-versions__offer" role="status">
           {offer.kind==='codex-confirm'?<><span>{t('{0} 已通过验证，确认后才会更新',offer.latest)}</span><button className="button button--primary" type="button" disabled={!canAct} onClick={()=>void operate({action:'confirm',provider:'codex',version:offer.latest})}>{t('确认更新到 {0}',offer.latest)}</button></>

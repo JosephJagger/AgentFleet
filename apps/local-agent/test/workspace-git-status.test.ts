@@ -69,3 +69,15 @@ test("fingerprints detect same-path edits, nested untracked files, index-only ch
   await rm(join(root, "renamed file.txt"));
   assert.match((await readWorkspaceGitStatus(root))!.fingerprint!, /^[a-f0-9]{64}$/);
 });
+
+test("unchanged contents survive touches and rewrites; unsupported large hashes remain unavailable", async t=>{
+ const root=await mkdtemp(join(tmpdir(),'stable-reminder-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const git=(...args:string[])=>execFileSync('git',['-C',root,...args],{stdio:'pipe'});
+ git('init');await writeFile(join(root,'file'),'same');
+ const first=await readWorkspaceGitStatus(root);assert.equal(first?.fingerprintVersion,2);assert.ok(first?.fingerprint);
+ const {utimes}=await import('node:fs/promises');await utimes(join(root,'file'),new Date(0),new Date(0));
+ assert.equal((await readWorkspaceGitStatus(root))?.fingerprint,first.fingerprint);
+ await writeFile(join(root,'file'),'same');assert.equal((await readWorkspaceGitStatus(root))?.fingerprint,first.fingerprint);
+ await writeFile(join(root,'file'),'diff');assert.notEqual((await readWorkspaceGitStatus(root))?.fingerprint,first.fingerprint);
+ await writeFile(join(root,'large'),Buffer.alloc(9*1024*1024));assert.equal((await readWorkspaceGitStatus(root))?.fingerprint,undefined);
+});

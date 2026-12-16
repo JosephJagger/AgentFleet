@@ -1,5 +1,5 @@
 /* Use the reader's glyph conventions before falling back to the shared fonts. */
-:root { --locale-font: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC Variable", sans-serif; }
+:root { --locale-font: var(--font); }
 :root:lang(zh-TW) { --locale-font: "Inter Variable", "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", sans-serif; }
 :root:lang(ja) { --locale-font: "Inter Variable", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", sans-serif; }
 :root:lang(ko) { --locale-font: "Inter Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", sans-serif; }
@@ -20,40 +20,119 @@
 .topbar > .primary-nav { min-width: 0; }
 .topbar > .topbar-actions { min-width: 0; }
 .topbar-actions .account-label { max-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (min-width: 901px) and (max-width: 2199px) {
+.topbar-actions .language-control { flex-shrink: 0; }
+:root .topbar-actions .panel-voice-launcher > button { position: relative; white-space: nowrap; }
+@media (min-width: 901px) {
   :root:not([data-theme="buzhoushan"]) .topbar {
     grid-template-columns: max-content minmax(0, 1fr) max-content;
     column-gap: 12px;
   }
-  :root:not([data-theme="buzhoushan"]) .topbar > .primary-nav { flex-wrap: wrap; gap: 2px; }
-  :root:not([data-theme="buzhoushan"]) .topbar > .primary-nav button { padding-inline: 8px; }
+  /* The second row belongs to the clocks. Let the actual space left by
+     account and voice controls determine which labels fit in the first. */
+  :root:not([data-theme="buzhoushan"]) .topbar > .primary-nav {
+    container: panel-nav / inline-size;
+    gap: 2px;
+  }
+  /* Keep the temperature range intact, even for long weather names. */
+  .topbar .world-clock__weather { display: inline-flex; gap: .3em; }
+  .world-clock__weather > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .topbar > .primary-nav button { padding-inline: 8px; white-space: nowrap; min-width: 0; }
+  .topbar > .primary-nav button > span:not(.nav-count) { overflow: hidden; text-overflow: ellipsis; }
+  @container panel-nav (max-width: 65rem) {
+    :root:not(:lang(zh)) .primary-nav .nav-label-full { display: none; }
+    :root:not(:lang(zh)) .primary-nav .nav-label-compact { display: inline; }
+  }
+  @container panel-nav (max-width: 52rem) {
+    .topbar > .primary-nav button { padding-inline: 7px; gap: 4px; }
+  }
+  @container panel-nav (max-width: 45rem) {
+    :root:not(:lang(zh)) .primary-nav button:not(.active) > svg { display: none; }
+  }
+}
+@media (min-width: 2200px) {
+  /* Leave nine equal city slots around a bounded navigation column. */
+  :root:not([data-theme="buzhoushan"]) .topbar {
+    grid-template-columns: max-content minmax(0, 4fr) min(27vw, 62rem) minmax(0, 5fr) max-content;
+  }
 }
 @media (min-width: 901px) and (max-width: 1199px) {
   :root:not([data-theme="buzhoushan"]) .topbar > .topbar-actions { grid-column: 2 / -1; }
   :root:not([data-theme="buzhoushan"]) .topbar > .primary-nav { grid-column: 1 / -1; grid-row: 2; }
   :root:not([data-theme="buzhoushan"]) .topbar .world-clocks { display: none; }
 }
+@media (min-width: 1200px) and (max-width: 1499px), (min-width: 2200px) and (max-width: 2699px) {
+  .topbar-actions .global-search-trigger kbd,
+  .topbar-actions .account-label { display: none; }
+}
+@media (min-width: 2200px) and (max-width: 2499px) {
+  :root:not(:lang(zh)) .topbar-actions :is(.global-search-trigger, .panel-voice-launcher > button) > span { display: none; }
+  .topbar .world-clocks { gap: 4px; }
+}
+@media (min-width: 901px) {
+  :root[data-theme="buzhoushan"] .topbar-actions :is(.global-search-trigger, .language-switcher select) {
+    height: 30px;
+    min-height: 30px;
+    padding-block: 3px;
+  }
+}
+@media (min-width: 901px) and (max-width: 1299px) {
+  :root[data-theme="buzhoushan"] .topbar-actions :is(.account-label, .global-search-trigger span, .global-search-trigger kbd, .panel-voice-launcher > button > span) {
+    display: none;
+  }
+  :root[data-theme="buzhoushan"] .topbar-actions :is(.global-search-trigger, .panel-voice-launcher > button) {
+    width: 32px;
+    min-width: 32px;
+    padding-inline: 4px;
+    justify-content: center;
+  }
+  :root[data-theme="buzhoushan"] .topbar-actions .panel-voice-launcher > button > i { position: absolute; top: 2px; right: 2px; }
+}
+@media (min-width: 901px) and (max-width: 1000px) {
+  :root[data-theme="buzhoushan"] .topbar .brand-lockup > span:last-child { display: none; }
+}
 /* Narrow layouts use short navigation labels and keep full native locale names. */
 .settings-sections > button > span { min-width: 0; }
 @media (max-width: 900px) {
+  .topbar-actions .global-search-trigger kbd,
+  .topbar-actions .panel-voice-launcher > button > span,
+  .topbar-actions .account-label { display: none; }
+  .topbar-actions .panel-voice-control--live { gap: 2px; }
+  .topbar-actions .panel-voice-launcher > button > i { position: absolute; top: 4px; right: 4px; }
+  :root .topbar-actions :is(.panel-voice-launcher > button, .icon-button) {
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    padding-inline: 0;
+    justify-content: center;
+  }
   :root .primary-nav button {
     font-size: .6875rem;
     line-height: 1.35;
     padding-inline: 2px;
-    white-space: normal;
-    word-break: normal;
-    overflow-wrap: normal;
-    hyphens: auto;
+    white-space: nowrap;
     text-align: center;
   }
-  .primary-nav button > span:not(.nav-count) { max-width: 100%; }
+  :root:not(:lang(zh)) .primary-nav button { flex-basis: auto; }
+  .primary-nav button > span:not(.nav-count) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .primary-nav .nav-label-full { display: none; }
+  .primary-nav .nav-label-compact { display: inline; }
+}
+@media (max-width: 470px) {
+  /* A long translation should never run into the next destination. The
+     selected tab keeps its name, and every icon has its full aria-label. */
+  :root:not(:lang(zh), :lang(en), :lang(ko)) .primary-nav:has(button:nth-child(7)) button:not(.active) .nav-label-compact { display: none; }
+}
+@media (max-width: 400px) {
+  :root:not(:lang(zh), :lang(en), :lang(ko)) .primary-nav:has(button:nth-child(6)) button:not(.active) .nav-label-compact { display: none; }
+}
+@media (max-width: 349px) {
+  :root:lang(en) .primary-nav:has(button:nth-child(7)) button:not(.active) .nav-label-compact { display: none; }
 }
 @media (max-width: 700px) {
-  .topbar-actions .global-search-trigger { width: 40px; min-width: 40px; justify-content: center; padding-inline: 8px; }
-  .topbar-actions .global-search-trigger > span { display: none; }
-  .topbar-actions .language-control { flex-shrink: 0; }
-  .topbar-actions .language-switcher select { width: 112px; max-width: 112px; }
-  .settings-view .settings-sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .topbar-actions .global-search-trigger { width: 44px; min-width: 44px; min-height: 44px; justify-content: center; padding-inline: 8px; }
+  .topbar-actions .global-search-trigger > span,
+  .topbar-actions .global-search-trigger > kbd { display: none; }
+  .topbar-actions .language-switcher select { width: 116px; max-width: 116px; min-height: 44px; }
   .settings-sections > button { height: auto; }
   .settings-sections strong { white-space: normal; word-break: normal; overflow-wrap: normal; hyphens: auto; line-height: 1.35; }
 }
@@ -65,6 +144,7 @@
   }
   .topbar .brand-lockup { gap: 0; }
 }
-@media (max-width: 340px) {
-  .settings-view .settings-sections { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 369px) {
+  .topbar { padding-inline: 8px; }
+  .topbar:has(.panel-voice-control--live) .brand-glyph { display: none; }
 }

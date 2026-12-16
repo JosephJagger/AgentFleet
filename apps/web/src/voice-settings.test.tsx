@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import {cleanup, fireEvent, render, screen, waitFor} from "@testing-library/react";
+import {act, cleanup, fireEvent, render, screen, waitFor} from "@testing-library/react";
 import {afterEach, expect, it, vi} from "vitest";
 import {VoiceSettingsPanel} from "./components/VoiceSettingsPanel";
 import {api} from "./lib/api";
-vi.mock("./lib/api",()=>({api:{voicePreferences:vi.fn(),saveVoicePreferences:vi.fn()}}));
+import type { Machine } from "./lib/types";
+vi.mock("./lib/api",()=>({api:{voicePreferences:vi.fn(),saveVoicePreferences:vi.fn(),accountVoice:vi.fn()}}));
 afterEach(()=>{cleanup();vi.resetAllMocks();});
 it("saves a shared voice explicitly and displays the persisted value on reopening",async()=>{
   vi.mocked(api.voicePreferences).mockResolvedValue({voice:"sol",revision:0,voices:["sol","coral"]});
@@ -26,4 +27,21 @@ it("keeps the draft on a failed save and allows reloading a concurrent update",a
   vi.mocked(api.voicePreferences).mockResolvedValue({voice:"sol",revision:2,voices:["sol","coral"]});
   fireEvent.click(screen.getByRole("button",{name:"重新读取配置"}));
   await waitFor(()=>expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("sol"));
+});
+
+it("shows each upgraded host's account voice and discards a previous host's late reply", async () => {
+  const a = { id: "a", name: "DEMO-01", codexVersion: "0.177.1", identity: "paired", reachability: "live" } as Machine;
+  const b = { ...a, id: "b", name: "DEMO-04", codexVersion: "0.177.4" };
+  let replyA!: (voice: { voice: string }) => void;
+  vi.mocked(api.accountVoice).mockImplementation(id => id === a.id
+    ? new Promise(resolve => { replyA = resolve; }) : Promise.resolve({ voice: "spruce" }));
+  render(<VoiceSettingsPanel machines={[a, b]} />);
+  const firstSignal = vi.mocked(api.accountVoice).mock.calls[0]?.[1];
+  fireEvent.change(screen.getByRole("combobox", { name: "语音主机" }), { target: { value: b.id } });
+  await screen.findByText("Spruce");
+  await act(async () => replyA({ voice: "sol" }));
+  expect(firstSignal?.aborted).toBe(true);
+  expect(screen.queryByText("Sol")).toBeNull();
+  expect(api.voicePreferences).not.toHaveBeenCalled();
+  expect(api.saveVoicePreferences).not.toHaveBeenCalled();
 });

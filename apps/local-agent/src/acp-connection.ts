@@ -1,3 +1,4 @@
+import {classifyAcpAccess} from './acp-access-error.js';
 import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {setImmediate as yieldToIO} from 'node:timers/promises';
 import {AgentError} from './errors.js';
@@ -9,11 +10,14 @@ export interface AcpConnectionOptions {
   request(method:string,params:Record<string,unknown>): Promise<unknown>;
   exit(error:Error): void;
   processExited?(): void;
+  diagnoseAccess?: boolean;
 }
 /** One owned stdio connection. No shell, network listener, or credential persistence. */
 export class AcpConnection {
   private child: ChildProcessWithoutNullStreams | undefined;
   private sequence = 0;
+  private diagnosticTail = '';
+  private accessReason: ReturnType<typeof classifyAcpAccess>;
   private buffered = Buffer.alloc(0);
   private ended = false;
   private processClosed = false;
@@ -28,7 +32,13 @@ export class AcpConnection {
     this.child = spawn(this.options.executable,this.options.args,{cwd:this.options.cwd,env:this.options.env??process.env,stdio:['pipe','pipe','pipe'],shell:false,windowsHide:true});
     this.child.stdin.on('error',()=>this.fail(new AgentError('ACP_WRITE_FAILED','Native input stream failed')));
     this.child.stdout.on('data',(chunk:Buffer)=>this.consume(chunk));
-    this.child.stderr.on('data',()=>{/* Native stderr can contain credentials; drain without persisting. */});
+    this.child.stderr.on('data',(chunk:Buffer)=>{
+      // Opt-in, bounded parsing of this process only. Persist an enum, never stderr.
+      if(this.ended||!this.options.diagnoseAccess)return;
+      const text=(this.diagnosticTail+chunk.toString('utf8')).slice(-8192);
+      const reason=classifyAcpAccess(text);if(reason)this.accessReason=reason;
+      this.diagnosticTail=text.slice(text.lastIndexOf('\n')+1).slice(-2048);
+    });
     this.child.on('error',()=>this.fail(new AgentError('ACP_START_FAILED','Official CLI could not be started')));
     this.child.once('close',()=>{
       this.processClosed=true;
@@ -77,7 +87,10 @@ export class AcpConnection {
         this.pending.delete(m.id);clearTimeout(pending.timer);
         // Complete responses only after all earlier streamed events have been stored.
         void this.events.then(()=>{
-          if(isRecord(m.error))pending.reject(new AgentError('ACP_REMOTE_ERROR',`Native request rejected (${String(m.error.code)})`));
+          if(isRecord(m.error)){
+            const accessReason=this.options.diagnoseAccess?(classifyAcpAccess(m.error)??(m.error.code===-32000?this.accessReason:undefined)):undefined;
+            pending.reject(new AgentError('ACP_REMOTE_ERROR',`Native request rejected (${String(m.error.code)})`,accessReason?{accessReason}:undefined));
+          }
           else if(Object.hasOwn(m,'result'))pending.resolve(m.result);
           else pending.reject(new AgentError('ACP_PROTOCOL','Missing RPC result'));
         },pending.reject);
@@ -86,7 +99,7 @@ export class AcpConnection {
     if(this.buffered.length>4*1024*1024)this.fail(new AgentError('ACP_MESSAGE_LIMIT','Native message exceeded size limit'));
   }
   private fail(error:Error) {
-    if(this.ended)return;this.ended=true;
+    if(this.ended)return;this.ended=true;this.diagnosticTail='';this.accessReason=undefined;
     for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(error);}this.pending.clear();
     this.child?.stdin.destroy();this.child?.kill();this.options.exit(error);
   }

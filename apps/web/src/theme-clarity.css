@@ -18,8 +18,8 @@
   font-size: max(var(--text-micro), 12px);
   line-height: 1.45;
 }
-:root[data-theme] .buzhou-session-window__title strong { font-weight: 600; }
-:root[data-theme] .buzhou-session-window__title small { font-weight: 400; font-variant-numeric: tabular-nums; }
+:root[data-theme] .buzhou-session-window__title strong { font-weight: var(--fw-semibold); }
+:root[data-theme] .buzhou-session-window__title small { font-weight: var(--fw-regular); font-variant-numeric: tabular-nums; }
 :root[data-theme] .project-session-group__children { border-left-color: var(--clarity-divider); }
 :root[data-theme] .session-row:where(:not(.session-row--active)) { border-color: var(--clarity-divider); }
 :root[data-theme] .settings-view .settings-more {
@@ -71,7 +71,7 @@
   :root[data-theme="buzhoushan"] :is(.rail-heading h2, .workspace-catalog h2, .buzhou-session-provider h3) {
     font-size: var(--buzhou-ui-title);
     line-height: 1.4;
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
   }
   :root[data-theme="buzhoushan"] .machine-link strong { font-size: var(--buzhou-ui-body); line-height: 1.4; }
   :root[data-theme="buzhoushan"] .machine-link small { font-size: var(--buzhou-ui-helper); line-height: 1.4; }
@@ -103,7 +103,7 @@
 
   :root[data-theme="buzhoushan"] .inspector-head--compact .session-heading h2 {
     font-size: var(--buzhou-ui-title);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
   }
   :root[data-theme="buzhoushan"] .inspector-context {
     font-size: var(--buzhou-ui-helper);
@@ -115,7 +115,7 @@
   :root[data-theme="buzhoushan"] .buzhou-dock { font-size: var(--buzhou-ui-body); }
   :root[data-theme="buzhoushan"] :is(.buzhou-dock__list strong, .buzhou-dock__list small,
     .buzhou-dock__caption, .buzhou-dock__limit) { font-size: var(--buzhou-ui-helper); line-height: 1.5; }
-  :root[data-theme="buzhoushan"] .buzhou-dock__list strong { font-weight: 500; }
+  :root[data-theme="buzhoushan"] .buzhou-dock__list strong { font-weight: var(--fw-medium); }
   :root[data-theme="buzhoushan"] :is(.buzhou-dock__list small, .buzhou-dock__limit) { color: var(--muted); }
   :root[data-theme="buzhoushan"] .buzhou-dock__output > pre { font-size: var(--buzhou-ui-body); line-height: 1.65; }
 
@@ -128,7 +128,7 @@
     line-height: 24px;
   }
   :root[data-theme="buzhoushan"] .topbar-actions .buzhou-focus-toggle,
-  :root[data-theme="buzhoushan"] .topbar-actions > .panel-voice-control > .button:not(.panel-voice-control__floating),
+  :root[data-theme="buzhoushan"] .topbar-actions > .panel-voice-launcher > .button,
   :root[data-theme="buzhoushan"] .topbar-actions > .language-switcher select { font-size: var(--buzhou-ui-body); }
 
   /* Focus mode still chooses its compact content and user-sized conversation.
@@ -162,7 +162,7 @@
   :root[data-theme="buzhoushan"] .usage-trigger--tokens .usage-trigger-metrics,
   :root[data-theme="buzhoushan"] .session-row__tokens {
     font-size: var(--buzhou-ui-helper);
-    font-weight: 400;
+    font-weight: var(--fw-regular);
     line-height: 1.5;
   }
 
@@ -222,4 +222,65 @@
   :root[data-theme] { --clarity-divider: var(--muted); --clarity-frame: var(--ink); }
   :root[data-theme] .workspace-catalog .session-row:where(:not(.session-row--active)) { border-color: var(--clarity-divider); }
   :root[data-theme] .settings-view .settings-more { border-color: var(--clarity-divider); }
+}
+
+/* Give the session title the space left by the favorite action. The provider
+   heading and project line already identify the agent and its status. */
+:root[data-theme] .buzhou-session-provider { container: provider / inline-size; }
+:root[data-theme] .host-session-editor .buzhou-session-providers {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+}
+:root[data-theme] .buzhou-session-provider .buzhou-session-row { min-height: 0; }
+:root[data-theme] .buzhou-session-track { scroll-padding-inline: 2px; }
+:root[data-theme] .host-favorite-card { flex: 0 0 min(100%, 248px); }
+:root[data-theme] .host-favorite-card:only-child { flex-grow: 1; max-width: 440px; }
+:root[data-theme] .host-favorite-card .buzhou-session-window {
+  min-height: 72px;
+  padding: 10px 12px;
+}
+:root[data-theme] .host-favorite-card .buzhou-session-window__title { padding-right: 34px; }
+:root[data-theme] .host-favorite-card .session-favorite { top: 0; right: 1px; }
+:root[data-theme] .buzhou-session-arrow { flex-basis: 28px; height: 40px; }
+@container provider (max-width: 485px) {
+  :root[data-theme] .buzhou-session-provider .buzhou-session-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+  :root[data-theme] .buzhou-session-provider .buzhou-session-row__label { grid-column: 1 / -1; padding-block: 2px; }
+}
+.host-session-empty { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; padding: 10px 6px; }
+.host-session-empty > span { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--text-caption); }
+:root[data-theme] .host-agent-toolbar > .buzhou-session-toggle { min-width: 0; flex-shrink: 1; padding: 0; background: transparent; }
+:root .host-agent-toolbar .buzhou-session-toggle button { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
+:root .host-agent-toolbar .buzhou-session-toggle svg { flex-shrink: 0; }
+:root .host-agent-toolbar .agent-picker-trigger { margin-block: 0; }
+:root[data-theme] .workspace-catalog { container: project-list / inline-size; }
+/* The parent project already supplies the host, agent and path. Preserve
+   the full breadcrumb in search results where it disambiguates matches. */
+:root .project-session-group__children .session-row__meta { display: none; }
+:root .project-session-group__children .session-row { padding-block: 10px; }
+:root .project-session-group__children .session-row__bottom { margin-top: 6px; }
+@container project-list (max-width: 326px) {
+  :root[data-theme] .workspace-catalog > .section-heading { flex-direction: column; align-items: stretch; }
+  :root[data-theme] .workspace-catalog .catalog-heading-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  :root[data-theme] .workspace-catalog .catalog-heading-actions .button {
+    justify-content: center; white-space: normal; min-width: 0; overflow-wrap: anywhere; padding-inline: 4px; gap: 4px;
+  }
+}
+@container project-list (max-width: 299px) {
+  :root[data-theme] .workspace-catalog .project-session-group__children { margin-inline: 8px; padding-left: 6px; }
+  .project-session-group__children > .project-session-group__actions > button > svg { display: none; }
+  .project-usage .usage-trigger--tokens .usage-trigger-metrics > span { white-space: normal; overflow-wrap: anywhere; }
+
+  :root[data-theme] .catalog-search { flex-direction: column; align-items: stretch; }
+  :root[data-theme] .catalog-search :is(label, select) { flex: none; min-width: 0; max-width: 100%; }
+  :root[data-theme] .workspace-catalog .catalog-heading-actions .button > svg { display: none; }
+  :root[data-theme] .catalog-project-heading .project-session-group__heading { padding-inline: 6px; gap: 4px; }
+  :root[data-theme] .catalog-project-heading .project-usage { padding-inline: 28px 4px; }
+}
+@media (min-width: 901px) {
+  .rail-heading > .relay-state, :root[data-theme] .host-agent-toolbar .host-session-mobile-toggle { display: none; }
+  :root .machine-link > .status-dot { display: none; }
+  :root .machine-link:not(:has(.machine-warning)) { grid-template-columns: auto minmax(0, 1fr); }
+  :root[data-theme="buzhoushan"] .rail-track { margin-top: 0; }
+  :root[data-theme="buzhoushan"] .machine-name-line > .icon-button { width: 32px; min-width: 32px; height: 32px; }
+  :root[data-theme="buzhoushan"] .machine-summary, :root[data-theme="buzhoushan"] .machine-summary__actions { gap: 6px; }
+  :root[data-theme="buzhoushan"] .host-quota-metric { padding: 6px; }
 }

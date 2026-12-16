@@ -1,3 +1,4 @@
+import { visibleSession } from "./panel-visibility.js";
 import type { ControlPlaneDatabase } from "./db.js";
 import type { Principal } from "./auth.js";
 import { invariant } from "./errors.js";
@@ -15,7 +16,7 @@ export function readEventImage(db: ControlPlaneDatabase, principal: Principal, s
     JOIN projects p ON p.project_id=s.project_id JOIN content_blobs b ON b.payload_ref=e.payload_ref
     JOIN cloud_image_refs r ON r.owner_type='event' AND r.owner_id=e.payload_ref AND r.machine_id=e.machine_id
     JOIN cloud_images i ON i.machine_id=r.machine_id AND i.image_hash=r.image_hash
-    WHERE e.event_id=? AND e.logical_session_id=? AND s.workspace_id=? AND s.deleted_at IS NULL
+    WHERE e.event_id=? AND e.logical_session_id=? AND s.workspace_id=? AND s.deleted_at IS NULL AND ${visibleSession("s",true)}
       AND e.machine_id=s.machine_id AND e.project_id=s.project_id AND e.workspace_id=s.workspace_id
       AND b.workspace_id=s.workspace_id AND p.workspace_id=s.workspace_id
       AND e.content_epoch=s.content_epoch AND e.projection_epoch=s.projection_epoch

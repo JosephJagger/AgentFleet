@@ -4,14 +4,17 @@ import { randomUUID } from "node:crypto";
 import { ControlPlaneDatabase } from "./database-fixture.js";
 import { loadConfig } from "../src/config.js";
 import type { Principal } from "../src/auth.js";
+import { RegistryService } from "../src/registry.js";
 import { MaintenanceService } from "../src/maintenance.js";
 import { parseWorktreeTarget, WorktreeService } from "../src/worktrees.js";
 
 function fixture() {
   const db = new ControlPlaneDatabase(":memory:");
-  const { workspaceId, userId } = db.bootstrap(loadConfig({ AUTH_MODE: "password", ADMIN_EMAIL: "wt@example.test", ADMIN_PASSWORD: randomUUID(), DATABASE_PATH: ":memory:", PUBLIC_ORIGIN: "http://wt.test", COOKIE_SECURE: "false" }));
+  const config = loadConfig({ AUTH_MODE: "password", ADMIN_EMAIL: "wt@example.test", ADMIN_PASSWORD: randomUUID(), DATABASE_PATH: ":memory:", PUBLIC_ORIGIN: "http://wt.test", COOKIE_SECURE: "false" });
+  const { workspaceId, userId } = db.bootstrap(config);
   const at = new Date().toISOString();
   db.run(`INSERT INTO machines(machine_id,workspace_id,public_key_spki,public_key_fingerprint,name,platform,platform_release,architecture,agent_version,identity_state,security_state,reachability,compatibility,capacity,created_at,updated_at,maintenance_types_json) VALUES('m',?,'k','f','m','linux','6','x64','1','active','normal','online','compatible','idle',?,?,?)`, workspaceId, at, at, JSON.stringify(["worktree.create", "worktree.merge", "worktree.remove"]));
+  db.run("UPDATE machines SET discovery_json=? WHERE machine_id='m'", JSON.stringify({ agentRuntimes: { claude: { installed: true } } }));
   db.run("INSERT INTO client_sessions(client_session_id,workspace_id,user_id,token_hash,csrf_hash,created_at,last_seen_at,expires_at) VALUES('cs',?,?,'t','c',?,?,?)", workspaceId, userId, at, at, at);
   const project = (id: string, provider: string, root: string, lane?: { repoRoot: string; branch: string; base: string; removed?: boolean }) => db.run(
     `INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,created_at,last_reported_at,provider,repo_root,branch,worktree_base,worktree_removed) VALUES(?,?,'m',?,?,?,?,?,?,?,?,?,?,?)`,
@@ -26,7 +29,7 @@ function fixture() {
     `INSERT INTO logical_sessions(logical_session_id,workspace_id,machine_id,project_id,title,managed,execution_state,reachability,active_turn_id,created_at,updated_at) VALUES(?,?,'m',?,?,1,?,'live',?,?,?)`,
     id, workspaceId, projectId, `session ${id}`, running ? "running" : "idle", running ? "turn" : null, at, at);
   const principal = { userId, workspaceId, clientSessionId: "cs", email: "wt@example.test", csrfHash: "", expiresAt: at } as Principal;
-  return { db, principal, session, service: new WorktreeService(db), maintenance: new MaintenanceService(db) };
+  return { db, principal, session, registry: new RegistryService(db, config), service: new WorktreeService(db), maintenance: new MaintenanceService(db) };
 }
 
 test("lanes group every agent registered in one worktree directory under the main repository", () => {
@@ -78,6 +81,32 @@ test("merge waits for both directories, removal only for the lane; operations ar
   assert.deepEqual([offer.operationType, offer.recoveryTarget], ["worktree.remove", removal.target]);
 });
 
+test("live worktree reads need one lookup, operation history expires all rows in a single sweep", t => {
+  const { db, principal, maintenance, service } = fixture();
+  t.after(() => db.close());
+  const { target } = service.createTarget(principal, "main-codex", { provider: "codex", name: "new-lane" });
+  const create = (i: number) => maintenance.create(principal, "m", "worktree.create", `receipt-test-${i}`, undefined, undefined, undefined, target);
+  const first = create(0);
+  for (let i = 1; i < 10; i++) create(i);
+  const get = t.mock.method(db, "get");
+  const run = t.mock.method(db, "run");
+  assert.deepEqual(maintenance.get(principal, String(first.operationId)), first);
+  assert.equal(get.mock.callCount(), 1);
+  assert.equal(run.mock.callCount(), 0);
+  db.run("UPDATE machine_operations SET expires_at='2000-01-01T00:00:00Z'");
+  db.run("UPDATE machine_operations SET state='running' WHERE operation_id=?", String(first.operationId));
+  get.mock.resetCalls();
+  run.mock.resetCalls();
+  const history = maintenance.list(principal, "m");
+  assert.equal(history.filter(row => row.state === "expired").length, 9);
+  assert.equal(history.find(row => row.operationId === first.operationId)?.state, "unknown");
+  assert.equal(get.mock.callCount(), 1);
+  assert.equal(run.mock.callCount(), 2);
+  get.mock.resetCalls();
+  assert.deepEqual(maintenance.offers("m"), []);
+  assert.equal(get.mock.callCount(), 0, "an empty heartbeat skips host discovery");
+});
+
 test("creation results resolve registered project IDs without trusting host IDs and catch up after hello", t => {
   const { db, principal, service, maintenance } = fixture();
   t.after(() => db.close());
@@ -99,6 +128,26 @@ test("creation results resolve registered project IDs without trusting host IDs 
   const added = maintenance.create(principal, "m", "project.add", "add-project-id", undefined, undefined, { path: "/srv/app", alias: "app", createDirectory: false });
   maintenance.result("m", String(added.operationId), "succeeded", { projectExternalId: "ext-main-codex" }, undefined);
   assert.equal((maintenance.get(principal, String(added.operationId)).result as Record<string, unknown>).projectId, "main-codex");
+});
+
+test("worktree creation checks Antigravity session readiness before offering a Git operation", t => {
+  const { db, principal, service, maintenance } = fixture();
+  t.after(() => db.close());
+  const { target } = service.createTarget(principal, "main-codex", { provider: "antigravity", name: "shopify" });
+  const report = (antigravity: Record<string, unknown>) => db.run("UPDATE machines SET discovery_json=? WHERE machine_id='m'",
+    JSON.stringify({ agentRuntimes: { antigravity } }));
+  const create = () => maintenance.create(principal, "m", "worktree.create", "antigravity-worktree", undefined, undefined, undefined, target);
+  report({ installed: true, state: "unverified", error: "ACP_TIMEOUT", capabilities: { create: false } });
+  assert.throws(create, { code: "AGENT_CAPABILITY_UNAVAILABLE", message: /重新扫描/ });
+  assert.deepEqual(maintenance.offers("m"), []);
+
+  report({ installed: true, state: "ready", capabilities: { create: true } });
+  const accepted = create();
+  assert.equal(accepted.state, "accepted");
+  assert.equal(maintenance.offers("m").length, 1);
+
+  report({ installed: true, state: "login_required", capabilities: { create: false } });
+  assert.equal(create().operationId, accepted.operationId, "retries still return the original operation");
 });
 
 test("adoption accepts absolute Windows and POSIX paths and refuses relative paths", () => {
@@ -184,4 +233,41 @@ test("project catalog pages complete repository families and pins a selected off
   assert.equal(projectCatalog(db, { ...principal, workspaceId: "other" }, options, "lane-codex").items.length, 0);
   db.run("UPDATE machines SET identity_state='revoked' WHERE machine_id='m'");
   assert.equal(projectCatalog(db, principal, options, "lane-codex").total, 0);
+});
+
+test("batch project registration requires explicit host support and resolves every provider after registry sync", t => {
+  const { db, principal, maintenance, registry } = fixture();
+  t.after(() => db.close());
+  db.run("UPDATE machines SET maintenance_types_json='[\"project.add\"]' WHERE machine_id='m'");
+  const target = { path: "/srv/app", alias: "app", createDirectory: true, providers: ["codex", "claude"] as const };
+  const register = (providers = [...target.providers] as import("../src/provider-catalog.js").ProviderId[]) =>
+    maintenance.create(principal, "m", "project.add", "batch-project-test", undefined, undefined, { ...target, providers });
+  assert.throws(() => register(), /更新主机连接服务/);
+  db.run("UPDATE machines SET discovery_json=? WHERE machine_id='m'", JSON.stringify({ projectRegistrationProviders: ["codex", "claude"] }));
+  assert.throws(() => register(["codex", "cursor"]), /识别状态已变化/);
+  const added = register();
+  assert.equal(register().operationId, added.operationId);
+  assert.throws(() => register(["codex"]), /clientMutationId/);
+  assert.deepEqual(maintenance.offers("m")[0]?.recoveryTarget, target);
+  const discovered = JSON.stringify({ projectRegistrationProviders: ["codex", "claude"], agentRuntimes: { claude: { installed: true } } });
+  db.run("UPDATE machines SET discovery_json='{}' WHERE machine_id='m'");
+  assert.equal(maintenance.offers("m").length, 0, "an older worker must never receive a batch request");
+  db.run("UPDATE machines SET discovery_json=?,last_heartbeat_at=? WHERE machine_id='m'", discovered, new Date().toISOString());
+  maintenance.result("m", String(added.operationId), "succeeded", {
+    projects: [
+      { provider: "codex", projectExternalId: "ext-main-codex", projectId: "host-supplied" },
+      { provider: "claude", projectExternalId: "late-project" },
+    ],
+  }, undefined);
+  const result = () => (maintenance.get(principal, String(added.operationId)).result as Record<string, unknown>).projects;
+  assert.deepEqual(result(), [{ provider: "codex", projectId: "main-codex", visible: true }, { provider: "claude" }]);
+  db.run("UPDATE projects SET external_id='late-project' WHERE project_id='main-claude'");
+  assert.deepEqual(result(), [
+    { provider: "codex", projectId: "main-codex", visible: true },
+    { provider: "claude", projectId: "main-claude", visible: true },
+  ]);
+  for (const project of ["main-codex", "main-claude"]) {
+    assert.equal(db.get("SELECT 1 FROM logical_sessions WHERE project_id=?", project), undefined);
+    assert.ok(registry.createSession(principal, "m", project, "First session").logicalSessionId);
+  }
 });

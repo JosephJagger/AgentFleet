@@ -7,7 +7,7 @@ it('uses fresh session connectivity without requiring the dashboard host cache',
  const until=Date.now()+15000;
  let hostOnline=true;
  vi.stubGlobal('fetch',vi.fn(async(path:string)=>new Response(JSON.stringify(
-   path==='/api/sessions/demo' ? {session:{logicalSessionId:'demo',machineId:'host',executionState:'running',reachability:hostOnline?'live':'reconciling',hostOnline,runtimeSyncUntil:hostOnline?null:until}} : {items:[],approvals:[]}
+   new URL(path, 'http://test').pathname==='/api/sessions/demo' ? {session:{logicalSessionId:'demo',machineId:'host',executionState:'running',reachability:hostOnline?'live':'reconciling',hostOnline,runtimeSyncUntil:hostOnline?null:until}} : {items:[],approvals:[]}
  ),{status:200})));
  const live=await api.session('demo');
  expect(live.hostOnline).toBe(true);

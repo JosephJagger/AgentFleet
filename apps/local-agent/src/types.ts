@@ -30,6 +30,7 @@ export interface PairingCredential {
 
 export interface ProjectRecord {
   provider?: ProviderId;
+  sharedRegistration?: true;
   id: string;
   alias: string;
   root: string;
@@ -152,6 +153,7 @@ export interface ApprovalRecord {
 }
 
 export interface ManagedThread {
+  backgroundCommands?: import("./antigravity-background.js").BackgroundCommand[];
   realtimeSessionId?: string;
   realtimeSettings?: import("./codex-settings.js").CodexObservedSettings;
   realtimeWriterPid?: number;
@@ -162,9 +164,12 @@ export interface ManagedThread {
   nativeUsageDigest?: string;
   historyOrderDigests?: Record<string,string>;
   usageObservedAt?: string;
+  historySourceFingerprint?: string;
+  historyPageSize?: number;
   historyPage?: { cursor: string | null; legacyAnchor?: string; complete: boolean };
   /** Fences catalog reads issued before a local metadata mutation. */
   metadataRevision?: number;
+  nativeTitleSynced?: boolean;
   permissionProfile?: import("./permissions.js").PermissionProfile;
   acceptedPermissions?: { profile: import("./permissions.js").PermissionProfile; source: string; acceptedAt: string; nativeTurnId: string };
   titleSource?: "name" | "preview";
@@ -189,6 +194,7 @@ export interface ManagedThread {
   historyMode?: "legacy" | "paginated";
   historySyncInitialized?: boolean;
   historyCursor?: string;
+  historyReplyAnchor?: { itemId: string; turnId: string; textHash: string };
   historyItemCount?: number;
   lastHistoryUpdatedAt?: number;
   subscribed?: boolean;
@@ -232,7 +238,7 @@ export interface NativeThreadBinding {
   title?: string;
 }
 
-export type MaintenanceType = "provider.runtime" | "connection.repair" | "catalog.refresh" | "agent.update" | "runtime.reconnect" | "diagnostics.collect" | "session.reconcile" | "commands.reconcile" | "images.preview" | "images.clean" | "project.add" | "codex.host" | "versions.preview" | "versions.clean" | "worktree.create" | "worktree.merge" | "worktree.remove";
+export type MaintenanceType = "directory.changes" | "provider.runtime" | "connection.repair" | "catalog.refresh" | "agent.update" | "runtime.reconnect" | "diagnostics.collect" | "session.reconcile" | "commands.reconcile" | "images.preview" | "images.clean" | "project.add" | "codex.host" | "versions.preview" | "versions.clean" | "worktree.create" | "worktree.merge" | "worktree.remove";
 export interface MaintenanceOperation {
   recoveryTarget?: Record<string, unknown>;
   commands?: string[];

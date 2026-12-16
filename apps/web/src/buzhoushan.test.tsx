@@ -1,7 +1,9 @@
+// @vitest-environment jsdom
+import { ProgressScope } from "./components/RuntimeProgress";
+import { createProgressPolls } from "./lib/progress-poll";
 import {preserveBuzhoushanStream} from "./lib/buzhoushan-stream";
 import {BuzhoushanHeartbeat} from "./components/BuzhoushanHeartbeat";
 import {isConversationEvent,isBuzhoushanChatEvent,isBuzhoushanTurnActive} from "./lib/buzhoushan-events";
-// @vitest-environment jsdom
 import {act, cleanup, fireEvent, render, screen} from '@testing-library/react';
 import {afterEach, expect, it, vi} from 'vitest';
 import {BuzhoushanActivity, workbenchItems} from './components/BuzhoushanActivity';
@@ -58,7 +60,8 @@ it('omits file changes and restores idle terminal activity with a single read',a
  d.session.activeTurnId=undefined;d.session.state.currentTurn='none';d.events=[];
  vi.mocked(api.sessionProgress).mockResolvedValue({...progress,state:'completed',freshness:'stale',items:progress.items.map(item=>({...item,status:'completed'}))});
  render(<BuzhoushanActivity detail={d}/>);await act(async()=>{});
- fireEvent.click(screen.getByRole("button",{name:"展开代码活动"}));
+ expect(api.sessionProgress).not.toHaveBeenCalled();
+ fireEvent.click(screen.getByRole("button",{name:"展开代码活动"}));await act(async()=>{});
  expect(screen.getByText(/partial check output/)).toBeTruthy();
  expect(screen.getByText('最后已知进度')).toBeTruthy();
  expect(api.sessionProgress).toHaveBeenCalledTimes(1);
@@ -281,7 +284,7 @@ it('identifies animated routine synchronization separately from uncertainty and 
 it('keeps activity updates at two seconds while the broadcast window is hidden',async()=>{
  vi.useFakeTimers();const visibility=vi.spyOn(document,'visibilityState','get').mockReturnValue('hidden');
  vi.mocked(api.sessionProgress).mockResolvedValue(progress);
- const view=render(<BuzhoushanActivity detail={detail()}/>);await act(async()=>{});
+ const view=render(<ProgressScope.Provider value={{polls:createProgressPolls(),broadcast:true}}><BuzhoushanActivity detail={detail()}/></ProgressScope.Provider>);await act(async()=>{});
  await act(async()=>{await vi.advanceTimersByTimeAsync(2000);});expect(api.sessionProgress).toHaveBeenCalledTimes(2);
  view.unmount();await act(async()=>{await vi.advanceTimersByTimeAsync(10000);});expect(api.sessionProgress).toHaveBeenCalledTimes(2);visibility.mockRestore();
 });
@@ -292,4 +295,25 @@ it('does not show empty reasoning placeholders in the Buzhoushan activity dock',
  d.events=[{...base,id:'empty',body:null},{...base,id:'public',body:'Public summary'}];
  expect(workbenchItems(d).map(e=>e.id)).toEqual(['public']);
  expect(workbenchItems(d)[0].output).toBe('Public summary');
+});
+
+it('retains live command output and turn previews until their authoritative snapshot', () => {
+  const previous = detail();
+  const command = { id:'volatile-command', nativeTurnId:'turn-a', nativeItemId:'cmd', type:'command_output.delta', output:'first chunk', sessionSeq:2, occurredAt:'2026-01-01' };
+  const diff = { id:'volatile-diff', nativeTurnId:'turn-a', type:'turn_diff.delta', sessionSeq:2, occurredAt:'2026-01-01' };
+  previous.events = [command, diff];
+  const current = detail();
+  const merge = (events: typeof current.events) => preserveBuzhoushanStream(previous, {...current, events}).events;
+  expect(merge([])).toEqual([command, diff]);
+  const started = {...command, id:'start', type:'item.started'};
+  expect(merge([started])).toEqual([started, command, diff]);
+  for (const last of [{...started, type:'item.completed'}, {...started, payloadState:'suppressed' as const}]) {
+    expect(merge([last])).toEqual([last, diff]);
+  }
+  const final = {...diff, id:'final', type:'turn.diff.final'};
+  expect(merge([final])).toEqual([final, command]);
+  expect(merge([command, diff])).toEqual([command, diff]);
+  expect(merge([{...diff, type:'turn.cancelled', id:'end'}])).toHaveLength(1);
+  current.session.contentEpoch++;
+  expect(merge([])).toEqual([]);
 });

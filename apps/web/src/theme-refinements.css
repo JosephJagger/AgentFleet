@@ -73,7 +73,7 @@
 :root[data-theme="cyber"] {
   --finish-tone: #91b9bf;
   --finish-highlight: rgb(164 211 216 / .075);
-  --finish-panel-shadow: inset 0 1px 0 var(--finish-highlight), 0 3px 12px rgb(0 0 0 / .14);
+  --finish-panel-shadow: inset 0 1px 0 var(--finish-highlight), 0 3px 12px rgb(10 12 18 / .14);
 }
 :root[data-theme="starwars"] {
   --finish-tone: #6da5d5;
@@ -135,7 +135,7 @@
   --finish-surface-tint: var(--paper);
   --finish-panel-shadow: none;
   --finish-control-shadow: none;
-  --finish-float-shadow: 0 8px 28px rgb(0 0 0 / .3);
+  --finish-float-shadow: 0 8px 28px rgb(10 12 18 / .3);
 }
 
 /* Larger cards catch light once; nested components remain quiet. Keep host
@@ -194,7 +194,7 @@
   border-color: color-mix(in srgb, var(--sample-line) 65%, var(--sample-paper));
   box-shadow: 0 1px 3px rgb(var(--finish-shadow-rgb) / .08);
 }
-.theme-option__copy strong { font-weight: 600; }
+.theme-option__copy strong { font-weight: var(--fw-semibold); }
 .theme-option__check { color: var(--paper); border: 1px solid var(--line); }
 .theme-option[aria-checked="true"] {
   background: color-mix(in srgb, var(--paper) 65%, var(--cobalt-soft));
@@ -205,34 +205,6 @@
 @media (hover: hover) and (pointer: fine) {
   .theme-option:hover { border-color: var(--cobalt); box-shadow: var(--finish-control-shadow); }
 }
-
-/* The wizard's light parchment is a light surface within a dark theme. Scope
-   its controls too: attachment labels and menus must not inherit pale ink. */
-:root[data-theme="wizard"] .composer-input {
-  color-scheme: light;
-  --canvas: #eee1c2;
-  --paper: #fbf3df;
-  --paper-solid: #e7d9b7;
-  --paper-raised: #f5eace;
-  --ink: #382c26;
-  --muted: #6c5944;
-  --faint: #75624c;
-  --line: #c9b690;
-  --line-strong: #97774f;
-  --component-line: #b59863;
-  --cobalt: #704139;
-  --cobalt-deep: #583129;
-  --cobalt-soft: #ead2bd;
-  --teal: #38644e;
-  --teal-soft: #dce5cb;
-  --amber: #815517;
-  --amber-soft: #f4e5b9;
-  --red: #a2343d;
-  --red-soft: #f5dcd5;
-  --magenta: #75517c;
-  --magenta-soft: #e9dbeb;
-}
-:root[data-theme="wizard"] .composer-input .button--primary { color: #fff5df; }
 
 /* Late, theme-aware fallbacks also cover the frosted rail added by typography. */
 @media (prefers-reduced-transparency: reduce) {

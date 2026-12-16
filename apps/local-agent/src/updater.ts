@@ -361,7 +361,8 @@ export class AgentAutoUpdater {
       this.preparedVersion = availableVersion;
       await this.phase("prepared", availableVersion);
     }
-    if (this.options.store && Object.values(this.options.store.snapshot().commandJournal).some(command => command.state === "unknown")) {
+    const state = this.options.store?.snapshot();
+    if (state && Object.values(state.commandJournal).some(command => command.state === "unknown" && !state.recoveryDisposals?.[command.commandId])) {
       throw new AgentError("UPDATE_RECOVERY_REQUIRED", "主机有结果待核验的操作，升级未开始。请先点击「一键恢复连接」，再检查更新；不会重发原任务。");
     }
     await this.phase("waiting_for_idle", availableVersion);
@@ -432,7 +433,7 @@ export class AgentAutoUpdater {
     }
     this.pendingRuntimeVersion = undefined;
     this.options.onRuntimePhase?.("preparing", target.version);
-    const activate = await (this.options.prepareRuntime ?? prepareManagedRuntime)({ dataDir: this.options.dataDir, controlPlaneUrl: this.options.controlPlaneUrl, target, ...(signal ? { signal } : {}) });
+    const activate = await (this.options.prepareRuntime ?? prepareManagedRuntime)({ dataDir: this.options.dataDir, controlPlaneUrl: this.options.controlPlaneUrl, target, onPhase: phase => this.options.onRuntimePhase?.(phase, target.version), ...(signal ? { signal } : {}) });
     if (signal?.aborted) throw signal.reason;
     this.options.onRuntimePhase?.("waiting_for_idle", target.version);
     if (prepareOnly || !this.options.canUpdate()) return "busy";

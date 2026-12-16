@@ -1,3 +1,13 @@
+import { MAINTENANCE_INDEXES } from "./maintenance-indexes.js";
+import { ACCOUNT_DELETION_SCHEMA } from "./account-deletions.js";
+import { DEVIN_SCHEMA } from './devin-schema.js';
+import { ANTIGRAVITY_SCHEMA } from './antigravity-schema.js';
+import { FILE_TRANSFER_SCHEMA } from "./file-transfer-schema.js";
+import { PROJECT_IMAGE_POLICY_SCHEMA } from "./project-image-policy.js";
+import { CLOUD_IMAGE_QUOTA_SCHEMA } from "./cloud-image-quota-schema.js";
+import { CONCLUSION_SCHEMA, SEED_CONCLUSION_BACKFILL } from "./session-conclusions.js";
+import { DIRECTORY_REMINDER_SCHEMA } from "./directory-reminder-schema.js";
+import { PANEL_ARCHIVE_SCHEMA } from "./panel-archive-schema.js";
 import voiceDeploymentSchema from "./voice-deployment-schema.json" with { type: "json" };
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -808,7 +818,7 @@ export class ControlPlaneDatabase {
 
   private migrate(): void {
     const version = Number((this.sqlite.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
-    if (version > 73) throw new Error(`Database schema ${version} is newer than this binary`);
+    if (version > 76) throw new Error(`Database schema ${version} is newer than this binary`);
     let currentVersion = version;
     if (version < 1) {
       this.transaction(() => {
@@ -1725,6 +1735,69 @@ export class ControlPlaneDatabase {
         ON content_blobs(expires_at) WHERE deleted_at IS NULL;
         PRAGMA user_version=73`);
     });
+    // Public schema versions advance directly from 73 to 75.
+    if (version < 75) this.transaction(() => { this.sqlite.exec(PANEL_ARCHIVE_SCHEMA); this.sqlite.exec("PRAGMA user_version=75"); });
+    if (version < 76) this.transaction(() => {
+      this.sqlite.exec("DELETE FROM cursor_preferences; DELETE FROM cursor_native_options; PRAGMA user_version=76");
+    });
+    // Add the read-only preview operation without changing the frozen PG baseline.
+    this.transaction(() => {
+      const schema=this.get<{sql:string}>("SELECT sql FROM sqlite_master WHERE type='table' AND name='machine_operations'")!.sql;
+      if(!schema.includes("'directory.changes'")) {
+        const indexes=this.all<{sql:string}>("SELECT sql FROM sqlite_master WHERE tbl_name='machine_operations' AND type IN ('index','trigger') AND sql IS NOT NULL");
+        const revised=schema.replace("'worktree.remove'", "'worktree.remove','directory.changes'");
+        if(revised===schema)throw new Error('Unexpected machine operation schema');
+        this.sqlite.exec("ALTER TABLE machine_operations RENAME TO machine_operations_before_directory_changes");
+        this.sqlite.exec(revised);
+        this.sqlite.exec("INSERT INTO machine_operations SELECT * FROM machine_operations_before_directory_changes; DROP TABLE machine_operations_before_directory_changes");
+        for(const index of indexes)this.sqlite.exec(index.sql);
+      }
+      this.sqlite.exec(DIRECTORY_REMINDER_SCHEMA);
+      const seedConclusions = !this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conclusion_backfill'");
+      this.sqlite.exec(CONCLUSION_SCHEMA);
+      if (seedConclusions) this.sqlite.exec(SEED_CONCLUSION_BACKFILL);
+      this.sqlite.exec(CLOUD_IMAGE_QUOTA_SCHEMA);
+      this.sqlite.exec(FILE_TRANSFER_SCHEMA);
+      this.sqlite.exec(PROJECT_IMAGE_POLICY_SCHEMA);
+      if (!this.all<{name:string}>("PRAGMA table_info(logical_sessions)").some(column => column.name === "favorite_kind")) {
+        this.sqlite.exec("ALTER TABLE logical_sessions ADD COLUMN favorite_kind TEXT CHECK(favorite_kind IN ('main','worktree'))");
+      }
+    });
+    // Preserve project IDs and foreign keys while expanding the provider constraint.
+    const projectsSchema=this.get<{sql:string}>("SELECT sql FROM sqlite_master WHERE type='table' AND name='projects'")!.sql;
+    if(!projectsSchema.includes("'antigravity'")) {
+      this.sqlite.exec("PRAGMA foreign_keys=OFF");
+      try {this.transaction(()=>{
+        const revised=projectsSchema.replace(/CREATE TABLE ["`]?projects["`]?/i,'CREATE TABLE projects_antigravity').replace("'grok'","'grok','antigravity'");
+        if(!revised.includes("'antigravity'"))throw new Error('Unexpected projects provider constraint');
+        const indexes=this.all<{sql:string}>("SELECT sql FROM sqlite_master WHERE tbl_name='projects' AND type IN ('index','trigger') AND sql IS NOT NULL");
+        this.sqlite.exec(revised);
+        this.sqlite.exec("INSERT INTO projects_antigravity SELECT * FROM projects; DROP TABLE projects; ALTER TABLE projects_antigravity RENAME TO projects");
+        for(const index of indexes)this.sqlite.exec(index.sql);
+        if(this.all("PRAGMA foreign_key_check").length)throw new Error('Antigravity migration foreign-key violation');
+      });}finally{this.sqlite.exec("PRAGMA foreign_keys=ON");}
+    }
+    const devinProjects=this.get<{sql:string}>("SELECT sql FROM sqlite_master WHERE type='table' AND name='projects'")!.sql;
+    if(!devinProjects.includes("'devin'")) {
+      this.sqlite.exec("PRAGMA foreign_keys=OFF");
+      try {this.transaction(()=>{
+        const revised=devinProjects.replace(/CREATE TABLE ["`]?projects["`]?/i,'CREATE TABLE projects_devin').replace("'antigravity'","'antigravity','devin'");
+        if(!revised.includes("'devin'"))throw new Error('Unexpected projects provider constraint');
+        const indexes=this.all<{sql:string}>("SELECT sql FROM sqlite_master WHERE tbl_name='projects' AND type IN ('index','trigger') AND sql IS NOT NULL");
+        this.sqlite.exec(revised);
+        this.sqlite.exec("INSERT INTO projects_devin SELECT * FROM projects; DROP TABLE projects; ALTER TABLE projects_devin RENAME TO projects");
+        for(const index of indexes)this.sqlite.exec(index.sql);
+        if(this.all("PRAGMA foreign_key_check").length)throw new Error('Devin migration foreign-key violation');
+      });}finally{this.sqlite.exec("PRAGMA foreign_keys=ON");}
+    }
+    this.sqlite.exec(ACCOUNT_DELETION_SCHEMA);
+    this.sqlite.exec(DEVIN_SCHEMA);
+    this.sqlite.exec(ANTIGRAVITY_SCHEMA);
+    for (const sql of MAINTENANCE_INDEXES) this.sqlite.exec(sql);
+    // Additive metadata index: no message bodies are read to sort quick access.
+    this.sqlite.exec(`CREATE INDEX IF NOT EXISTS durable_events_message_time_idx
+      ON durable_events(logical_session_id,occurred_at DESC)
+      WHERE type IN ('item.started','item.completed')`);
   }
 
   transaction<T>(operation: () => T): T {
@@ -1879,7 +1952,18 @@ export class ControlPlaneDatabase {
   }
 
   expireTransientState(now = nowIso()): void {
-    this.run("DELETE FROM live_chat_messages WHERE observed_at<=?", Date.parse(now)-86400000);
+    const chatCutoff = Date.parse(now) - 86_400_000;
+    // A negative probe skips the writer lock. Recheck all predicates on writes.
+    if (!this.get(`SELECT 1 AS due WHERE
+      EXISTS (SELECT 1 FROM live_chat_messages WHERE observed_at<=?) OR
+      EXISTS (SELECT 1 FROM approvals WHERE state='pending' AND json_type(context_json,'$.expiresAt')='text' AND json_extract(context_json,'$.expiresAt')<=?) OR
+      EXISTS (SELECT 1 FROM pairing_transactions WHERE status IN ('pending','confirmed') AND expires_at<=?) OR
+      EXISTS (SELECT 1 FROM enrollment_transactions WHERE status IN ('created','claimed','confirmed') AND expires_at<=?) OR
+      EXISTS (SELECT 1 FROM control_leases WHERE state='active' AND expires_at<=?) OR
+      EXISTS (SELECT 1 FROM agent_challenges WHERE expires_at<=? OR consumed_at IS NOT NULL) OR
+      EXISTS (SELECT 1 FROM agent_tickets WHERE expires_at<=? OR consumed_at IS NOT NULL)`,
+      chatCutoff, now, now, now, now, now, now)) return;
+    this.run("DELETE FROM live_chat_messages WHERE observed_at<=?", chatCutoff);
     this.transaction(() => {
       this.run(`UPDATE approvals SET state='rejected',version=version+1,decided_at=?
         WHERE state='pending' AND json_type(context_json,'$.expiresAt')='text' AND json_extract(context_json,'$.expiresAt')<=?`, now, now);

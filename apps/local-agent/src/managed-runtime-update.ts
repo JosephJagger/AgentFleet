@@ -1,12 +1,10 @@
 import { withVersionLock } from "./version-cleanup.js";
-import { retryUpdateDownload } from "./update-network.js";
+import { downloadRuntime } from "./runtime-download.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { expectedCodexSchemaHash } from "./constants.js";
 import { loadRuntimeProfile } from "./runtime-profile.js";
@@ -32,7 +30,7 @@ export function parseManagedRuntimeTarget(value: unknown): ManagedRuntimeTarget 
   return target;
 }
 /** Download and verify only. The caller owns the idle/drain gate and rollback transaction. */
-export async function prepareManagedRuntime(options: { dataDir: string; controlPlaneUrl: string; target: ManagedRuntimeTarget; signal?: AbortSignal }): Promise<() => Promise<void>> {
+export async function prepareManagedRuntime(options: { dataDir: string; controlPlaneUrl: string; target: ManagedRuntimeTarget; signal?: AbortSignal; onPhase?: (phase: string) => void }): Promise<() => Promise<void>> {
   return withVersionLock(options.dataDir, () => prepareRuntimeLocked(options));
 }
 
@@ -98,19 +96,18 @@ async function prepareRuntimeLocked(options: Parameters<typeof prepareManagedRun
   const executable = join(stage, process.platform === "win32" ? "codex.exe" : "codex");
   let committed = false;
   try {
+    const cache = join(options.dataDir, "runtime-downloads");
+    await mkdir(cache, {recursive:true, mode:0o700});
+    if (await realpath(cache) !== resolve(cache)) throw new AgentError("RUNTIME_PATH_UNSAFE", "下载缓存目录包含链接");
     const helperHash = await stageSandboxHelper(options.dataDir, stage, process.platform, process.arch, target.version, options.controlPlaneUrl, target.sandboxHelper);
-    await stageCodeModeHost(stage, target.version, options.controlPlaneUrl, target.codeModeHosts?.[platform], false, options.signal);
-    await retryUpdateDownload(async () => {
-      await rm(executable, { force: true });
-    const signal = AbortSignal.any([AbortSignal.timeout(180_000), ...(options.signal ? [options.signal] : [])]);
-    const response = await fetch(new URL(`/downloads/managed-codex/${artifact.file}`, options.controlPlaneUrl), { signal, redirect: "error" });
-    if (!response.ok || !response.body) throw new AgentError("RUNTIME_DOWNLOAD_FAILED", `托管运行时下载失败 HTTP ${response.status}`);
-    let bytes = 0; const hash = createHash("sha256");
-    const bounded = new Transform({ transform(chunk: Buffer, _encoding, callback) { bytes += chunk.length; if (bytes > artifact.size) callback(new Error("托管程序大小超限")); else { hash.update(chunk); callback(null, chunk); } } });
-    const chunks = async function* () { const reader = response.body!.getReader(); try { while (true) { const next = await reader.read(); if (next.done) break; yield next.value; } } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); } };
-    await pipeline(chunks(), bounded, createWriteStream(executable, { flags: "wx", mode: 0o700 }));
-    if (bytes !== artifact.size || hash.digest("hex") !== artifact.sha256) throw new AgentError("RUNTIME_CHECKSUM_FAILED", "托管程序 SHA-256 不一致，已保留原运行时");
-    }, options.signal);
+    await stageCodeModeHost(stage, target.version, options.controlPlaneUrl, target.codeModeHosts?.[platform], false, options.signal,
+      {cacheDir:cache, ...(options.onPhase ? {onPhase:options.onPhase} : {})});
+    const cachedBinary = join(cache, `${artifact.sha256}.part`);
+    await downloadRuntime({url:new URL(`/downloads/managed-codex/${artifact.file}`, options.controlPlaneUrl),
+      path:cachedBinary, size:artifact.size, sha256:artifact.sha256, ...(options.signal ? {signal:options.signal} : {}),
+      onProgress:percent => options.onPhase?.(`downloading_runtime:${percent}`)});
+    options.onPhase?.("validating_runtime");
+    await copyFile(cachedBinary, executable);
     await chmod(executable, 0o700);
     const env = { ...process.env, CODEX_HOME: join(stage, "validation-home") };
     await mkdir(env.CODEX_HOME, { mode: 0o700 });
@@ -130,6 +127,8 @@ async function prepareRuntimeLocked(options: Parameters<typeof prepareManagedRun
     await writeFile(temporary, JSON.stringify(prepared), { flag: "wx", mode: 0o600 });
     await rename(temporary, preparedPath);
     committed = true;
+    await rm(cachedBinary, {force:true}).catch(() => undefined);
+    if (codeMode) await rm(join(cache, `${codeMode.sha256}.part`), {force:true}).catch(() => undefined);
     return activate(prepared);
   } finally { if (!committed) await rm(stage, { recursive: true, force: true }); }
 }

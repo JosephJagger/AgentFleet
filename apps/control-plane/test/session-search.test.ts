@@ -12,9 +12,9 @@ function fixture() {
   const db=new ControlPlaneDatabase(':memory:');const {workspaceId}=db.bootstrap(config);
   const principal=new AuthService(db,config).servicePrincipal('search-fixture');const registry=new RegistryService(db,config);
   const at=new Date().toISOString();
-  for(const [id,name,provider,online] of [['m1','CVN-78','codex','online'],['m2','B2A','claude','offline'],['m3','B52H','grok','online']]){
+  for(const [id,name,provider,online] of [['m1','DEMO-01','codex','online'],['m2','DEMO-02','claude','offline'],['m3','DEMO-03','grok','online']]){
     db.run(`INSERT INTO machines(machine_id,workspace_id,public_key_spki,public_key_fingerprint,name,platform,platform_release,architecture,agent_version,reachability,compatibility,command_types_json,last_heartbeat_at,created_at,updated_at) VALUES(?,?,?,?,?,'linux','24','x64','0.30.150',?,'compatible','["turn.start"]',?,?,?)`,id!,workspaceId,id!,id!,name!,online!,at,at,at);
-    db.run(`INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,provider,created_at,last_reported_at) VALUES(?,?,?,?,'HeraLens','/opt/HeraLens',?,?,?,?)`,id!,workspaceId,id!,id!,id!,provider!,at,at);
+    db.run(`INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,provider,created_at,last_reported_at) VALUES(?,?,?,?,'DemoStore','/opt/DemoStore',?,?,?,?)`,id!,workspaceId,id!,id!,id!,provider!,at,at);
   }
   db.run('UPDATE machines SET discovery_json=?',JSON.stringify({agentRuntimes:{claude:{installed:true},grok:{installed:true,state:'ready',version:'fixture',checkedAt:at,capabilities:{create:true}}}}));
   const pgFile=process.env.AGENTFLEET_TEST_PG_CONFIG;
@@ -39,7 +39,7 @@ test('global matches include offline hosts and all providers, ranking exact titl
   const result=await f.find('SSH 配置');
   assert.deepEqual(result.items.map(item=>item.id),[title.logicalSessionId,context.logicalSessionId]);
   assert.equal(result.items[1]!.online,false);assert.equal(result.items[1]!.provider,'claude');assert.equal(result.items[1]!.match,'message');assert.match(result.items[1]!.snippet,/SSH 配置/);
-  assert.equal((await f.find('B2A SSH')).items[0]!.id,context.logicalSessionId);
+  assert.equal((await f.find('DEMO-02 SSH')).items[0]!.id,context.logicalSessionId);
   assert.equal((await f.find('视频')).items[0]!.provider,'grok');
   assert.equal((await f.find('SSH',{machineId:'m1'})).items.length,1);
   assert.equal((await f.find('SSH',{provider:'grok'})).items.length,0);

@@ -39,8 +39,8 @@ it("preserves ordinary approval semantics and does not recognize a plan from pro
  expect(decide).toHaveBeenCalledWith("accept");
 });
 
-it("localizes plan consent and disables both decisions while delivery is in progress",()=>{
- setLocale("en");
+it("localizes plan consent and disables both decisions while delivery is in progress",async ()=>{
+ await setLocale("en");
  const decide=vi.fn();
  render(<ApprovalCard approval={approval()} provider="claude" busy onDecide={decide}/>);
  fireEvent.click(screen.getByRole("button",{name:"Approve plan and start execution"}));

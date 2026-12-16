@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { subscribeToFleet } from './api';
+import { api, subscribeToFleet } from './api';
 import type { FleetSession } from './types';
 
 class Socket extends EventTarget {
@@ -77,17 +77,22 @@ it('late old-socket events cannot affect its replacement or replay stale output'
 it('unsubscribe removes all retry timers and browser event listeners', () => {
   const state = start(); Socket.instances[0].open();stop!();stop=undefined;
   state.onConnection.mockClear();
-  for(const name of ['online','offline','focus'])window.dispatchEvent(new Event(name));
+  for(const name of ['online','offline','focus','pageshow'])window.dispatchEvent(new Event(name));
   document.dispatchEvent(new Event('visibilitychange'));vi.advanceTimersByTime(120_000);
   expect(Socket.instances).toHaveLength(1);expect(state.onConnection).not.toHaveBeenCalled();expect(vi.getTimerCount()).toBe(0);
 });
 it('switching focus unsubscribes the previous session and hidden pages stop history subscriptions', () => {
   let id = 'a';
-  stop = subscribeToFleet(() => [{id,sessionSeq:3,projectionEpoch:1} as FleetSession], vi.fn(), vi.fn());
+  const focused = vi.fn(() => [{id,sessionSeq:3,projectionEpoch:1} as FleetSession]);
+  const subscription = subscribeToFleet(focused, vi.fn(), vi.fn());
+  stop = subscription;
   const socket = Socket.instances[0]; socket.open(); socket.message({type:'pong'});
-  id = 'b'; vi.advanceTimersByTime(1000);
+  vi.advanceTimersByTime(5000);
+  expect(focused).toHaveBeenCalledTimes(1);
+  id = 'b'; subscription.syncSubscriptions(); subscription.syncSubscriptions();
+  expect(socket.sent.filter(frame=>frame.type==='subscribe')).toHaveLength(2);
   expect(socket.sent).toContainEqual({type:'unsubscribe',logicalSessionId:'a'});
-  expect(socket.sent).toContainEqual({type:'subscribe',logicalSessionId:'b',lastAppliedSeq:3,projectionEpoch:1,notificationsOnly:true});
+  expect(socket.sent).toContainEqual({type:'subscribe',logicalSessionId:'b',lastAppliedSeq:3,projectionEpoch:1,notificationsOnly:true,snapshot:"revision-v1"});
   vi.spyOn(document,'visibilityState','get').mockReturnValue('hidden');
   document.dispatchEvent(new Event('visibilitychange'));
   expect(socket.sent.at(-1)).toEqual({type:'unsubscribe',logicalSessionId:'b'});
@@ -129,4 +134,68 @@ it('rejects baseless patches and clears old machine baselines on reconnect', () 
   expect(onChange).toHaveBeenCalledTimes(count);
   current.message({type:'machine.changed',machine:{machineId:'host',name:'New'}});
   expect(onChange.mock.calls.at(-1)?.[0].machine.name).toBe('New');
+});
+
+it('recovers after a missed online event when a suspended mobile tab returns to foreground', () => {
+  const state = start();
+  Socket.instances[0].open();
+  window.dispatchEvent(new Event('offline'));
+  vi.advanceTimersByTime(120_000);
+  expect(Socket.instances).toHaveLength(1);
+  // Mobile browsers can restore connectivity while suspended without firing "online".
+  document.dispatchEvent(new Event('visibilitychange'));
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(2);
+  Socket.instances[1].open();
+  expect(state.onConnection).toHaveBeenLastCalledWith(true);
+});
+
+it('recovers from a stale navigator.onLine=false once a same-origin API call succeeds', async () => {
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ authenticated: true, clientSessionId: 'cs1' }), { status: 200 })));
+  const state = start();
+  expect(Socket.instances).toHaveLength(0);
+  expect(state.onConnection).toHaveBeenLastCalledWith(false);
+  // Visibility alone respects navigator.onLine === false while truly offline.
+  window.dispatchEvent(new Event('pageshow'));
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(0);
+  // Once HTTP traffic to the control plane succeeds, WebSocket reconnects immediately.
+  await api.agentReleaseStatus();
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(1);
+  Socket.instances[0].open();
+  expect(state.onConnection).toHaveBeenLastCalledWith(true);
+});
+
+it('retires a silently closed socket on pageshow and periodic probe when the close event was dropped', () => {
+  const state = start();
+  const first = Socket.instances[0];
+  first.open();
+  first.message({ type: 'pong' });
+  // Simulate iOS closing the underlying socket in background without delivering a close event.
+  first.readyState = 3;
+  window.dispatchEvent(new Event('pageshow'));
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(2);
+  const second = Socket.instances[1];
+  second.open();
+  second.message({ type: 'pong' });
+  second.readyState = 3;
+  vi.advanceTimersByTime(25_001);
+  expect(Socket.instances).toHaveLength(3);
+  Socket.instances[2].open();
+  expect(state.onConnection).toHaveBeenLastCalledWith(true);
+});
+
+it('skips identical initial snapshots but reconciles changed detail and real approval notices', () => {
+  const changed = vi.fn();
+  stop = subscribeToFleet([{id:'s',detailRevision:'same'} as FleetSession], changed, vi.fn());
+  const socket = Socket.instances[0]; socket.open(); changed.mockClear();
+  socket.message({type:'snapshot',logicalSessionId:'s',detailRevision:'same'});
+  expect(changed).not.toHaveBeenCalled();
+  socket.message({type:'snapshot',logicalSessionId:'s',detailRevision:'new'});
+  socket.message({type:'approval.changed',logicalSessionId:'s'});
+  socket.message({type:'snapshot',session:{logicalSessionId:'s'}});
+  expect(changed.mock.calls.map(([notice])=>notice.type)).toEqual(['snapshot','approval.changed','snapshot']);
 });

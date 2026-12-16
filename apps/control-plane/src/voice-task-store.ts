@@ -1,3 +1,4 @@
+import { assertPanelAccess, visibleSession } from "./panel-visibility.js";
 import type {ControlPlaneDatabase} from './db.js';
 import type {RegistryService} from './registry.js';
 import type {Principal} from './auth.js';
@@ -15,7 +16,7 @@ export class VoiceTaskStore {
  constructor(private db:ControlPlaneDatabase,private registry:RegistryService){}
  get(principal:Principal,id:string) {
   const todo=this.db.get<VoiceTodo>('SELECT * FROM panel_voice_todos WHERE todo_id=? AND workspace_id=? AND user_id=?',id,principal.workspaceId,principal.userId);
-  invariant(todo,404,'VOICE_TODO_NOT_FOUND','没有此语音待办');return todo;
+  invariant(todo,404,'VOICE_TODO_NOT_FOUND','没有此语音待办');if(todo.session_id)assertPanelAccess(this.db,principal,'session',todo.session_id,true);return todo;
  }
  save(principal:Principal,input:{intent:unknown;sessionId?:unknown;key:unknown},voiceId:string|null=null) {
   invariant(typeof input.intent==='string'&&input.intent.trim().length>0&&input.intent.length<=20000,400,'VOICE_TODO_INPUT','待办内容不能为空且不能超过 20000 字符');
@@ -144,7 +145,8 @@ export class VoiceTaskStore {
    try{anchor=JSON.parse(Buffer.from(options.cursor,'base64url').toString('utf8'));}catch{invariant(false,400,'VOICE_TODO_CURSOR','分页标识无效');}
    invariant(anchor&&typeof anchor.createdAt==='string'&&typeof anchor.todoId==='string',400,'VOICE_TODO_CURSOR','分页标识无效');
   }
-  const filter=options.view==='all'?'':"AND NOT EXISTS (SELECT 1 FROM panel_voice_todo_resolutions x WHERE x.todo_id=t.todo_id) AND (t.state='pending' OR (t.state='dispatched' AND (r.state NOT IN ('completed','failed','interrupted') OR r.acknowledged_at IS NULL)))";
+  const visibility=` AND (t.session_id IS NULL OR EXISTS(SELECT 1 FROM logical_sessions s WHERE s.logical_session_id=t.session_id AND ${visibleSession()}))`;
+  const filter=visibility+(options.view==='all'?'':"AND NOT EXISTS (SELECT 1 FROM panel_voice_todo_resolutions x WHERE x.todo_id=t.todo_id) AND (t.state='pending' OR (t.state='dispatched' AND (r.state NOT IN ('completed','failed','interrupted') OR r.acknowledged_at IS NULL)))");
   const cursorFilter=anchor?' AND (t.created_at<? OR (t.created_at=? AND t.todo_id<?))':'';
   const rows=this.db.all<VoiceTodo>(`SELECT t.* FROM panel_voice_todos t LEFT JOIN panel_voice_task_records r USING(todo_id) WHERE t.workspace_id=? AND t.user_id=? ${filter}${cursorFilter} ORDER BY t.created_at DESC,t.todo_id DESC LIMIT 21`,principal.workspaceId,principal.userId,...(anchor?[anchor.createdAt,anchor.createdAt,anchor.todoId]:[]));
   const total=this.db.get<{n:number}>(`SELECT count(*) n FROM panel_voice_todos t LEFT JOIN panel_voice_task_records r USING(todo_id) WHERE t.workspace_id=? AND t.user_id=? ${filter}`,principal.workspaceId,principal.userId)!.n;

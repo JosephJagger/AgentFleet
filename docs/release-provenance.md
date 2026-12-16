@@ -12,7 +12,7 @@ A worktree protects source edits from another worktree. It does not protect a sh
    # Or --mode control-plane for backend + web, --mode full for a full application build.
    ```
 
-   This requires a completely clean main worktree (including untracked files), exports the exact full commit with `git archive` into a temporary build directory, pins the current live image, and writes a receipt only after a successful build and recheck. Ignored local secrets and generated files never enter the archive. The receipt binds the source SHA/tree, base image, build mode and resulting immutable image digest. Full builds preserve the pinned live image’s versioned downloads, reject conflicting immutable filenames, and replace only the two mutable manifests (`manifest.json` and `codex-manifest.json`). Application changes outside the chosen build mode are rejected. For the initial PostgreSQL cutover, `--with-identity` builds both services from that same archive and records both immutable images and live base images; ordinary publication refuses these paired artifacts unless explicitly using the PostgreSQL template-only `--with-identity` workflow below.
+   This requires a completely clean main worktree (including untracked files), exports the exact full commit with `git archive` into a temporary build directory, pins the current live image, and writes a receipt only after a successful build and recheck. Ignored local secrets and generated files never enter the archive. The receipt binds the source SHA/tree, base image, build mode and resulting immutable image digest. Full builds preserve the pinned live image’s versioned downloads, reject conflicting immutable filenames, and replace only the two mutable manifests (`manifest.json` and `codex-manifest.json`). Application changes outside the chosen build mode are rejected. For a paired release, `--with-identity` builds both services from that same archive and records both immutable images and live base images. Publish the pair through the initial engine cutover or the PostgreSQL identity workflow below.
 
 3. Publish the printed image tag/digest from the same canonical worktree:
 
@@ -72,13 +72,23 @@ Active work returns exit 75 without stopping services or installing a fence. The
 
 Every phase is recorded in `cutover.json`. A failure leaves the sources stopped and admission fenced. `--engine-phase abort-before-traffic` can explicitly restart the unchanged original containers only before either new service was started, with an unchanged or recognized cutover environment. Once `trafficAttempted` is recorded, no SQLite rollback is allowed. Repair PostgreSQL or reconcile its new writes. The shared `database-owner.json` marker prevents normal publishers from reopening retired SQLite files; use the generated `publication.json` for future panel releases. Never clear the journal or owner marker to bypass a failed check.
 
-## Identity email-template updates on PostgreSQL
+## Paired identity publication on PostgreSQL
 
 For an existing PostgreSQL deployment, prepare with `--mode control-plane
 --with-identity` and publish with `--postgres-config /private/publication.json
 --image PREPARED_TAG --with-identity --wait-seconds 60`. This is limited to
-`accounts/email.py` and its tests since the live identity commit. Identity schema,
-settings and runtime changes still require a coordinated maintenance workflow.
+`accounts/email.py` and its tests since the live identity commit.
+
+For schema maintenance, review the full identity diff, then rehearse upgrading
+the live identity build to the prepared build on an isolated PostgreSQL
+database. Pass each reviewed pending Django migration in order as
+`--identity-migration app.migration_name` alongside `--with-identity`.
+The prepared image checks the actual pending sequence in PostgreSQL read-only
+mode before fencing and again after backups. This mode permits only forward,
+atomic migrations that add fields or create models. The identity entrypoint
+applies them during recreation before serving requests. Identity may be briefly
+unavailable during startup. A failed switch may have applied schema changes, so
+inspect both services and the migration history before reopening admission.
 
 The canonical publisher validates both receipts and live base images, drains voice
 and SSH streams under the shared fence, backs up both databases and the private

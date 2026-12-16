@@ -8,8 +8,8 @@ import { setLocale } from "../i18n";
 vi.mock("./ManagedUpgradeCenter", () => ({ ManagedUpgradeCenter: () => <div>Runtime policy</div> }));
 vi.mock("../lib/api", () => ({ api: { adminUsers: vi.fn(), adminUserAction: vi.fn(), release: vi.fn(), adminSystem: vi.fn() } }));
 const guest = { id: "u2", email: "guest@example.test", platformAdmin: false, disabled: false, createdAt: "2026-09-01T00:00:00Z", lastLoginAt: null, machineCount: 2 };
-beforeEach(() => {
-  setLocale("en");
+beforeEach(async () => {
+  await setLocale("en");
   vi.mocked(api.adminUsers).mockResolvedValue({ page: 1, pages: 2, total: 11, users: [{ ...guest, id: "owner", email: "owner@example.test", platformAdmin: true }, guest] });
   vi.mocked(api.adminUserAction).mockResolvedValue({ ok: true });
   vi.mocked(api.adminSystem).mockResolvedValue({ authMode: "email", registration: "email-verification" });

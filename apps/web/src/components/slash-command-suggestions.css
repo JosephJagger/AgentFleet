@@ -59,7 +59,7 @@
   border: 1px solid currentColor;
   border-radius: 5px;
   color: inherit;
-  font-weight: 600;
+  font-weight: var(--fw-semibold);
 }
 .completion-floating .slash-command-list > button:hover:not(:disabled) {
   border-color: var(--ink);

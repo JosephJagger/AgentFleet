@@ -65,18 +65,7 @@ The explicit build copies the common platform scripts into the package, and
 no install/postinstall hooks. Always publish the tested tarball, not an unbuilt
 checkout, and never overwrite an existing npm version.
 
-The first package publication requires the npm owner to authenticate and complete
-npm's required account verification. Configure the package's trusted publisher for
-repository `JosephJagger/AgentFleet`, workflow `npm-release.yml`, and environment
-`npm-release` for later releases. The dispatch workflow defaults to verification
-only; publishing is permitted only from main and defaults to the `next` tag.
-See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/).
-
-Before promoting a candidate to `latest`, verify the published tarball with
-`node packaging/verify-npm-release.mjs <tested-tarball>`, then install that exact
-registry version in disposable environments with scripts disabled and verify
-help/version/argument handling. Real host pairing and service persistence need
-separate platform acceptance; fixture tests are not evidence of that acceptance.
+The manual installer workflow verifies supported platforms and produces a test tarball. It has no publishing job or registry credentials.
 
 Only after the npm package is public and verified, build the panel with
 `--build-arg VITE_NPM_INSTALL_AVAILABLE=true`. All panel Dockerfiles support this

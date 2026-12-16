@@ -145,3 +145,29 @@ it('a completed host operation without result does not keep a waiting notice', a
  view.rerender(<CodexOperationsPanel machine={machine} initialOperation="resetCards.read" onChanged={changed} hostOperations={[{id:'cards',type:'codex.host',state:'succeeded'} as HostOperation]}/>);
  expect(screen.queryByText('请求已提交，正在等待宿主机回执。')).toBeNull();
 });
+
+it('provider selection carries the inspected catalog version and requires fresh confirmation', async () => {
+ const machine={id:'host',reachability:'live',maintenanceCapabilities:['codex.host']} as Machine;
+ const changed=vi.fn();vi.mocked(api.hostCodexOperation).mockResolvedValue({id:'providers',state:'accepted'} as HostOperation);
+ const view=render(<CodexOperationsPanel machine={machine} initialOperation="providers.read" onChanged={changed}/>);
+ fireEvent.click(screen.getByText('Codex 工具与账号',{selector:'summary > span'}));
+ fireEvent.click(screen.getByRole('button',{name:'查看模型提供方配置'}));
+ await waitFor(()=>expect(changed).toHaveBeenCalledOnce());
+ view.rerender(<CodexOperationsPanel machine={machine} initialOperation="providers.read" onChanged={changed} hostOperations={[{id:'providers',type:'codex.host',state:'succeeded',createdAt:'2026-11-23',updatedAt:'2026-11-23',result:{codexResult:{operation:'providers.read',status:'available',rows:[{name:'version',detail:'a'.repeat(64),status:''},{name:'default',detail:'openai',status:'可修改'},{name:'custom',detail:'Example gateway',status:'customGateway · 可编辑'}]}}} as HostOperation]}/>);
+ fireEvent.click(screen.getByRole('button',{name:'设为默认: Example gateway'}));
+ const submit=screen.getByRole('button',{name:'设置默认模型提供方'});
+ expect((submit as HTMLButtonElement).disabled).toBe(true);
+ fireEvent.click(screen.getByLabelText('确认在此宿主机执行所选操作'));
+ fireEvent.click(submit);
+ await waitFor(()=>expect(api.hostCodexOperation).toHaveBeenLastCalledWith('host',{operation:'providers.default',arguments:{providerId:'custom',version:'a'.repeat(64),confirmed:true}},expect.any(String)));
+});
+
+it('queue view only offers native queue operations and reads without starting a turn', async () => {
+ vi.mocked(api.command).mockResolvedValue({command:{id:'native-queue'} as CommandReceipt});
+ render(<CodexOperationsPanel session={session} queueOnly initialOperation="nativeQueue.read" onChanged={vi.fn()}/>);
+ const options=Array.from((screen.getByLabelText('操作') as HTMLSelectElement).options).map(o=>o.value);
+ expect(options.sort()).toEqual(['nativeQueue.delete','nativeQueue.read','nativeQueue.reorder','nativeQueue.update']);
+ fireEvent.click(screen.getByText('Codex 工具与账号',{selector:'summary > span'}));
+ fireEvent.click(screen.getByRole('button',{name:'实验：查看原生队列'}));
+ await waitFor(()=>expect(api.command).toHaveBeenCalledWith(session.id,expect.objectContaining({type:'codex.manage',payload:{operation:'nativeQueue.read',arguments:{experimental:true}}})));
+});

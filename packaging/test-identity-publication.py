@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -47,5 +48,28 @@ class IdentityTests(unittest.TestCase):
             with patch.object(module.PostgresPublication, 'backup', side_effect=RuntimeError('dump failed')):
                 with self.assertRaisesRegex(RuntimeError, 'dump failed'): obj.prepare(db,'abc')
             self.assertFalse(hasattr(obj, 'override'))
+
+    def test_migration_plan_requires_an_exact_match_and_reads_database_url_from_stdin(self):
+        obj = IdentityPublication.__new__(IdentityPublication)
+        obj.root = Path(__file__).resolve().parents[1]
+        obj.image_id = 'sha256:identity'
+        obj.migrations = ['accounts.0002_new_model', 'accounts.0003_new_field']
+        obj.runtime = runtime()
+        obj.runtime['NetworkSettings'] = {'Networks': {'postgres-net': {}, 'identity-net': {}}}
+        obj.run = lambda *args: json.dumps([{'NetworkSettings': {'Networks': {'postgres-net': {}}}}])
+        db = type('DB', (), {'config': {'dumpContainer': 'pg'}})()
+
+        with patch.object(module.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(obj.migrations))) as inspect_plan:
+            obj.check_migration_plan(db)
+            args, kwargs = inspect_plan.call_args
+            self.assertIn('postgres-net', args[0])
+            self.assertNotIn('postgresql://db/identity', ' '.join(args[0]))
+            self.assertEqual(kwargs['input'], 'postgresql://db/identity\n')
+
+        with patch.object(module.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(obj.migrations[::-1]))):
+            with self.assertRaisesRegex(RuntimeError, 'approved sequence'):
+                obj.check_migration_plan(db)
 
 if __name__ == '__main__': unittest.main()

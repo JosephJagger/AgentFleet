@@ -1,3 +1,4 @@
+import { visibleSession } from "./panel-visibility.js";
 import { createHash } from "node:crypto";
 import type { ControlPlaneDatabase } from "./db.js";
 import type { Principal } from "./auth.js";
@@ -6,6 +7,12 @@ import { validImageUrl, validGeneratedImageUrl } from "./images.js";
 import type { SQLInputValue } from "node:sqlite";
 
 export const CLOUD_IMAGE_QUOTA = 50_000_000; // 50 decimal MB, encoded image content, per machine.
+const ORPHAN_IMAGE_REF = `(owner_type='command' AND NOT EXISTS (SELECT 1 FROM command_contents c WHERE c.command_id=owner_id AND c.deleted_at IS NULL AND c.expires_at>?)) OR
+      (owner_type='event' AND NOT EXISTS (SELECT 1 FROM content_blobs b WHERE b.payload_ref=owner_id AND b.deleted_at IS NULL AND b.expires_at>?))`;
+const ORPHAN_IMAGE = `data_url IS NOT NULL AND NOT EXISTS
+      (SELECT 1 FROM cloud_image_refs r WHERE r.machine_id=cloud_images.machine_id AND r.image_hash=cloud_images.image_hash)`;
+export const IMAGE_COLLECTION_DUE = `EXISTS (SELECT 1 FROM cloud_image_refs WHERE ${ORPHAN_IMAGE_REF})
+  OR EXISTS (SELECT 1 FROM cloud_images WHERE ${ORPHAN_IMAGE})`;
 const PREFIX = "agentfleet-image:";
 const MISSING = "[云端图片已清理或未保存；宿主机原生图片不受影响]";
 type Owner = "command" | "event";
@@ -31,6 +38,11 @@ function summarizeFileTypes(files: Array<{ relativePath: string; size: number }>
 export class CloudImages {
   constructor(private readonly db: ControlPlaneDatabase) {}
 
+  private quota(machineId: string): number {
+    return this.db.get<{ quota_bytes: number }>(`SELECT q.quota_bytes FROM cloud_image_quotas q
+      JOIN machines m ON m.workspace_id=q.workspace_id WHERE m.machine_id=?`, machineId)?.quota_bytes ?? CLOUD_IMAGE_QUOTA;
+  }
+
   private attachments(machineId:string, logicalSessionId?:string, executionSegmentId?:string) {
     const params:SQLInputValue[]=[machineId];if(logicalSessionId)params.push(logicalSessionId);if(executionSegmentId)params.push(executionSegmentId);
     const persisted=this.db.all<{commandId:string;logicalSessionId:string;relativePath:string;size:number;hash:string}>(`SELECT command_id AS commandId,logical_session_id AS logicalSessionId,relative_path AS relativePath,size_bytes AS size,content_hash AS hash FROM attachment_uploads WHERE machine_id=? AND cleaned_at IS NULL ${logicalSessionId?"AND logical_session_id=?":""} ${executionSegmentId?"AND execution_segment_id=?":""} ORDER BY command_id,relative_path`,...params);
@@ -50,10 +62,11 @@ export class CloudImages {
     const usage = this.db.get<{ usedBytes: number; imageCount: number }>("SELECT coalesce(sum(size_bytes),0) AS usedBytes,count(*) AS imageCount FROM cloud_images WHERE machine_id=? AND data_url IS NOT NULL", machineId)!;
     const pending = this.db.get<{ count: number }>(`SELECT count(DISTINCT r.owner_id) AS count FROM cloud_image_refs r JOIN command_projection p ON p.command_id=r.owner_id
       WHERE r.machine_id=? AND r.owner_type='command' AND p.state IN ('queued','accepted','dispatching','unknown')`, machineId)!.count;
+    const quotaBytes = this.quota(machineId);
     const attachmentGroups = this.attachments(machineId);
     const files = attachmentGroups.flatMap(group => group.files);
-    return { machineId, ...usage, fileCount: files.length, fileBytes: files.reduce((sum, file) => sum + file.size, 0), fileTypes: summarizeFileTypes(files), quotaBytes: CLOUD_IMAGE_QUOTA, revision: machine.cloud_image_revision,
-      level: usage.usedBytes >= CLOUD_IMAGE_QUOTA ? "full" : usage.usedBytes >= CLOUD_IMAGE_QUOTA * .8 ? "warning" : "normal",
+    return { machineId, ...usage, fileCount: files.length, fileBytes: files.reduce((sum, file) => sum + file.size, 0), fileTypes: summarizeFileTypes(files), quotaBytes, revision: machine.cloud_image_revision,
+      level: usage.usedBytes >= quotaBytes ? "full" : usage.usedBytes >= quotaBytes * .8 ? "warning" : "normal",
       pendingImageCommands: pending, canClear: pending === 0 && usage.imageCount > 0 };
   }
 
@@ -72,8 +85,10 @@ export class CloudImages {
       if (!row) {
         const size = Buffer.byteLength(url);
         const usage = this.db.get<{ bytes: number }>("SELECT coalesce(sum(size_bytes),0) AS bytes FROM cloud_images WHERE machine_id=? AND data_url IS NOT NULL", machineId)!.bytes;
-        if (mode !== "migration" && usage + size > CLOUD_IMAGE_QUOTA) {
-          invariant(mode !== "command", 409, "CLOUD_IMAGE_QUOTA_EXCEEDED", "这台主机的云端图片空间不足（上限 50 MB），请在主机页清理云端图片后重试；文字消息不受影响");
+        // Historical migrations run before additive quota metadata exists.
+        const quotaBytes = mode === "migration" ? CLOUD_IMAGE_QUOTA : this.quota(machineId);
+        if (mode !== "migration" && usage + size > quotaBytes) {
+          invariant(mode !== "command", 409, "CLOUD_IMAGE_QUOTA_EXCEEDED", `这台主机的云端图片空间不足（上限 ${quotaBytes >= 1_000_000_000 ? `${quotaBytes / 1_000_000_000} GB` : `${quotaBytes / 1_000_000} MB`}），请在主机页清理云端图片后重试；文字消息不受影响`);
           return "[云端图片空间已满，图片未同步；请在主机页清理云端图片，宿主机原图保留]";
         }
         this.db.run("INSERT INTO cloud_images(machine_id,image_hash,data_url,size_bytes,created_at) VALUES(?,?,?,?,?)", machineId, hash, url, size, new Date().toISOString());
@@ -154,11 +169,11 @@ export class CloudImages {
         coalesce(sum(i.size_bytes),0) AS cloudBytes,count(*) AS imageCount
       FROM refs r JOIN logical_sessions s ON s.logical_session_id=r.logical_session_id JOIN projects p USING(project_id)
       LEFT JOIN cloud_images i ON i.machine_id=s.machine_id AND i.image_hash=r.image_hash
-      WHERE s.machine_id=? AND s.deleted_at IS NULL AND s.logical_session_id>?
+      WHERE s.machine_id=? AND s.deleted_at IS NULL AND ${visibleSession()} AND s.logical_session_id>?
       GROUP BY s.logical_session_id,p.alias ORDER BY s.logical_session_id LIMIT 51`, machineId,machineId,machineId,machineId,after);
     type SessionUsage = {logicalSessionId:string;title:string;project:string;cloudBytes:number;imageCount:number;fileCount:number;fileBytes:number;files:Array<{relativePath:string;size:number}>};
     const merged=new Map<string,SessionUsage>(rows.map(row=>[row.logicalSessionId,{...row,fileCount:0,fileBytes:0,files:[]} ]));
-    for(const upload of this.attachments(machineId)) { const row=merged.get(upload.logicalSessionId)??this.db.get<{logicalSessionId:string;title:string;project:string}>(`SELECT s.logical_session_id AS logicalSessionId,s.title,p.alias AS project FROM logical_sessions s JOIN projects p USING(project_id) WHERE s.logical_session_id=? AND s.machine_id=? AND s.deleted_at IS NULL`,upload.logicalSessionId,machineId);if(!row)continue;const value:SessionUsage=merged.get(upload.logicalSessionId)??{cloudBytes:0,imageCount:0,fileCount:0,fileBytes:0,files:[],...row};value.fileCount+=upload.files.length;value.fileBytes+=upload.totalBytes;value.files.push(...upload.files);merged.set(upload.logicalSessionId,value); }
+    for(const upload of this.attachments(machineId)) { const row=merged.get(upload.logicalSessionId)??this.db.get<{logicalSessionId:string;title:string;project:string}>(`SELECT s.logical_session_id AS logicalSessionId,s.title,p.alias AS project FROM logical_sessions s JOIN projects p USING(project_id) WHERE s.logical_session_id=? AND s.machine_id=? AND s.deleted_at IS NULL AND ${visibleSession()}`,upload.logicalSessionId,machineId);if(!row)continue;const value:SessionUsage=merged.get(upload.logicalSessionId)??{cloudBytes:0,imageCount:0,fileCount:0,fileBytes:0,files:[],...row};value.fileCount+=upload.files.length;value.fileBytes+=upload.totalBytes;value.files.push(...upload.files);merged.set(upload.logicalSessionId,value); }
     const all=[...merged.values()].filter(row=>row.logicalSessionId>after).sort((a,b)=>a.logicalSessionId.localeCompare(b.logicalSessionId)).map(({files,...row})=>({...row,fileTypes:summarizeFileTypes(files)}));
     return { sessions: all.slice(0,50), nextCursor: all.length>50 ? all[49]!.logicalSessionId : null };
   }
@@ -167,7 +182,7 @@ export class CloudImages {
     this.stats(machineId, principal);
     const session=this.db.get<{contentEpoch:number;executionSegmentId:string;nativeThreadId:string}>(`SELECT s.content_epoch AS contentEpoch,e.execution_segment_id AS executionSegmentId,e.native_thread_id AS nativeThreadId
       FROM logical_sessions s JOIN execution_segments e ON e.logical_session_id=s.logical_session_id AND e.ended_at IS NULL
-      WHERE s.logical_session_id=? AND s.machine_id=? AND s.deleted_at IS NULL`,logicalSessionId,machineId);
+      WHERE s.logical_session_id=? AND s.machine_id=? AND s.deleted_at IS NULL AND ${visibleSession()}`,logicalSessionId,machineId);
     invariant(session?.nativeThreadId,409,"IMAGE_TARGET_INVALID","会话尚未绑定原生历史");
     invariant(!this.db.get(`SELECT 1 FROM commands c JOIN command_projection p USING(command_id) WHERE c.logical_session_id=? AND p.state IN ('queued','accepted','dispatching','unknown') LIMIT 1`,logicalSessionId),409,"IMAGE_COMMAND_PENDING","会话仍有排队、执行或结果不确定的操作");
     const rows=this.db.all<{commandId:string;hash:string}>("SELECT command_id AS commandId,image_hash AS hash FROM image_uploads WHERE machine_id=? AND logical_session_id=? AND execution_segment_id=? AND cleaned_at IS NULL ORDER BY command_id,image_hash",machineId,logicalSessionId,session.executionSegmentId);
@@ -205,11 +220,8 @@ export class CloudImages {
 
   /** Retention and content-policy removal must release images too. Keep hashes as replay tombstones. */
   collect(timestamp = new Date().toISOString()) {
-    this.db.run(`DELETE FROM cloud_image_refs WHERE
-      (owner_type='command' AND NOT EXISTS (SELECT 1 FROM command_contents c WHERE c.command_id=owner_id AND c.deleted_at IS NULL AND c.expires_at>?)) OR
-      (owner_type='event' AND NOT EXISTS (SELECT 1 FROM content_blobs b WHERE b.payload_ref=owner_id AND b.deleted_at IS NULL AND b.expires_at>?))`, timestamp, timestamp);
-    this.db.run(`UPDATE cloud_images SET data_url=NULL,size_bytes=0,deleted_at=? WHERE data_url IS NOT NULL AND NOT EXISTS
-      (SELECT 1 FROM cloud_image_refs r WHERE r.machine_id=cloud_images.machine_id AND r.image_hash=cloud_images.image_hash)`, timestamp);
+    this.db.run(`DELETE FROM cloud_image_refs WHERE ${ORPHAN_IMAGE_REF}`, timestamp, timestamp);
+    this.db.run(`UPDATE cloud_images SET data_url=NULL,size_bytes=0,deleted_at=? WHERE ${ORPHAN_IMAGE}`, timestamp);
   }
 
   migrateInlineImages() {

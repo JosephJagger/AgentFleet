@@ -26,8 +26,12 @@ test("routine reconciliation readiness changes preserve valid in-flight native r
   const f = fixture(); t.after(() => f.broker.close());
   const pending = f.broker.read(binding, {});
   f.change({ ready: false }); f.receive(); assert.deepEqual(await pending, page());
-  assert.throws(() => f.broker.read(binding, {}), { code: "SUBAGENTS_HOST_OFFLINE" });
+  const duringSync = f.broker.read(binding, {});
   assert.equal(f.sent.length, 1);
+  f.change({ ready: true });
+  f.broker.reconciled("host", f.endpoint().key);
+  assert.equal(f.sent.length, 2);
+  f.receive(); assert.deepEqual(await duringSync, page());
 });
 
 test("native restart or transport epoch changes fence the pending result", async () => {
@@ -97,4 +101,47 @@ test("native reply whitelist prevents extra data leaks and validates paginated m
     const f = fixture(), read = f.broker.read(binding, {}); f.receive(value);
     await assert.rejects(read, { code: "SUBAGENTS_INVALID" }); f.broker.close();
   }
+});
+
+test("Swarm reads require a capable host and accept only native board fields", async t => {
+  const f = fixture();
+  t.after(() => f.broker.close());
+  const input = { view: "swarm" } as const;
+  assert.throws(() => f.broker.read(binding, input), { code: "SUBAGENTS_UNSUPPORTED" });
+  f.change({ swarm: true });
+  const board = { title: "Review", members: [{ name: "lead", role: "coordinator", model: "Neon", stopped: false }],
+    posts: [{ seq: 1, author: "lead", time: "09:42", text: "Ready" }], partial: false };
+  for (const data of [null, board]) {
+    const pending = f.broker.read(binding, input);
+    assert.equal(f.sent.at(-1)?.view, "swarm");
+    f.receive({ provider: "antigravity", board: data });
+    assert.deepEqual((await pending).board, data);
+  }
+  const rejected = f.broker.read(binding, input);
+  f.receive({ provider: "antigravity", board: { ...board, transcript: "unrelated" } });
+  await assert.rejects(rejected, { code: "SUBAGENTS_INVALID" });
+});
+
+test("a Swarm read waits for the same host to finish syncing and is sent once", async t => {
+  const f = fixture();
+  t.after(() => f.broker.close());
+  f.change({ ready: false, swarm: true });
+  const board = { provider: "antigravity", board: null };
+  const pending = f.broker.read(binding, { view: "swarm" });
+  assert.equal(f.sent.length, 0);
+  f.change({ ready: true });
+  f.broker.reconciled("host", {});
+  assert.equal(f.sent.length, 0);
+  f.broker.reconciled("host", f.endpoint().key);
+  f.broker.reconciled("host", f.endpoint().key);
+  assert.equal(f.sent.length, 1);
+  f.receive(board);
+  assert.deepEqual(await pending, board);
+
+  f.change({ ready: false });
+  const fenced = f.broker.read(binding, { view: "swarm" });
+  f.change({ ready: true, producerEpoch: "new-process" });
+  f.broker.reconciled("host", f.endpoint().key);
+  await assert.rejects(fenced, { code: "SUBAGENTS_TARGET_CHANGED" });
+  assert.equal(f.sent.length, 1);
 });

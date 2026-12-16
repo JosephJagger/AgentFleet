@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { detectClaude, detectClaudePermissionModes } from './claude-runtime.js';
 import { detectAcp } from './acp-providers.js';
-import { ACP_PROVIDER_IDS } from './provider-catalog.js';
+import { ACTIVE_ACP_PROVIDER_IDS } from './provider-catalog.js';
 import { AgentError } from './errors.js';
 import { verifyDetachedSignature } from './openpgp-verify.js';
 import type { StateStore } from './store.js';
@@ -152,14 +152,14 @@ export class ProviderRuntimeManager {
     const host=await this.deps.host();const state=this.state();
     let managedValid=false;if(state.current&&state.current.sdkVersion===CLAUDE_SDK_VERSION){try{await this.verify(state.current);managedValid=true;}catch{/* Report damaged files as unverified; never silently fall back. */}}
     const providers:Record<string,unknown>={codex:{...codex,policy:'existing',managedSupported:true},claude:{installed:state.mode==='host'?host.installed:managedValid,hostVersion:host.version,version:state.mode==='host'?host.version:state.current?.version??null,source:state.mode==='host'?'host':'managed',policy:state.mode,sdkVersion:CLAUDE_SDK_VERSION,compatibility:state.mode!=='host'?(managedValid?'protocol_checked':'unverified'):state.hostCompatibility?.version===versionOf(host.version)?state.hostCompatibility?.state??'unverified':'unverified',managedSupported:true,...state}};
-    for(const id of ACP_PROVIDER_IDS){const r=runtimes[id] as {version?:string;state?:string;checkedAt?:string}|undefined;let found:Awaited<ReturnType<typeof detectAcp>>=null;try{found=await this.deps.acp(id);}catch{/* A broken optional runtime must not hide successful activation or other providers. */}providers[id]={installed:Boolean(found),version:found?.version??null,source:'host',policy:'host',managedSupported:false,compatibility:found&&r?.version===found.version&&r.state==='ready'?'protocol_checked':'unverified',checkedAt:r?.checkedAt??null};}
+    for(const id of ACTIVE_ACP_PROVIDER_IDS){const r=runtimes[id] as {version?:string;state?:string;checkedAt?:string}|undefined;let found:Awaited<ReturnType<typeof detectAcp>>=null;try{found=await this.deps.acp(id);}catch{/* A broken optional runtime must not hide successful activation or other providers. */}providers[id]={installed:Boolean(found),version:found?.version??null,source:'host',policy:'host',managedSupported:false,compatibility:found&&r?.version===found.version&&r.state==='ready'?'protocol_checked':'unverified',checkedAt:r?.checkedAt??null};}
     return {checkedAt:new Date().toISOString(),providers};
   }
   async operate(value:unknown,operationId:string,origin:'manual'|'automatic'='manual',target?:{release:ManagedRelease;signal:AbortSignal;phase:(phase:ManagedPhase)=>Promise<void>;assertCurrent:()=>Promise<void>}):Promise<Record<string,unknown>> {
     this.controller.signal.throwIfAborted();
     const parsed=parseProviderRuntimeRequest(value);
     // Codex confirmations belong to the connection-service updater, never to the Claude runtime manager.
-    if(parsed.action==='confirm'||parsed.action==='install-managed'||parsed.action==='cancel-managed'||parsed.action==='rollback-managed')throw new AgentError('PROVIDER_REQUEST_UNSUPPORTED','此确认由连接服务更新器处理');
+    if(parsed.action==='update-native'||parsed.action==='confirm'||parsed.action==='install-managed'||parsed.action==='cancel-managed'||parsed.action==='rollback-managed')throw new AgentError('PROVIDER_REQUEST_UNSUPPORTED','此确认由连接服务更新器处理');
     let request:Exclude<typeof parsed,{action:'confirm'|'update'}>|{action:'update';provider:'claude';expectedRevision:number}=parsed;
     let userConfirmedUpdate=Boolean(target);
     if(this.busy)throw new AgentError('PROVIDER_UPDATE_BUSY','版本检查或更新正在进行');this.busy=true;

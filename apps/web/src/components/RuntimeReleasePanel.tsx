@@ -1,6 +1,7 @@
+import { useVisiblePoll } from "./useVisiblePoll";
 import { displayName } from "../lib/display-name";
 import { wordSpace, t, locale, localized, systemText } from "../i18n";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ArrowRight, CheckCircle2, RefreshCw } from "lucide-react";
 import { api, type RuntimeReleaseStatus } from "../lib/api";
 import type { Machine } from "../lib/types";
@@ -13,12 +14,15 @@ export function RuntimeReleasePanel({ machine }: { machine?: Machine }) {
   const [data, setData] = useState<RuntimeReleaseStatus>();
   const [error, setError] = useState(""); const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false); const [confirm, setConfirm] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    const refresh = async () => { try { const next = await api.runtimeRelease(controller.signal); if (!controller.signal.aborted) { setData(next); setError(""); } } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : t("读取升级状态失败")); } };
-    void refresh(); const timer = setInterval(() => void refresh(), 10_000);
-    return () => { controller.abort(); clearInterval(timer); };
+  const refresh = useCallback(async (signal: AbortSignal) => {
+    try {
+      const next = await api.runtimeRelease(signal);
+      if (!signal.aborted) { setData(next); setError(""); }
+    } catch (reason) {
+      if (!signal.aborted) setError(reason instanceof Error ? reason.message : t("读取升级状态失败"));
+    }
   }, []);
+  useVisiblePoll(true, 10_000, refresh);
   useEffect(() => { setConfirm(false); }, [machine?.id]);
   async function control(action: "check" | "pause" | "resume" | "rollback") {
     setBusy(true); setError(""); setNotice("");

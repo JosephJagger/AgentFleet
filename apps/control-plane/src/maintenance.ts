@@ -1,7 +1,9 @@
+import { visibleProject } from "./panel-visibility.js";
+import { pendingCommits } from "./pending-commits.js";
 import {retryRecoveryTarget,completeRetryRecovery} from "./session-recovery-state.js";
 import { parseManagedEligibility } from "./managed-provider.js";
 import { parseProviderRuntimeRequest,parseProviderRuntimeState } from "./provider-runtime-policy.js";
-import type { ProviderId } from "./provider-catalog.js";
+import { assertProviderCanCreateSession, isProviderId, type ProviderId } from "./provider-catalog.js";
 import { parseHostCodexOperation, sanitizeCodexResult } from "./codex-operations.js";
 import { CloudImages } from "./cloud-images.js";
 import type { ControlPlaneDatabase } from "./db.js";
@@ -10,17 +12,20 @@ import { invariant } from "./errors.js";
 import { parseWorktreeTarget } from "./worktrees.js";
 import { futureIso, newId, nowIso } from "./crypto.js";
 
-export const MAINTENANCE_TYPES = ["provider.runtime","connection.repair", "catalog.refresh", "agent.update", "runtime.reconnect", "diagnostics.collect", "session.reconcile", "commands.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"] as const;
+export const MAINTENANCE_TYPES = ["directory.changes","provider.runtime","connection.repair", "catalog.refresh", "agent.update", "runtime.reconnect", "diagnostics.collect", "session.reconcile", "commands.reconcile", "images.preview", "images.clean", "project.add", "codex.host", "versions.preview", "versions.clean", "worktree.create", "worktree.merge", "worktree.remove"] as const;
 export type MaintenanceType = (typeof MAINTENANCE_TYPES)[number];
 
-/**
- * Codex runtimes and the connection service are distributed by this panel, so choosing when they change is an
- * operator decision. Claude Code policy and the other agents stay with whoever owns the host.
- */
-export function requiresPlatformAdmin(type: string, nativeRequest: unknown): boolean {
-  if (type === "agent.update") return true;
-  if (type !== "provider.runtime") return false;
-  try { return parseProviderRuntimeRequest(nativeRequest).action === "confirm"; } catch { return false; }
+interface OperationRow {
+  operation_id: string;
+  machine_id: string;
+  type: string;
+  state: string;
+  request_json: string | null;
+  result_json: string | null;
+  error_json: string | null;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
 }
 
 /** Reject first-time takeovers before dispatch, including the legacy Claude configuration route. */
@@ -38,25 +43,33 @@ export function requireFirstManagedAdmission(discovery:Record<string,unknown>,re
   invariant(check?.state==='ready'&&Date.now()-Date.parse(check.checkedAt)<=6*60_000,409,'PROVIDER_AUTH_UNVERIFIED','暂时无法核验授权，请先重新检查安装与登录状态');
 }
 
+// Fold this indexed probe into existing reads, including an empty heartbeat.
+const EXPIRY_DUE = `CASE WHEN EXISTS (SELECT 1 FROM machine_operations WHERE expires_at<=? AND
+  (state IN ('accepted','running') OR (type='directory.changes' AND result_json IS NOT NULL))) THEN 1 ELSE 0 END`;
+
 export class MaintenanceService {
   constructor(private readonly db: ControlPlaneDatabase) {}
 
-  create(principal: Principal, machineId: string, type: string, mutationId: string, logicalSessionId?: string, previewOperationId?: string, projectTarget?: { provider?: ProviderId; path: string; alias: string; createDirectory: boolean }, nativeRequest?: unknown, admit?: () => void): Record<string, unknown> {
+  create(principal: Principal, machineId: string, type: string, mutationId: string, logicalSessionId?: string, previewOperationId?: string, projectTarget?: { provider?: ProviderId; providers?: ProviderId[]; path: string; alias: string; createDirectory: boolean }, nativeRequest?: unknown, admit?: () => void): Record<string, unknown> {
     invariant(MAINTENANCE_TYPES.includes(type as MaintenanceType),400,"INVALID_OPERATION","Unsupported machine operation");
     invariant(mutationId.length>=8 && mutationId.length<=200,400,"INVALID_MUTATION_ID","clientMutationId must be between 8 and 200 characters");
     let hostRequest: ReturnType<typeof parseHostCodexOperation> | undefined;
     if (type === "codex.host") { try { hostRequest = parseHostCodexOperation(nativeRequest); } catch { invariant(false,400,"INVALID_CODEX_OPERATION","此操作或参数不适用于主机级管理"); } }
+    const modelsOnly = type === "catalog.refresh" && nativeRequest !== undefined;
+    const catalogRequest = nativeRequest as {provider?:unknown;modelsOnly?:unknown}|null;
+    const modelProvider = modelsOnly ? catalogRequest?.provider : undefined;
+    if (modelsOnly) invariant(nativeRequest !== null && typeof nativeRequest === "object" && !Array.isArray(nativeRequest) && Object.keys(nativeRequest).every(key=>key==="modelsOnly" || key==="provider") && (modelProvider===undefined || modelProvider==="antigravity") && catalogRequest?.modelsOnly === true && logicalSessionId === undefined && previewOperationId === undefined && projectTarget === undefined,400,"INVALID_OPERATION_TARGET","Invalid model refresh request");
     const worktreeRequest = type.startsWith("worktree.") ? parseWorktreeTarget(type, nativeRequest) : undefined;
     const providerRequest = type === "provider.runtime" ? (() => {try{return parseProviderRuntimeRequest(nativeRequest);}catch{invariant(false,400,"INVALID_PROVIDER_RUNTIME_REQUEST","Invalid provider runtime request");}})() : undefined;
     return this.db.transaction(()=>{
       const previous=this.db.get<{operation_id:string;type:string;request_json:string|null}>("SELECT operation_id,type,request_json FROM machine_operations WHERE machine_id=? AND actor_client_session_id=? AND client_mutation_id=?",machineId,principal.clientSessionId,mutationId);
       if(previous) {
         const previousRequest = previous.request_json ? JSON.parse(previous.request_json) : {};
-        invariant(previous.type===type && (type!=="session.reconcile" || previousRequest.mode === (nativeRequest as {mode?:string}|undefined)?.mode) && (type!=="provider.runtime" || JSON.stringify(previousRequest)===JSON.stringify(providerRequest)) && (type!=="codex.host" || JSON.stringify(previousRequest)===JSON.stringify(hostRequest)) && (type!=="images.clean" || previousRequest.previewOperationId===previewOperationId) && previousRequest.logicalSessionId === logicalSessionId && (type!=="project.add" || JSON.stringify(previousRequest)===JSON.stringify(projectTarget)) && (!worktreeRequest || JSON.stringify(previousRequest)===JSON.stringify(worktreeRequest)),409,"IDEMPOTENCY_KEY_REUSE","clientMutationId belongs to another operation");
+        invariant(previous.type===type && (type!=="catalog.refresh" || ((previousRequest.modelsOnly === true) === modelsOnly && previousRequest.provider === modelProvider)) && (type!=="directory.changes" || previousRequest.reminderId === (nativeRequest as {reminderId?:string}|undefined)?.reminderId) && (type!=="session.reconcile" || previousRequest.mode === (nativeRequest as {mode?:string}|undefined)?.mode) && (type!=="provider.runtime" || JSON.stringify(previousRequest)===JSON.stringify(providerRequest)) && (type!=="codex.host" || JSON.stringify(previousRequest)===JSON.stringify(hostRequest)) && (type!=="images.clean" || previousRequest.previewOperationId===previewOperationId) && previousRequest.logicalSessionId === logicalSessionId && (type!=="project.add" || JSON.stringify(previousRequest)===JSON.stringify(projectTarget)) && (!worktreeRequest || JSON.stringify(previousRequest)===JSON.stringify(worktreeRequest)),409,"IDEMPOTENCY_KEY_REUSE","clientMutationId belongs to another operation");
         return this.get(principal,previous.operation_id);
       }
       admit?.();
-      const machine=this.db.get<{identity_state:string;reachability:string;maintenance_types_json:string;agent_version:string;discovery_json:string|null}>("SELECT identity_state,reachability,maintenance_types_json,agent_version,discovery_json FROM machines WHERE machine_id=? AND workspace_id=?",machineId,principal.workspaceId);
+      const machine=this.db.get<{identity_state:string;security_state:string;reachability:string;maintenance_types_json:string;agent_version:string;discovery_json:string|null}>("SELECT identity_state,security_state,reachability,maintenance_types_json,agent_version,discovery_json FROM machines WHERE machine_id=? AND workspace_id=?",machineId,principal.workspaceId);
       invariant(machine,404,"MACHINE_NOT_FOUND","Machine was not found");
       invariant(machine.identity_state==="active",409,"MACHINE_REVOKED","Machine was removed");
       invariant(machine.reachability==="online",409,"MACHINE_OFFLINE","Machine must be online");
@@ -66,10 +79,34 @@ export class MaintenanceService {
         invariant(version && (version[0]! > 0 || version[1]! > 30 || version[1] === 30 && version[2]! >= 141), 409, "AGENT_CAPABILITY_UNAVAILABLE", "请更新主机连接服务至 0.30.141 或更新版本，以使用自定义分支名称");
       }
       let target: Record<string,unknown> | null = null;
-      if(type === "provider.runtime") {
+      if (modelsOnly) {
+        const version = /^(\d+)\.(\d+)\.(\d+)$/.exec(machine.agent_version)?.slice(1).map(Number);
+        invariant(version && (version[0]! > 0 || version[1]! > 30 || version[1] === 30 && version[2]! >= 174),409,"AGENT_CAPABILITY_UNAVAILABLE","请先更新主机连接服务至 0.30.174 或更新版本，再重试加载模型。");
+        invariant(!this.db.get("SELECT 1 FROM machine_operations WHERE machine_id=? AND type='catalog.refresh' AND state IN ('accepted','running') AND expires_at>? LIMIT 1",machineId,nowIso()),409,"CATALOG_REFRESH_PENDING","模型正在加载，请稍后重试。");
+        if (modelProvider) {
+          invariant(version && (version[0]!>0 || version[1]!>30 || version[1]===30 && version[2]!>=194),409,"AGENT_CAPABILITY_UNAVAILABLE","请更新主机连接服务至 0.30.194 或更高版本，再读取最新模型。");
+        }
+        target = {modelsOnly:true,...(modelProvider?{provider:modelProvider}:{})};
+      } else if(type === "directory.changes") {
+        const request=nativeRequest as Record<string,unknown>|undefined;
+        invariant(request&&Object.keys(request).length===1&&typeof request.reminderId==="string"&&logicalSessionId===undefined&&previewOperationId===undefined&&projectTarget===undefined,400,"INVALID_OPERATION_TARGET","Invalid directory request");
+        const item=pendingCommits(this.db,principal,Date.now(),true).find(item=>item.id===request.reminderId&&item.machineId===machineId);
+        invariant(item,409,"REMINDER_CHANGED","提醒已变化，请刷新后重试");
+        const project=this.db.get<{external_id:string;sync_content:number}>("SELECT external_id,sync_content FROM projects WHERE project_id=? AND workspace_id=?",item.projectId,principal.workspaceId)!;
+        invariant(project.sync_content===1,409,"CONTENT_SYNC_DISABLED","请先开启此项目的内容同步");
+        target={reminderId:item.id,projectId:item.projectId,projectExternalId:project.external_id,cwd:item.projects[0]!.cwd};
+      } else if(type === "provider.runtime") {
         invariant(logicalSessionId === undefined && previewOperationId === undefined && projectTarget === undefined,400,"INVALID_OPERATION_TARGET","Runtime management does not accept session or project targets");
         invariant(!this.db.get("SELECT 1 FROM machine_operations WHERE machine_id=? AND type IN ('provider.runtime','agent.update','versions.clean') AND state IN ('accepted','running','unknown') LIMIT 1",machineId),409,"PROVIDER_OPERATION_PENDING","Wait for the previous runtime operation to finish");
         if(providerRequest?.action==='install-managed'||providerRequest?.action==='cancel-managed'||providerRequest?.action==='rollback-managed')invariant(JSON.parse(machine.discovery_json??'{}').managedProviderSupport===true,409,'AGENT_CAPABILITY_UNAVAILABLE','请先更新主机连接服务以管理托管版本');
+
+        if(providerRequest?.action==='update-native'){
+          const v=/^(\d+)\.(\d+)\.(\d+)$/.exec(machine.agent_version)?.slice(1).map(Number);
+          invariant(v&&(v[0]!>0||v[1]!>30||v[1]===30&&v[2]!>=186),409,'AGENT_CAPABILITY_UNAVAILABLE','请先更新连接服务至 0.30.186 或更高版本');
+          const native=JSON.parse(machine.discovery_json??'{}').agentRuntimes?.antigravity;
+          invariant(native?.installed===true,409,'PROVIDER_NOT_INSTALLED','请先在主机安装 Antigravity');
+          invariant(native.version===providerRequest.expectedVersion,409,'PROVIDER_VERSION_CHANGED','实际版本已变化，请刷新后重试');
+        }
         requireFirstManagedAdmission(JSON.parse(machine.discovery_json??'{}'),providerRequest!);
         target={...providerRequest!};
       } else if(type === "versions.preview" || type === "versions.clean") {
@@ -95,12 +132,22 @@ export class MaintenanceService {
         target={appServerEpoch:connection.app_server_epoch,commands,supersededMaintenanceOperationIds,sessions:sessions.map(row=>({logicalSessionId:row.logical_session_id,contentEpoch:row.content_epoch,executionSegmentId:row.execution_segment_id,nativeThreadId:row.native_thread_id,nativeTurnId:row.native_turn_id,previousAppServerEpoch:row.bound_app_server_epoch}))};
       } else if(worktreeRequest) {
         invariant(logicalSessionId === undefined && previewOperationId === undefined && projectTarget === undefined,400,"INVALID_OPERATION_TARGET","Worktree operations do not accept session targets");
+        if (type === "worktree.create" && isProviderId(worktreeRequest.provider)) {
+          assertProviderCanCreateSession(worktreeRequest.provider, machine.discovery_json);
+        }
         target={...worktreeRequest};
       } else if(type === "project.add") {
         invariant(projectTarget,400,"PROJECT_TARGET_REQUIRED","Project path and alias are required");
         invariant(projectTarget.path.length > 0 && projectTarget.path.length <= 4096,400,"PROJECT_PATH_INVALID","Project path is required");
         invariant(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(projectTarget.alias),400,"PROJECT_ALIAS_INVALID","Project alias must use letters, numbers, dot, underscore, or dash");
         invariant(logicalSessionId === undefined && previewOperationId === undefined,400,"INVALID_OPERATION_TARGET","Project creation does not accept a session target");
+        if (projectTarget.providers) {
+          invariant(machine.security_state === "normal", 409, "MACHINE_READ_ONLY", "主机当前为只读状态");
+          const available: unknown = JSON.parse(machine.discovery_json ?? "{}").projectRegistrationProviders;
+          invariant(Array.isArray(available), 409, "AGENT_CAPABILITY_UNAVAILABLE", "请先更新主机连接服务以支持多智能体项目");
+          invariant(projectTarget.providers.length > 0 && new Set(projectTarget.providers).size === projectTarget.providers.length &&
+            projectTarget.providers.every(provider => provider !== "cursor" && available.includes(provider)), 409, "AGENT_CAPABILITY_UNAVAILABLE", "所选智能体的主机识别状态已变化，请刷新后重试");
+        }
         target=projectTarget;
       } else if(type === "images.preview" || type === "images.clean") {
         invariant(typeof logicalSessionId === "string",400,"IMAGE_TARGET_REQUIRED","请选择有图会话");
@@ -130,22 +177,66 @@ export class MaintenanceService {
         target=retry ? retryRecoveryTarget(this.db,session.logical_session_id,String((nativeRequest as any).token)) : {...(dismiss?{mode:"dismiss"}:{}),appServerEpoch:connection.app_server_epoch,logicalSessionId:session.logical_session_id,contentEpoch:session.content_epoch,executionSegmentId:session.execution_segment_id,nativeThreadId:session.native_thread_id,...(recoverableReservation?{nativeTurnId:reservation.native_turn_id,previousAppServerEpoch:reservation.bound_app_server_epoch}:{})};
       } else invariant(logicalSessionId === undefined,400,"INVALID_OPERATION_TARGET","This operation does not accept a session target");
       const timestamp=nowIso();const operationId=newId("op");
-      this.db.run("INSERT INTO machine_operations(operation_id,machine_id,workspace_id,actor_client_session_id,client_mutation_id,type,state,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,'accepted',?,?,?)",operationId,machineId,principal.workspaceId,principal.clientSessionId,mutationId,type,timestamp,timestamp,futureIso(["codex.host","connection.repair","session.reconcile","images.preview","images.clean","versions.preview","versions.clean"].includes(type) ? 300 : 3600));
-      if(target) this.db.run("UPDATE machine_operations SET request_json=? WHERE operation_id=?",JSON.stringify(target),operationId);
+      const expiresAt = futureIso(modelsOnly ? 60 : ["directory.changes","codex.host","connection.repair","session.reconcile","images.preview","images.clean","versions.preview","versions.clean"].includes(type) ? 300 : 3600);
+      this.db.run("INSERT INTO machine_operations(operation_id,machine_id,workspace_id,actor_client_session_id,client_mutation_id,type,state,created_at,updated_at,expires_at,request_json) VALUES(?,?,?,?,?,?,'accepted',?,?,?,?)",
+        operationId,machineId,principal.workspaceId,principal.clientSessionId,mutationId,type,timestamp,timestamp,expiresAt,target ? JSON.stringify(target) : null);
       this.db.audit({workspaceId:principal.workspaceId,actorUserId:principal.userId,actorClientSessionId:principal.clientSessionId,machineId,action:"machine.operation.request",metadata:{operationId,type}});
-      return this.get(principal,operationId);
+      return { operationId, machineId, type, state: "accepted", result: null, error: null, createdAt: timestamp, updatedAt: timestamp, expiresAt };
     });
   }
 
   get(principal: Principal, operationId: string): Record<string, unknown> {
-    this.expire();
-    const row=this.db.get<{operation_id:string;machine_id:string;type:string;state:string;request_json:string|null;result_json:string|null;error_json:string|null;created_at:string;updated_at:string;expires_at:string}>("SELECT * FROM machine_operations WHERE operation_id=? AND workspace_id=?",operationId,principal.workspaceId);
+    const read = () => this.db.get<OperationRow>("SELECT * FROM machine_operations WHERE operation_id=? AND workspace_id=?",operationId,principal.workspaceId);
+    let row = read();
+    // Polling a live operation only needs its own row. Heartbeat offers still
+    // sweep all operations, including previews no longer being viewed.
+    if (row && row.expires_at <= nowIso() && (row.state === "accepted" || row.state === "running"
+      || (row.type === "directory.changes" && row.result_json !== null))) {
+      this.expire();
+      row = read();
+    }
     invariant(row,404,"OPERATION_NOT_FOUND","Operation was not found");
-    const result = row.result_json ? JSON.parse(row.result_json) : null;
+    return this.present(principal, row);
+  }
+
+  private present(principal: Principal, row: OperationRow): Record<string, unknown> {
+    let result = row.result_json ? JSON.parse(row.result_json) : null;
+    if (row.type === "catalog.refresh" && row.state === "succeeded" && result?.modelCatalogReadAt && row.expires_at > nowIso()) {
+      const provider=JSON.parse(row.request_json ?? "{}").provider;
+      if (provider==="antigravity") {
+        const machine=this.db.get<{discovery_json:string|null}>("SELECT discovery_json FROM machines WHERE machine_id=? AND workspace_id=?",row.machine_id,principal.workspaceId);
+        const reported=JSON.parse(machine?.discovery_json ?? "{}").agentRuntimes?.[provider]?.modelCatalogReadAt;
+        result.catalogReported=typeof reported==="string" && reported>=result.modelCatalogReadAt;
+      }
+    }
+    if (row.type === "directory.changes" && result !== null) {
+      const target=JSON.parse(row.request_json ?? "{}");
+      if (!this.db.get(`SELECT 1 FROM projects p WHERE p.project_id=? AND p.workspace_id=? AND p.sync_content=1 AND p.worktree_removed=0 AND ${visibleProject()}`, target.projectId, principal.workspaceId)) result=null;
+    }
     if (row.state === "succeeded" && ["worktree.create", "project.add"].includes(row.type) && result && typeof result === "object" && !Array.isArray(result)) {
       // The host knows its external ID; only the registry can resolve the panel
       // project. Resolve on read so a result arriving before hello also catches up.
       delete result.projectId;
+      if (row.type === "project.add" && Array.isArray(result.projects)) {
+        const target = JSON.parse(row.request_json ?? "{}");
+        const requested: { provider: ProviderId; externalId: string }[] = result.projects.flatMap((item: unknown) => {
+          if (!item || typeof item !== "object" || !("provider" in item) || !isProviderId(item.provider)
+            || !Array.isArray(target.providers) || !target.providers.includes(item.provider)
+            || !("projectExternalId" in item) || typeof item.projectExternalId !== "string") return [];
+          return [{ provider: item.provider, externalId: item.projectExternalId }];
+        });
+        const externalIds = [...new Set(requested.map(item => item.externalId))];
+        const matches = externalIds.length ? this.db.all<{project_id: string; external_id: string; provider: string; visible: number}>(
+          `SELECT p.project_id,p.external_id,p.provider,CASE WHEN ${visibleProject()} THEN 1 ELSE 0 END AS visible FROM projects p
+           WHERE p.workspace_id=? AND p.machine_id=? AND p.worktree_removed=0 AND p.external_id IN (${externalIds.map(() => "?").join(",")})`,
+          principal.workspaceId, row.machine_id, ...externalIds,
+        ) : [];
+        const projects = new Map(matches.map(project => [project.external_id, project]));
+        result.projects = requested.map(({ provider, externalId }) => {
+          const project = projects.get(externalId);
+          return { provider, ...(project?.provider === provider ? { projectId: project.project_id, visible: project.visible === 1 } : {}) };
+        });
+      }
       if (typeof result.projectExternalId === "string") {
         const target = row.request_json ? JSON.parse(row.request_json) : {};
         const project = this.db.get<{ project_id: string }>(
@@ -159,24 +250,44 @@ export class MaintenanceService {
   }
 
   list(principal: Principal, machineId: string): Record<string, unknown>[] {
-    invariant(this.db.get("SELECT 1 FROM machines WHERE machine_id=? AND workspace_id=?",machineId,principal.workspaceId),404,"MACHINE_NOT_FOUND","Machine was not found");
-    return this.db.all<{operation_id:string}>("SELECT operation_id FROM machine_operations WHERE machine_id=? ORDER BY created_at DESC LIMIT 100",machineId).map(row=>this.get(principal,row.operation_id));
+    const timestamp = nowIso();
+    const host = this.db.get<{due:number}>(`SELECT ${EXPIRY_DUE} AS due FROM machines WHERE machine_id=? AND workspace_id=?`,
+      timestamp, machineId, principal.workspaceId);
+    invariant(host,404,"MACHINE_NOT_FOUND","Machine was not found");
+    if (host.due) this.expire(timestamp);
+    const rows = this.db.all<OperationRow>(
+      "SELECT * FROM machine_operations WHERE machine_id=? AND workspace_id=? AND type!='directory.changes' ORDER BY created_at DESC LIMIT 100",
+      machineId, principal.workspaceId);
+    return rows.map(row => this.present(principal, row));
   }
 
   offers(machineId: string): Record<string, unknown>[] {
-    this.expire();
-    const machine=this.db.get<{maintenance_types_json:string}>("SELECT maintenance_types_json FROM machines WHERE machine_id=? AND identity_state='active'",machineId);
+    const timestamp = nowIso();
+    type Offer = {operation_id:string;type:string;expires_at:string;request_json:string|null};
+    const rows = this.db.all<({due:number} & (Offer | {operation_id:null}))>(
+      `SELECT probe.due,op.operation_id,op.type,op.expires_at,op.request_json
+       FROM (SELECT ${EXPIRY_DUE} AS due) probe
+       LEFT JOIN machine_operations op ON op.machine_id=? AND op.state IN ('accepted','running') AND op.expires_at>?
+       ORDER BY op.created_at LIMIT 25`, timestamp, machineId, timestamp);
+    if (rows[0]?.due) this.expire(timestamp);
+    const pending = rows.filter(row => row.operation_id !== null);
+    if (!pending.length) return [];
+    const discovery = pending.some(row => row.type === "project.add") ? ",discovery_json" : "";
+    const machine=this.db.get<{maintenance_types_json:string;discovery_json?:string|null}>(`SELECT maintenance_types_json${discovery} FROM machines WHERE machine_id=? AND identity_state='active'`,machineId);
     const supported:string[]=machine?JSON.parse(machine.maintenance_types_json):[];
-    return this.db.all<{operation_id:string;type:string;expires_at:string;request_json:string|null}>("SELECT operation_id,type,expires_at,request_json FROM machine_operations WHERE machine_id=? AND state IN ('accepted','running') AND expires_at>? ORDER BY created_at LIMIT 25",machineId,nowIso())
-      .filter(row=>supported.includes(row.type))
+    const batchProjectSupport = machine?.discovery_json && Array.isArray(JSON.parse(machine.discovery_json).projectRegistrationProviders);
+    return pending
+      .filter(row=>supported.includes(row.type) &&
+        (row.type !== "project.add" || batchProjectSupport || !Array.isArray(JSON.parse(row.request_json ?? "{}").providers)))
       .map(row=>({type:"maintenance.offer",operationId:row.operation_id,operationType:row.type,expiresAt:row.expires_at,...(row.request_json ? {recoveryTarget:JSON.parse(row.request_json)} : {}),
         ...(row.type === "commands.reconcile" ? {commands:this.db.all<{command_id:string}>(
           `SELECT c.command_id FROM commands c JOIN command_projection p ON p.command_id=c.command_id JOIN logical_sessions s ON s.logical_session_id=c.logical_session_id
            WHERE s.machine_id=? AND p.state='unknown' ORDER BY c.created_at LIMIT 20`,machineId).map(c=>c.command_id)} : {})}));
   }
 
-  private expire(): void {
-    const timestamp=nowIso();
+  private expire(timestamp = nowIso()): void {
+    // Preview content is short-lived and excluded from routine operation lists.
+    this.db.run("UPDATE machine_operations SET result_json=NULL WHERE type='directory.changes' AND result_json IS NOT NULL AND expires_at<=?",timestamp);
     this.db.run(`UPDATE machine_operations SET state=CASE WHEN state='accepted' THEN 'expired' ELSE 'unknown' END,
       error_json=?,updated_at=? WHERE state IN ('accepted','running') AND expires_at<=?`,
       JSON.stringify({code:"OPERATION_EXPIRED",message:"操作有效期已过；未执行的操作不会在重连后自动运行"}),timestamp,timestamp);
@@ -193,7 +304,7 @@ export class MaintenanceService {
       invariant(row.state===state,409,"OPERATION_ALREADY_TERMINAL","Operation already completed with a different outcome");return false;
     }
     const resultJson=result===undefined?null:JSON.stringify(result);
-    invariant(resultJson===null||Buffer.byteLength(resultJson)<=32_000,400,"OPERATION_RESULT_TOO_LARGE","Operation result exceeds limit");
+    invariant(resultJson===null||Buffer.byteLength(resultJson)<=(row.type==="directory.changes"?512_000:32_000),400,"OPERATION_RESULT_TOO_LARGE","Operation result exceeds limit");
     let safeError: {code:string;message:string}|null=null;
     if(error!==undefined&&error!==null) {
       invariant(typeof error==="object"&&!Array.isArray(error),400,"INVALID_OPERATION_ERROR","error must be an object");
@@ -236,6 +347,11 @@ export class MaintenanceService {
           this.db.run("UPDATE logical_sessions SET execution_state=?,active_turn_id=NULL,turn_control_version=turn_control_version+1,updated_at=? WHERE logical_session_id=?",String(recovery.status),nowIso(),target.logicalSessionId);
           this.db.audit({workspaceId:row.workspace_id,machineId,logicalSessionId:String(target.logicalSessionId),action:"session.manually_recovered",outcome:String(recovery.status),metadata:{operationId,nativeTurnId:recovery.nativeTurnId,source:"connection_repair"}});
         }
+      }
+      if(row.type === "directory.changes") {
+        const target=JSON.parse(row.request_json??"{}");
+        if(!this.db.get(`SELECT 1 FROM projects p WHERE p.project_id=? AND p.workspace_id=? AND p.sync_content=1 AND p.worktree_removed=0 AND ${visibleProject()}`,target.projectId,row.workspace_id)
+          || !this.db.get("SELECT 1 FROM machine_operations WHERE operation_id=? AND expires_at>?",operationId,nowIso())) persistedResult=null;
       }
       this.db.run("UPDATE machine_operations SET state=?,result_json=?,error_json=?,updated_at=? WHERE operation_id=?",state,persistedResult,safeError?JSON.stringify(safeError):null,nowIso(),operationId);
       this.db.audit({workspaceId:row.workspace_id,machineId,action:"machine.operation.result",outcome:state,metadata:{operationId}});

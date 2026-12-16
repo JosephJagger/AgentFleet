@@ -1,3 +1,4 @@
+import { assertPanelAccess } from "./panel-visibility.js";
 import type { Principal } from "./auth.js";
 import { AppError, invariant } from "./errors.js";
 import { newId, nowIso } from "./crypto.js";
@@ -164,6 +165,7 @@ export class ScheduledTasksService {
 
   setEnabled(principal: Principal, taskId: string, enabled: boolean): Record<string, unknown> {
     const task = this.task(principal, taskId);
+    if(enabled){assertPanelAccess(this.db,principal,"project",task.project_id);if(task.destination_session_id)assertPanelAccess(this.db,principal,"session",task.destination_session_id);}
     const nextAt = enabled ? nextOccurrence(JSON.parse(task.schedule_json) as Schedule, task.timezone, new Date(Date.now() - 1)) : null;
     invariant(!enabled || nextAt, 409, "SCHEDULE_COMPLETE", "One-time task has already passed");
     this.db.run("UPDATE scheduled_tasks SET enabled=?,next_at=?,updated_at=? WHERE task_id=?", enabled ? 1 : 0, nextAt, nowIso(), taskId);
@@ -252,6 +254,8 @@ export class ScheduledTasksService {
 
   private dispatchRun(run: RunRow, task: TaskRow): void {
     const principal = this.servicePrincipal;
+    assertPanelAccess(this.db,principal,"project",task.project_id);
+    if(task.destination_session_id)assertPanelAccess(this.db,principal,"session",task.destination_session_id);
     let sessionId = run.session_id;
     if (!sessionId && task.destination_kind === "existing") sessionId = task.destination_session_id;
     if (!sessionId && task.destination_kind === "new") {

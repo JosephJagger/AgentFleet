@@ -133,7 +133,7 @@ export class ResetRadar {
     void this.refresh(this.now(), !this.snapshot.historyBackfilled && !this.snapshot.error); this.timer = setInterval(() => void this.refresh(), 60_000); this.timer.unref();
   }
   async stop() { if (this.timer) clearInterval(this.timer); this.controller.abort(); await this.pending; }
-  status(now = this.now()): RadarStatus {
+  status(now = this.now(), includeTimeline = true): RadarStatus {
     this.prune(now);
     const configured = Boolean(this.token && this.aiKey), s = this.snapshot;
     const next = s.lastAttempt + HOUR;
@@ -141,7 +141,7 @@ export class ResetRadar {
       checkedAt: s.checkedAt ? new Date(s.checkedAt).toISOString() : null,
       nextCheckAt: configured ? new Date(Math.max(now, next)).toISOString() : null,
       message: !configured ? "重置信号数据源尚未配置" : s.error, dailyCalls: s.callDay === day(now) ? s.calls : 0,
-      timeline: s.posts.filter(p => p.analyzed).map(p => ({ id: p.post.id, publishedAt: p.post.created_at, summary: p.summary, signal: p.prediction?.signal ?? "none", ...(p.prediction?.condition ? { condition: p.prediction.condition } : {}), sourceUrl: `https://x.com/thsottiaux/status/${p.post.id}` })) };
+      timeline: (includeTimeline ? s.posts.filter(p => p.analyzed) : []).map(p => ({ id: p.post.id, publishedAt: p.post.created_at, summary: p.summary, signal: p.prediction?.signal ?? "none", ...(p.prediction?.condition ? { condition: p.prediction.condition } : {}), sourceUrl: `https://x.com/thsottiaux/status/${p.post.id}` })) };
   }
   // Operator-only, dated grant. Preserve actual spend; never carry extra quota into another day.
   private allowance(now: number): number {

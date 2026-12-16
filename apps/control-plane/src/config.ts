@@ -3,8 +3,10 @@ import { resolve } from "node:path";
 
 export interface ControlPlaneConfig {
   authMode?: "email" | "password";
+  accountDeletionRequestsEnabled?: boolean;
   djangoAuthUrl?: string;
   djangoAuthServiceToken?: string;
+  appleWebClientId?: string;
   host: string;
   port: number;
   databasePath: string;
@@ -95,6 +97,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ControlPlaneCo
   }
 
   const publicOrigin = new URL(env.PUBLIC_ORIGIN ?? "http://127.0.0.1:3000").origin;
+  const appleWebClientId = env.APPLE_WEB_CLIENT_ID?.trim();
+  if (appleWebClientId && (
+    authMode !== "email" || !publicOrigin.startsWith("https://") ||
+    env.APPLE_WEB_REDIRECT_URI !== new URL("/api/auth/apple/web/callback", publicOrigin).href ||
+    !bool(env.COOKIE_SECURE, true)
+  )) {
+    throw new Error("Apple web sign-in requires a secure email-mode panel and its exact Apple callback URL");
+  }
   const allowedOrigins = new Set(
     (env.ALLOWED_ORIGINS ?? publicOrigin)
       .split(",")
@@ -112,6 +122,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ControlPlaneCo
 
   return {
     authMode,
+    accountDeletionRequestsEnabled: env.ACCOUNT_DELETION_REQUESTS_ENABLED === "true",
     ...(djangoAuthUrl ? { djangoAuthUrl } : {}),
     ...(djangoAuthServiceToken ? { djangoAuthServiceToken } : {}),
     host: env.HOST ?? "127.0.0.1",
@@ -124,6 +135,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ControlPlaneCo
     ...(env.RUNTIME_RELEASE_DIR ? { runtimeReleaseDir: resolve(env.RUNTIME_RELEASE_DIR) } : {}),
     ...(proxyTrust ? { trustedProxies: proxyTrust } : {}),
     publicOrigin,
+    ...(appleWebClientId ? { appleWebClientId } : {}),
     allowedOrigins,
     adminEmail,
     adminPassword,

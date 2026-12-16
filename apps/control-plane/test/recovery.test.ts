@@ -350,7 +350,7 @@ test("v7 enrollment schema upgrades with explicit credential recovery fields", (
   });
   assert.equal(
     Number((upgraded.sqlite.prepare("PRAGMA user_version").get() as { user_version: number }).user_version),
-    73,
+    76,
   );
   const columns = upgraded.all<{ name: string }>("PRAGMA table_info(enrollment_transactions)").map((column) => column.name);
   assert.ok(columns.includes("credential_id"));
@@ -504,7 +504,7 @@ test("v4 through v8 migration freezes a Project with multiple legacy active Sess
   });
   assert.equal(
     Number((upgraded.sqlite.prepare("PRAGMA user_version").get() as { user_version: number }).user_version),
-    73,
+    76,
   );
   const reservation = upgraded.get<{
     state: string;
@@ -726,6 +726,12 @@ test("producer replay grants are connection-scoped, monotonic, and require a ret
   });
 
   const first = connect("connection-bounds-1", 1);
+  const untouched = "2000-01-01T00:00:00.000Z";
+  database.run(
+    `INSERT INTO producer_streams(machine_id,producer_epoch,updated_at,sealed)
+     VALUES(?,'already-sealed',?,1),(?,'previous-active',?,0)`,
+    machineId, untouched, machineId, untouched,
+  );
   registry.registerHello(
     first,
     hello(
@@ -737,6 +743,12 @@ test("producer replay grants are connection-scoped, monotonic, and require a ret
       [{ producerEpoch: "producer-old", firstRetainedHostSeq: 5, lastProducedHostSeq: 100, lastAckedHostSeq: 4 }],
     ),
   );
+  assert.equal(database.get<{updated_at:string}>(
+    "SELECT updated_at FROM producer_streams WHERE machine_id=? AND producer_epoch='already-sealed'", machineId,
+  )?.updated_at, untouched, "a hello must not rewrite previously sealed streams without grants");
+  assert.equal(database.get<{sealed:number}>(
+    "SELECT sealed FROM producer_streams WHERE machine_id=? AND producer_epoch='previous-active'", machineId,
+  )?.sealed, 1, "a newly superseded producer is still sealed");
   assert.deepEqual(
     { ...database.get<{ resume_through_host_seq: number | null; resume_connection_id: string | null; max_declared_host_seq: number }>(
       "SELECT resume_through_host_seq,resume_connection_id,max_declared_host_seq FROM producer_streams WHERE machine_id=? AND producer_epoch='producer-old'",
@@ -970,7 +982,7 @@ test("queue receipts converge, only proven pre-claim reconciliation refusal can 
 });
 
 
-test("WebSocket queue waits through repeated hello cycles and dispatches once after reconciliation", async t => {
+test("WebSocket queued and direct turns wait for reconciliation before starting once", async t => {
   const {app,db} = await buildControlPlane(config(":memory:"));
   const owner = seedQueuedCommand(db);
   await app.ready();
@@ -1046,7 +1058,35 @@ test("WebSocket queue waits through repeated hello cycles and dispatches once af
   await next("heartbeat.ack");
   assert.equal(db.all("SELECT * FROM dispatch_attempts").length,3,"terminal queue command is never offered again");
   assert.equal(messages.some(message => message.type === "command.offer"),false);
-  assert.ok(owner.workspaceId);
+  // Send a normal follow-up after the previous turn has finished.
+  const principal: Principal = {...owner, clientSessionId:"queue-client", email:"admin@example.test", csrfHash:"queue-csrf", expiresAt:new Date(Date.now()+60000).toISOString()};
+  const service = new CoordinationService(db, config(":memory:"));
+  const lease = service.acquireLease(principal, "queue-session");
+  const version = db.get<{thread_control_version:number}>("SELECT thread_control_version FROM logical_sessions WHERE logical_session_id='queue-session'")!.thread_control_version;
+  const {command} = service.createCommand(principal, "queue-session", {
+    type:"turn.start", clientMutationId:"ordinary-follow-up", controlLeaseId:lease.leaseId,
+    precondition:{executionSegmentId:"queue-segment", threadControlVersion:version, expectedActiveTurnId:null, projectLeaseVersion:1},
+    payload:{prompt:"follow-up"},
+  });
+  send({type:"heartbeat",capacity:"idle",activeTurns:0});
+  await next("heartbeat.ack");
+  const direct = await next("command.offer");
+  assert.equal((direct.command as Record<string,unknown>).commandId, command.commandId);
+  send({type:"command.ack",dispatchAttemptId:direct.dispatchAttemptId,state:"invalidated",detail:{code:"RECONCILIATION_INCOMPLETE"}});
+  assert.equal((await next("command.ack.confirmed")).state, "delivery_failed_before_claim");
+  hello.reconciliationStreams[0]!.throughHostSeq = 3;
+  send(hello);
+  await complete(await next("hello.ack"));
+  const retry = await next("command.offer");
+  assert.equal((retry.command as Record<string,unknown>).commandId, command.commandId);
+  assert.notEqual(retry.dispatchAttemptId, direct.dispatchAttemptId);
+  for (const state of ["claimed","invoking","responded","applied"]) {
+    send({type:"command.ack",dispatchAttemptId:retry.dispatchAttemptId,state,detail:{ok:true}});
+    await next("command.ack.confirmed");
+  }
+  send({type:"heartbeat",capacity:"idle",activeTurns:0});
+  await next("heartbeat.ack");
+  assert.equal(db.get<{n:number}>("SELECT count(*) AS n FROM dispatch_attempts WHERE command_id=?",String(command.commandId))!.n,2);
 });
 
 
@@ -1269,17 +1309,17 @@ for (const provider of ['codex','claude','cursor','grok','kimi','qwen','codebudd
   const {db,principal}=pendingRecoveryFixture(provider);
   try {
     const service=new SessionRecoveryService(db);
-    assert.equal(sessionActions(db,'retry-session','retry-client').start.reasonCode,'PROJECT_OUTCOME_UNKNOWN');
+    assert.equal(sessionActions(db,'retry-session','retry-client').start.reasonCode,provider === 'cursor' ? 'CURSOR_RUNTIME_RETIRED' : 'PROJECT_OUTCOME_UNKNOWN');
     const nativeBefore=db.get("SELECT * FROM execution_segments WHERE logical_session_id='retry-session'");
     const preview=service.inspect(principal,'retry-session');assert.equal(preview.canRetry,true);
     assert.equal(db.get<{execution_state:string}>("SELECT execution_state FROM logical_sessions")?.execution_state,'unknown','inspection never clears the lock');
     const operation=service.dismiss(principal,'retry-session',preview.token).operation;
-    assert.equal(sessionActions(db,'retry-session','retry-client').start.reasonCode,'PROJECT_OUTCOME_UNKNOWN','pending until host persists recovery');
+    assert.equal(sessionActions(db,'retry-session','retry-client').start.reasonCode,provider === 'cursor' ? 'CURSOR_RUNTIME_RETIRED' : 'PROJECT_OUTCOME_UNKNOWN','pending until host persists recovery');
     const maintenance=new MaintenanceService(db);
     const offer=maintenance.offers('retry-host').find(o=>o.operationId===operation.operationId)!;
     assert.equal((offer.recoveryTarget as {mode:string}).mode,'dismiss');
     maintenance.result('retry-host',String(operation.operationId),'succeeded',{recovered:true,nativeThreadId:'original-native-session',nativeTurnId:'old-turn',previousAppServerEpoch:'old-runtime',status:'interrupted'},null);
-    assert.equal(sessionActions(db,'retry-session','retry-client').start.allowed,true);
+    assert.equal(sessionActions(db,'retry-session','retry-client').start.allowed,provider !== "cursor");
     assert.deepEqual(db.get("SELECT * FROM execution_segments WHERE logical_session_id='retry-session'"),nativeBefore);
     assert.equal(db.get<{execution_state:string}>("SELECT execution_state FROM logical_sessions")?.execution_state,'interrupted');
     assert.equal(db.all('SELECT * FROM commands').length,0,'never replay a prompt');
@@ -1366,7 +1406,7 @@ for(const provider of ['codex','claude','cursor','grok','kimi','qwen','codebuddy
   const detail=JSON.parse(db.get<any>("SELECT detail_json FROM command_lifecycle ORDER BY lifecycle_id DESC LIMIT 1")!.detail_json);
   assert.equal(detail.resultKnown,false);assert.equal(detail.error.code,'RECOVERY_DISMISSED');
   assert.equal(db.get<any>("SELECT body_json FROM command_contents")!.body_json,'{"prompt":"keep my original task"}');
-  assert.equal(sessionActions(db,'retry-session','retry-client').start.allowed,true);
+  assert.equal(sessionActions(db,'retry-session','retry-client').start.allowed,provider !== "cursor");
   assert.deepEqual(db.get("SELECT * FROM execution_segments"),before);
   assert.equal(db.all("SELECT * FROM commands").length,1);assert.equal(db.all("SELECT * FROM durable_events").length,0);
  }finally{db.close();}
@@ -1451,5 +1491,51 @@ for(const native of [null,'host-preserved-native'])test(`first-message retry wit
   assert.equal(db.get<any>('SELECT execution_state FROM logical_sessions')!.execution_state,'idle');
   assert.equal(db.get<any>('SELECT native_thread_id FROM execution_segments')!.native_thread_id,native);
   assert.equal(db.get<any>('SELECT state FROM command_projection')!.state,'invalidated');assert.equal(db.all('SELECT * FROM commands').length,1);
+ }finally{db.close();}
+});
+
+test("crash-loop reconciliation accepts more than 32 retained epochs and still enforces the upper bound", t => {
+  const db = new ControlPlaneDatabase(":memory:"); t.after(() => db.close());
+  const cfg = config(":memory:"); const owner = db.bootstrap(cfg);
+  const machineId = "mach_many_epochs"; const timestamp = new Date().toISOString();
+  insertMachine(db, owner.workspaceId, machineId, timestamp);
+  const registry = new RegistryService(db, cfg);
+  const connection: AgentConnectionIdentity = { connectionId: "many-epochs", machineId, workspaceId: owner.workspaceId, transportGeneration: 1, publicKey: "test" };
+  db.run("INSERT INTO agent_connections(connection_id,machine_id,transport_generation,connected_at) VALUES(?,?,1,?)", connection.connectionId, machineId, timestamp);
+  const old = Array.from({ length: 33 }, (_, i) => ({ producerEpoch: `old-${i}`, throughHostSeq: 1 }));
+  const streams = [{ producerEpoch: "current", throughHostSeq: 0 }, ...old];
+  const hello = { producerEpoch: "current", appServerEpoch: "app", agentVersion: "0.30.172", codexVersion: "0.153.2",
+    schemaHash: "d3eace08be5dca386bfd1f1e8df650058b4113f1e10870a284d775d75517576a", credentialProtectionLevel: "software_protected" as const,
+    platform: "linux", platformRelease: "24.04", architecture: "x86_64", capacity: "idle" as const, projects: [], sessions: [], reconciliationStreams: streams,
+    resumeStreams: old.map(s => ({ producerEpoch: s.producerEpoch, firstRetainedHostSeq: 1, lastProducedHostSeq: 1, lastAckedHostSeq: 0 })) };
+  for (const bad of [
+    { producerEpoch: "missing-prefix", firstRetainedHostSeq: 2, lastProducedHostSeq: 2, lastAckedHostSeq: 0 },
+    { producerEpoch: "unproven-ack", firstRetainedHostSeq: 1, lastProducedHostSeq: 1, lastAckedHostSeq: 1 },
+  ]) assert.throws(() => registry.registerHello(connection, { ...hello, reconciliationStreams: [{producerEpoch:"current",throughHostSeq:0},{producerEpoch:bad.producerEpoch,throughHostSeq:bad.lastProducedHostSeq}], resumeStreams:[bad] }), /known healthy sealed stream/);
+  const ack = registry.registerHello(connection, hello);
+  assert.throws(() => registry.completeReconciliation(connection, ack.reconciliationId, streams), /reconcili|watermark|stream/i, "announcement alone cannot acknowledge retained events");
+  // Simulate durable event acknowledgements; announcement must have started at sequence one.
+  for (const stream of old) {
+    assert.equal(db.get<{next_expected_host_seq:number}>("SELECT next_expected_host_seq FROM producer_streams WHERE machine_id=? AND producer_epoch=?", machineId, stream.producerEpoch)?.next_expected_host_seq, 1);
+    db.run("UPDATE producer_streams SET next_expected_host_seq=2 WHERE machine_id=? AND producer_epoch=?", machineId, stream.producerEpoch);
+  }
+  registry.completeReconciliation(connection, ack.reconciliationId, streams);
+  assert.equal(registry.heartbeatPresentation(machineId).hostOnline, true);
+  assert.throws(() => registry.registerHello(connection, { ...hello, reconciliationStreams: Array.from({ length: 129 }, (_, i) => ({ producerEpoch: `epoch-${i}`, throughHostSeq: 0 })) }), /128 entries/);
+});
+
+
+for(const provider of ['codex','claude','antigravity','cursor','grok','kimi','qwen','codebuddy'])test(`discovered unknown session has no recovery task until pending work exists: ${provider}`,async()=>{
+ const f=unifiedRecoveryFixture();const {db,principal}=f;
+ try {
+  db.run('DELETE FROM project_turn_reservations');
+  db.run('UPDATE projects SET provider=?',provider);
+  db.run("UPDATE logical_sessions SET managed=0,execution_state='unknown',active_turn_id=NULL");
+  const {SessionRecoveryService}=await import('../src/session-recovery.js');const svc=new SessionRecoveryService(db);
+  const result=svc.inspect(principal,'retry-session');
+  assert.equal(result.canRetry,false);assert.equal(result.reasonCode,'RECOVERY_NOT_NEEDED');
+  assert.equal(db.all('SELECT * FROM machine_operations').length,0);
+  pendingCommand(f);
+  assert.equal(svc.inspect(principal,'retry-session').canRetry,true,'real pending commands still permit explicit recovery before takeover');
  }finally{db.close();}
 });

@@ -142,6 +142,7 @@ export interface ControlLeaseView {
 }
 
 export interface LogicalSessionSummary {
+  favoriteKind?: "main" | "worktree" | null;
   hostOnline?: boolean;
   runtimeSyncUntil?: number | null;
   claudePermissionModes?:string[];
@@ -180,6 +181,9 @@ export interface LogicalSessionSummary {
   controlLease: ControlLeaseView | null;
   updatedAt: string;
   lastTurnEndedAt?: string | null;
+  /** Latest conversation item, including user/agent messages and tool output; excludes host/control updates. */
+  lastMessageAt?: string | null;
+  createdAt?: string;
   managementRevision: number;
   codexProfileId: string;
   sessionCwd: string | null;
@@ -206,7 +210,9 @@ export interface AgentCapabilities {
   projectFiles?: boolean;
   generatedImageStreaming?: boolean;
   nativeSubagents?: boolean;
+  antigravitySwarmBoard?: boolean;
   realtimeVoice?: boolean;
+  accountVoiceSettings?: boolean;
   conversationHistory?: boolean;
   sshAccess?: boolean;
   sshRoutes?: boolean;
@@ -274,6 +280,7 @@ export interface AgentProjectHello {
   dirty?: boolean | null;
   worktreeBase?: string | null;
   worktreeRemoved?: boolean;
+  sharedRegistration?: true;
   leaseVersion: number;
 }
 
@@ -439,7 +446,7 @@ export type ServerToAgentMessage =
 
 export type ClientToServerMessage =
   | { type: "fleet.visibility"; visible: boolean }
-  | { type: "subscribe"; logicalSessionId: string; lastAppliedSeq?: number; projectionEpoch?: number; notificationsOnly?: boolean }
+  | { type: "subscribe"; logicalSessionId: string; lastAppliedSeq?: number; projectionEpoch?: number; notificationsOnly?: boolean; snapshot?: "revision-v1" }
   | { type: "unsubscribe"; logicalSessionId: string }
   | { type: "ping" };
 
@@ -467,11 +474,24 @@ export type ServerToClientMessage =
 const stringId = { type: "string", minLength: 1, maxLength: 200 } as const;
 
 export const apiSchemas = {
+  appleChallenge: {
+    body: { type: "object", additionalProperties: false, required: ["clientId"],
+      properties: { clientId: { type: "string", minLength: 1, maxLength: 255 } } },
+  },
+  appleVerify: {
+    body: { type: "object", additionalProperties: false, required: ["challengeId", "identityToken", "authorizationCode"],
+      properties: {
+        challengeId: { type: "string", pattern: "^[0-9a-f-]{36}$" },
+        identityToken: { type: "string", minLength: 1, maxLength: 6000 },
+        authorizationCode: { type: "string", minLength: 1, maxLength: 2048 },
+      } },
+  },
   requestCode: {
     body: {
       type: "object", additionalProperties: false, required: ["email"],
       properties: {
         email: { type: "string", minLength: 3, maxLength: 254 },
+        purpose: { type: "string", enum: ["login", "register"] },
         locale: { type: "string", enum: ["en", "zh", "zh-CN", "zh-TW", "ja", "ko", "de", "fr", "es", "it", "nl", "pt-BR"] },
       },
     },
@@ -482,6 +502,26 @@ export const apiSchemas = {
       properties: {
         challengeId: { type: "string", minLength: 36, maxLength: 36, pattern: "^[0-9a-f-]{36}$" },
         code: { type: "string", pattern: "^[0-9]{6}$" },
+      },
+    },
+  },
+  registerAccount: {
+    body: {
+      type: "object", additionalProperties: false, required: ["challengeId", "code", "username", "password"],
+      properties: {
+        challengeId: { type: "string", pattern: "^[0-9a-f-]{36}$" },
+        code: { type: "string", pattern: "^[0-9]{6}$" },
+        username: { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}$" },
+        password: { type: "string", minLength: 12, maxLength: 128 },
+      },
+    },
+  },
+  passwordAccountLogin: {
+    body: {
+      type: "object", additionalProperties: false, required: ["username", "password"],
+      properties: {
+        username: { type: "string", minLength: 3, maxLength: 32 },
+        password: { type: "string", minLength: 1, maxLength: 128 },
       },
     },
   },
@@ -520,6 +560,7 @@ export const apiSchemas = {
         alias: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
         createDirectory: { type: "boolean" },
         provider: { type: "string", enum: PROVIDER_IDS },
+        providers: { type: "array", minItems: 1, maxItems: PROVIDER_IDS.length, uniqueItems: true, items: { type: "string", enum: PROVIDER_IDS } },
         clientMutationId: { type: "string", minLength: 8, maxLength: 200 },
       },
     },

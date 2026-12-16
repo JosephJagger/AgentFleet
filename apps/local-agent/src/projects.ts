@@ -102,21 +102,52 @@ export async function addProject(store: StateStore, path: string, alias: string,
 
 /** Add an absolute host path, optionally creating its final directory first. */
 export async function addProjectFromPanel(store: StateStore, path: string, alias: string, createDirectory: boolean, provider: ProviderId = "codex"): Promise<ProjectRecord> {
+  return withPanelProject(store, path, createDirectory, requested => addProject(store, requested, alias, "explicit", provider));
+}
+
+export async function addProjectProvidersFromPanel(store: StateStore, path: string, alias: string, createDirectory: boolean, providers: readonly ProviderId[]): Promise<ProjectRecord[]> {
+  return withPanelProject(store, path, createDirectory, async requested => {
+    const directory = await resolveProject(requested, alias);
+    return store.addProjectProviders(directory, providers);
+  });
+}
+
+// Concurrent panel requests for the same directory share its creation/cleanup lane.
+const panelDirectoryOperations = new Map<string, Promise<unknown>>();
+
+async function withPanelProject<T>(store: StateStore, path: string, createDirectory: boolean, register: (path: string) => Promise<T>): Promise<T> {
   if (!isAbsolute(path)) throw new AgentError("PROJECT_PATH_INVALID", "project path must be absolute");
   const requested = resolve(path);
-  let created = false;
+  const canonicalParent = await realpath(dirname(requested));
+  const canonicalRequest = join(canonicalParent, basename(requested));
+  const key = process.platform === "win32" ? canonicalRequest.toLowerCase() : canonicalRequest;
+  const work = (panelDirectoryOperations.get(key) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+    let created = false;
+    try {
+      await lstat(requested);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !createDirectory) throw error;
+      try {
+        await mkdir(requested);
+        created = true;
+      } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+      }
+    }
+    try {
+      return await register(requested);
+    } catch (error) {
+      if (created && !store.snapshot().projects.some(project => project.root === canonicalRequest)) {
+        await rmdir(requested).catch(() => undefined);
+      }
+      throw error;
+    }
+  });
+  panelDirectoryOperations.set(key, work);
   try {
-    await lstat(requested);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !createDirectory) throw error;
-    await mkdir(requested);
-    created = true;
-  }
-  try {
-    return await addProject(store, requested, alias, "explicit", provider);
-  } catch (error) {
-    if (created) await rmdir(requested).catch(() => undefined);
-    throw error;
+    return await work;
+  } finally {
+    if (panelDirectoryOperations.get(key) === work) panelDirectoryOperations.delete(key);
   }
 }
 

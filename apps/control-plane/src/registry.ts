@@ -1,17 +1,18 @@
+import {parseAntigravityQuota} from './antigravity-quota-format.js';
+import {parseAntigravityModels, parseAntigravityCommands, parseAntigravityOptions} from './antigravity-settings.js';
+import { assertPanelAccess, visibleProject, visibleSession } from "./panel-visibility.js";
 import { prefetchDirectoryTurnConflicts, type DirectoryConflictReader } from "./directory-turn-lock.js";
 import { parseManagedUpdate,parseManagedEligibility } from './managed-provider.js';
 import { pendingCommits, parseWorkspaceGitStatus } from "./pending-commits.js";
 import {grokNativeDiscovery} from "./grok-operations.js";
-import {parseCursorModels} from './cursor-settings.js';
 import {parseGrokQuota} from './grok-quota.js';
-import {parseCursorQuota} from './cursor-quota.js';
 import {parseGrokModels} from "./grok-settings.js";
 import { parseProviderRuntimeState } from "./provider-runtime-policy.js";
-import { ACP_PROVIDER_IDS, supportsImageInput, isAcpProvider, isProviderId, parseProviderAvailability, providerName, type ProviderId } from "./provider-catalog.js";
+import { ACTIVE_ACP_PROVIDER_IDS, assertProviderCanCreateSession, supportsFileInput, supportsImageInput, isAcpProvider, isProviderId, parseProviderAvailability, providerName, type ProviderId } from "./provider-catalog.js";
 import { parseMaintenance } from "./host-maintenance.js";
 import { parseClaudeMetadata } from "./claude-metadata.js";
 import { supportsClaudeControls } from "./claude-settings.js";
-import { UsageService } from "./usage.js";
+import { UsageService, usageAccountReader } from "./usage.js";
 import type { ControlPlaneConfig } from "./config.js";
 import { sameLeaseAccount } from "./lease-ownership.js";
 import { parseCodexCatalog, parseRuntimeSettings } from "./codex-settings.js";
@@ -288,6 +289,48 @@ function mapMachine(row: MachineRow): MachineSummary {
     codexProfile: row.codex_profile_json ? JSON.parse(row.codex_profile_json) as Record<string,unknown> : null,
     codexCatalog: row.codex_catalog_json ? parseCodexCatalog(JSON.parse(row.codex_catalog_json)) : null,
   };
+}
+
+function modelCatalogTimestamp(provider:string, runtime:unknown){
+  const value=(runtime as {modelCatalogReadAt?:unknown}|null)?.modelCatalogReadAt;
+  if ((provider==='antigravity'||provider==='cursor') && typeof value==='string' && value.length===24 && Number.isFinite(Date.parse(value)))
+    return {modelCatalogReadAt:new Date(value).toISOString()};
+  return {};
+}
+
+type SessionCatalog = Pick<LogicalSessionSummary, "plugins" | "pluginSkills" | "collaborationModes" | "claudeModels" | "claudePermissionModes">;
+
+/** Catalog data is shared by sessions of the same provider on the same host. */
+export function compactSessionCatalogs(rows: LogicalSessionSummary[]) {
+  const sessionCatalogs: SessionCatalog[] = [];
+  const indices = new Map<string,number>();
+  const items = rows.map(({plugins, pluginSkills, collaborationModes, claudeModels, claudePermissionModes, ...row}) => {
+    if (!plugins?.length && !pluginSkills?.length && !collaborationModes?.length && !claudeModels?.length && !claudePermissionModes?.length) return row;
+    const key = JSON.stringify([row.machineId,row.provider]);
+    let index = indices.get(key);
+    if (index === undefined) {
+      index = sessionCatalogs.length;
+      sessionCatalogs.push({plugins:plugins ?? [], pluginSkills:pluginSkills ?? [], collaborationModes:collaborationModes ?? [],
+        claudeModels:claudeModels ?? [], claudePermissionModes:claudePermissionModes ?? []});
+      indices.set(key,index);
+    }
+    return {...row, catalogIndex:index};
+  });
+  return {items, sessionCatalogs};
+}
+
+function loadSummaryHost(db: ControlPlaneDatabase, machineId: string) {
+  const host = db.get<{codex_catalog_json:string|null; agent_version:string; discovery_json:string|null; cloud_image_revision:number}>(
+    "SELECT codex_catalog_json,agent_version,discovery_json,cloud_image_revision FROM machines WHERE machine_id=?",machineId);
+  const discovery = JSON.parse(host?.discovery_json ?? "{}") ?? {};
+  const runtimes = discovery.agentRuntimes;
+  return { version:host?.agent_version, revision:host?.cloud_image_revision ?? 0,
+    catalog:parseCodexCatalog(JSON.parse(host?.codex_catalog_json ?? "null")), discovery, runtimes, claude:parseClaudeMetadata(runtimes?.claude) };
+}
+
+interface SummaryReadContext {
+  host: (id:string) => ReturnType<typeof loadSummaryHost>;
+  accounts: ReturnType<typeof usageAccountReader>;
 }
 
 export class RegistryService {
@@ -1562,7 +1605,7 @@ export class RegistryService {
         throw new AppError(409, "STALE_TRANSPORT_GENERATION", "transportGeneration has already been used");
       }
       this.db.run(
-        `UPDATE machines SET reachability='connecting',unreachable_reason=NULL,last_connected_at=?,updated_at=?
+        `UPDATE machines SET reachability='connecting',capacity='unknown',unreachable_reason=NULL,last_connected_at=?,updated_at=?
          WHERE machine_id=?`,
         timestamp,
         timestamp,
@@ -1649,7 +1692,7 @@ export class RegistryService {
       );
       this.db.run(
         `UPDATE producer_streams SET resume_through_host_seq=NULL,resume_connection_id=NULL,updated_at=?
-         WHERE machine_id=?`,
+         WHERE machine_id=? AND (resume_through_host_seq IS NOT NULL OR resume_connection_id IS NOT NULL)`,
         timestamp,
         connection.machineId,
       );
@@ -1697,12 +1740,12 @@ export class RegistryService {
     invariant(["unknown", "idle", "busy", "saturated"].includes(hello.capacity), 400, "INVALID_CAPACITY", "Invalid capacity state");
     invariant(Array.isArray(hello.projects) && hello.projects.length <= 500, 400, "INVALID_PROJECTS", "projects must be an array of at most 500 entries");
     invariant(!hello.sessions || (Array.isArray(hello.sessions) && hello.sessions.length <= 10000), 400, "INVALID_SESSIONS", "sessions must be an array of at most 10000 entries");
-    invariant(!hello.resumeStreams || (Array.isArray(hello.resumeStreams) && hello.resumeStreams.length <= 32), 400, "INVALID_RESUME_STREAMS", "resumeStreams must contain at most 32 entries");
+    invariant(!hello.resumeStreams || (Array.isArray(hello.resumeStreams) && hello.resumeStreams.length <= 128), 400, "INVALID_RESUME_STREAMS", "resumeStreams must contain at most 128 entries");
     invariant(
-      Array.isArray(hello.reconciliationStreams) && hello.reconciliationStreams.length >= 1 && hello.reconciliationStreams.length <= 32,
+      Array.isArray(hello.reconciliationStreams) && hello.reconciliationStreams.length >= 1 && hello.reconciliationStreams.length <= 128,
       400,
       "INVALID_RECONCILIATION_STREAMS",
-      "reconciliationStreams must contain between 1 and 32 entries",
+      "reconciliationStreams must contain between 1 and 128 entries",
     );
     const compatibility = compatibilityFor(
       platform,
@@ -1852,7 +1895,8 @@ export class RegistryService {
       }
       this.db.run(
         `UPDATE producer_streams SET sealed=1,resume_through_host_seq=NULL,resume_connection_id=NULL,updated_at=?
-         WHERE machine_id=? AND producer_epoch<>?`,
+         WHERE machine_id=? AND producer_epoch<>?
+           AND (sealed=0 OR resume_through_host_seq IS NOT NULL OR resume_connection_id IS NOT NULL)`,
         timestamp,
         connection.machineId,
         producerEpoch,
@@ -1881,7 +1925,7 @@ export class RegistryService {
       );
       for (const [streamEpoch, throughHostSeq] of reconciliationStreams) {
         const isCurrent = streamEpoch === producerEpoch;
-        const stream = this.db.get<{
+        let stream = this.db.get<{
           next_expected_host_seq: number;
           quarantined: number;
           sealed: number;
@@ -1892,6 +1936,17 @@ export class RegistryService {
           connection.machineId,
           streamEpoch,
         );
+        // A worker can persist events and crash before its first hello. The
+        // authenticated machine may announce that old stream only with its full
+        // unacknowledged prefix intact. Normal replay and hash checks still apply.
+        const retained = resumeStreams.get(streamEpoch);
+        if (!stream && !isCurrent && retained?.firstRetainedHostSeq === 1 && retained.lastAckedHostSeq === 0) {
+          this.db.run(`INSERT INTO producer_streams(machine_id,producer_epoch,next_expected_host_seq,quarantined,updated_at,sealed,max_declared_host_seq)
+            VALUES(?,?,1,0,?,1,0)`, connection.machineId, streamEpoch, timestamp);
+          stream = { next_expected_host_seq: 1, quarantined: 0, sealed: 1, max_declared_host_seq: 0 };
+          this.db.audit({ workspaceId: connection.workspaceId, machineId: connection.machineId,
+            action: "agent.reconcile_unannounced_stream", metadata: { producerEpoch: streamEpoch, throughHostSeq, connectionId: connection.connectionId } });
+        }
         invariant(
           stream && stream.quarantined === 0 && (isCurrent ? stream.sealed === 0 : stream.sealed === 1),
           409,
@@ -1985,11 +2040,15 @@ export class RegistryService {
           externalId,
         );
         const projectId = existing?.project_id ?? newId("proj");
+        const siblingPolicy = existing || project.sharedRegistration !== true ? undefined : this.db.get<{sync_content: number | null; retention_days: number | null}>(
+          "SELECT MIN(sync_content) AS sync_content,MIN(retention_days) AS retention_days FROM projects WHERE machine_id=? AND canonical_root=? AND worktree_removed=0",
+          connection.machineId, canonicalRoot,
+        );
         this.db.run(
           `INSERT INTO projects(
             project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,
-            repo_root,branch,dirty,lease_version,created_at,last_reported_at,provider,worktree_base,worktree_removed
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            repo_root,branch,dirty,lease_version,created_at,last_reported_at,provider,worktree_base,worktree_removed,sync_content,retention_days
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
           ON CONFLICT(machine_id,external_id) DO UPDATE SET
             alias=excluded.alias,canonical_root=excluded.canonical_root,identity_hash=excluded.identity_hash,
             repo_root=excluded.repo_root,branch=excluded.branch,dirty=excluded.dirty,
@@ -2011,6 +2070,8 @@ export class RegistryService {
           isProviderId(project.provider) ? project.provider : "codex",
           project.repoRoot && project.worktreeBase ? cleanText(project.worktreeBase, "project.worktreeBase", 200) : null,
           project.worktreeRemoved === true ? 1 : 0,
+          siblingPolicy?.sync_content ?? 1,
+          siblingPolicy?.retention_days ?? 7,
         );
         projectMap[externalId] = projectId;
         const contentPolicy = this.db.get<{ sync_content: number; retention_days: number }>(
@@ -2240,7 +2301,7 @@ export class RegistryService {
     reportedStreams: Array<{ producerEpoch: string; throughHostSeq: number }>,
   ): { alreadyComplete: boolean; dispatchEligible: boolean } {
     const reconciliationId = cleanText(reconciliationIdInput, "reconciliationId", 256);
-    invariant(Array.isArray(reportedStreams) && reportedStreams.length >= 1 && reportedStreams.length <= 32, 400, "INVALID_RECONCILIATION_STREAMS", "reconciliationStreams must contain between 1 and 32 entries");
+    invariant(Array.isArray(reportedStreams) && reportedStreams.length >= 1 && reportedStreams.length <= 128, 400, "INVALID_RECONCILIATION_STREAMS", "reconciliationStreams must contain between 1 and 128 entries");
     const reported = new Map<string, number>();
     for (const watermark of reportedStreams) {
       const epoch = cleanText(watermark.producerEpoch, "reconciliationStream.producerEpoch", 200);
@@ -2463,10 +2524,15 @@ export class RegistryService {
 
   sweepOffline(): string[] {
     const cutoff = new Date(Date.now() - this.config.heartbeatOfflineSeconds * 1_000).toISOString();
+    // A newly authenticated transport cannot send a heartbeat until the
+    // first catalog reconciliation completes. Its predecessor's heartbeat
+    // must neither authorize commands nor evict the new connection.
+    const startupCutoff = new Date(Date.now() - 180_000).toISOString();
     const rows = this.db.all<{ machine_id: string }>(
       `SELECT machine_id FROM machines WHERE identity_state='active' AND reachability != 'offline'
+       AND (reachability <> 'connecting' OR last_connected_at IS NULL OR last_connected_at < ?)
        AND (last_heartbeat_at IS NULL OR last_heartbeat_at < ?)`,
-      cutoff,
+      startupCutoff, cutoff,
     );
     if (rows.length === 0) return [];
     const timestamp = nowIso();
@@ -2557,7 +2623,7 @@ export class RegistryService {
       );
       this.db.run(
         `UPDATE producer_streams SET resume_through_host_seq=NULL,resume_connection_id=NULL,updated_at=?
-         WHERE machine_id=?`,
+         WHERE machine_id=? AND (resume_through_host_seq IS NOT NULL OR resume_connection_id IS NOT NULL)`,
         timestamp,
         machineId,
       );
@@ -2591,15 +2657,76 @@ export class RegistryService {
     safe.managedEligibilitySupport=discovery.managedEligibilitySupport===true;
     safe.sessionRecoveryDismiss=discovery.sessionRecoveryDismiss===true;
     safe.sessionRecoveryRetry=discovery.sessionRecoveryRetry===true;
+    if (Array.isArray(discovery.projectRegistrationProviders)) {
+      safe.projectRegistrationProviders = [...new Set(discovery.projectRegistrationProviders.filter(isProviderId))]
+        .filter(provider => provider !== "cursor");
+    }
     if(discovery.managedEligibility&&typeof discovery.managedEligibility==='object')safe.managedEligibility=Object.fromEntries(['claude','grok'].flatMap(id=>{const value=parseManagedEligibility((discovery.managedEligibility as Record<string,unknown>)[id]);return value?[[id,value]]:[];}));
     if(typeof discovery.managedGrokVersion==='string'&&/^\d+\.\d+\.\d+$/.test(discovery.managedGrokVersion))safe.managedGrokVersion=discovery.managedGrokVersion;
     if(typeof discovery.managedGrokPrevious==='string'&&/^\d+\.\d+\.\d+$/.test(discovery.managedGrokPrevious))safe.managedGrokPrevious=discovery.managedGrokPrevious;
     if(discovery.managedUpdates&&typeof discovery.managedUpdates==='object')safe.managedUpdates=Object.fromEntries(['claude','grok'].flatMap(id=>{const value=parseManagedUpdate((discovery.managedUpdates as Record<string,unknown>)[id]);return value&&value.provider===id?[[id,value]]:[];}));
     if (discovery.agentRuntimes && typeof discovery.agentRuntimes === "object" && !Array.isArray(discovery.agentRuntimes)) {
+      const priorRow = this.db.get<{ discovery_json: string | null }>("SELECT discovery_json FROM machines WHERE machine_id=?", machineId);
+      const priorRuntimes = (priorRow?.discovery_json ? JSON.parse(priorRow.discovery_json) : null)?.agentRuntimes as Record<string, unknown> | undefined;
       const runtimes = discovery.agentRuntimes as Record<string, unknown>;
       const claude = runtimes.claude as Record<string, unknown> | undefined;
-      safe.agentRuntimes = { claude: { installed: claude?.installed === true, steerSupported: claude?.installed === true && claude?.steerSupported === true, version: typeof claude?.version === "string" ? claude.version.slice(0, 100) : null, ...parseClaudeMetadata(claude) } };
-      for (const provider of ACP_PROVIDER_IDS) { const status = parseProviderAvailability(runtimes[provider]); if (status) (safe.agentRuntimes as Record<string,unknown>)[provider] = {...status,...(provider === "cursor" ? {cursorModels:parseCursorModels((runtimes[provider] as Record<string,unknown>)?.cursorModels),cursorQuota:parseCursorQuota((runtimes[provider] as Record<string,unknown>)?.cursorQuota)} : {}),...(provider === "grok" ? {...grokNativeDiscovery(runtimes[provider]),models:parseGrokModels((runtimes[provider] as Record<string,unknown>)?.models),quota:parseGrokQuota((runtimes[provider] as Record<string,unknown>)?.quota)} : {})}; }
+      safe.agentRuntimes = { claude: { installed: claude?.installed === true, renameSupported: claude?.installed === true && claude?.renameSupported === true, steerSupported: claude?.installed === true && claude?.steerSupported === true, version: typeof claude?.version === "string" ? claude.version.slice(0, 100) : null, ...parseClaudeMetadata(claude) } };
+      for (const provider of ACTIVE_ACP_PROVIDER_IDS) {
+        const status = parseProviderAvailability(runtimes[provider]);
+        if (!status) continue;
+        if (provider === "antigravity") {
+          const rawRuntime = runtimes[provider] as Record<string, unknown> | undefined;
+          const priorAgy = (priorRuntimes?.antigravity && typeof priorRuntimes.antigravity === "object" ? priorRuntimes.antigravity : undefined) as Record<string, unknown> | undefined;
+          const incomingQuota = parseAntigravityQuota(rawRuntime?.antigravityQuota);
+          const cleared = rawRuntime?.antigravityQuota === null || rawRuntime?.antigravityQuotaCleared === true || !status.installed || status.state === "login_required";
+          const candidatePriorQuota =
+            rawRuntime?.antigravityQuota === undefined && !cleared
+              ? parseAntigravityQuota(priorAgy?.antigravityQuota)
+              : undefined;
+          const retainedQuota =
+            candidatePriorQuota && Date.now() - Date.parse(candidatePriorQuota.observedAt) < 86_400_000
+              ? candidatePriorQuota
+              : undefined;
+          const finalQuota = incomingQuota ?? retainedQuota;
+
+          const incomingModels = parseAntigravityModels(rawRuntime?.antigravityModels);
+          const modelTimestamp = modelCatalogTimestamp(provider, runtimes[provider]);
+          const keepPriorModels =
+            rawRuntime?.antigravityModels === undefined &&
+            !incomingModels.length &&
+            status.installed &&
+            status.state !== "login_required" &&
+            !modelTimestamp.modelCatalogReadAt;
+          const priorModels = keepPriorModels ? parseAntigravityModels(priorAgy?.antigravityModels) : [];
+          const priorTimestamp = keepPriorModels ? modelCatalogTimestamp(provider, priorAgy) : {};
+          const incomingCommands = parseAntigravityCommands(rawRuntime?.antigravityCommands);
+          const priorCommands =
+            rawRuntime?.antigravityCommands === undefined && status.installed && status.state !== "login_required"
+              ? parseAntigravityCommands(priorAgy?.antigravityCommands)
+              : [];
+          const commands = incomingCommands.length ? incomingCommands : priorCommands;
+
+          (safe.agentRuntimes as Record<string, unknown>)[provider] = {
+            ...status,
+            ...(modelTimestamp.modelCatalogReadAt ? modelTimestamp : priorTimestamp),
+            ...(status.state === 'ready' && typeof rawRuntime?.antigravitySandboxAvailable === 'boolean'
+              ? {antigravitySandboxAvailable:rawRuntime.antigravitySandboxAvailable} : {}),
+            antigravityModels: incomingModels.length ? incomingModels : priorModels,
+            ...(status.state === 'ready' && Array.isArray(rawRuntime?.antigravityDraftOptions) ? {
+              antigravityDraftOptions: parseAntigravityOptions(rawRuntime.antigravityDraftOptions).filter(o => ['model', 'thought_level', 'mode'].includes(o.id)),
+            } : {}),
+            antigravityQuota: finalQuota,
+            ...(commands.length ? { antigravityCommands: commands } : {}),
+            ...(status.state === "ready" && finalQuota ? { capabilities: { ...status.capabilities, usage: true } } : {}),
+          };
+        } else {
+          (safe.agentRuntimes as Record<string, unknown>)[provider] = {
+            ...status,
+            ...modelCatalogTimestamp(provider, runtimes[provider]),
+            ...(provider === "grok" ? { ...grokNativeDiscovery(runtimes[provider]), models: parseGrokModels((runtimes[provider] as Record<string, unknown>)?.models), quota: parseGrokQuota((runtimes[provider] as Record<string, unknown>)?.quota) } : {}),
+          };
+        }
+      }
     }
     if (discovery.syncMode !== undefined) {
       invariant(discovery.syncMode === "events" || discovery.syncMode === "fallback",400,"INVALID_DISCOVERY","Invalid syncMode");
@@ -2653,7 +2780,7 @@ export class RegistryService {
           sync_content: number; retention_days: 1 | 3 | 7 | 14 | 30;
         }>(
           `SELECT p.* FROM projects p JOIN machines m ON m.machine_id=p.machine_id
-           WHERE p.workspace_id=? AND p.machine_id=? AND m.identity_state='active' AND p.worktree_removed=0 ORDER BY p.alias`,
+           WHERE p.workspace_id=? AND p.machine_id=? AND m.identity_state='active' AND p.worktree_removed=0 AND ${visibleProject()} ORDER BY p.alias`,
           principal.workspaceId,
           machineId,
         )
@@ -2664,7 +2791,7 @@ export class RegistryService {
           sync_content: number; retention_days: 1 | 3 | 7 | 14 | 30;
         }>(
           `SELECT p.* FROM projects p JOIN machines m ON m.machine_id=p.machine_id
-           WHERE p.workspace_id=? AND m.identity_state='active' AND p.worktree_removed=0 ORDER BY p.alias`,
+           WHERE p.workspace_id=? AND m.identity_state='active' AND p.worktree_removed=0 AND ${visibleProject()} ORDER BY p.alias`,
           principal.workspaceId,
         );
     return rows.map((row) => ({
@@ -2685,13 +2812,31 @@ export class RegistryService {
     }));
   }
 
-  listProjectsPage(principal: Principal, options: ListOptions): { items: ProjectSummary[]; nextCursor: string | null; total: number } {
+  listProjectsPage(principal: Principal, options: ListOptions, relatedProjectId?: string): {
+    items: ProjectSummary[]; nextCursor: string | null; total: number; providers?: ProviderId[];
+  } {
     const limit = pageLimit(options.limit);
-    const scope = JSON.stringify(["projects", principal.workspaceId, options.machineId ?? null, options.q ?? null, options.provider ?? null]);
+    const filters = ["projects", principal.workspaceId, options.machineId ?? null, options.q ?? null, options.provider ?? null];
+    const scope = JSON.stringify(relatedProjectId ? [...filters, relatedProjectId] : filters);
     invariant(!(options.cursor && options.offset !== undefined), 400, "INVALID_PAGINATION", "cursor and offset cannot be combined");
     const cursor = parsePageCursor(options.cursor, scope);
-    const where = ["p.workspace_id=?", "m.identity_state='active'", "p.worktree_removed=0"];
+    const where = ["p.workspace_id=?", "m.identity_state='active'", "p.worktree_removed=0", visibleProject()];
     const params: Array<string | number> = [principal.workspaceId];
+    let providers: ProviderId[] | undefined;
+    if (relatedProjectId) {
+      const source = this.db.get<{machine_id: string; root: string}>(
+        `SELECT p.machine_id,COALESCE(p.repo_root,p.canonical_root) AS root
+         FROM projects p JOIN machines m ON m.machine_id=p.machine_id
+         WHERE ${where.join(" AND ")} AND p.project_id=?`, ...params, relatedProjectId,
+      );
+      invariant(source, 404, "RESOURCE_NOT_FOUND", "项目或会话不存在");
+      where.push("p.machine_id=?", "COALESCE(p.repo_root,p.canonical_root)=?");
+      params.push(source.machine_id, source.root);
+      providers = this.db.all<{provider: ProviderId}>(
+        `SELECT DISTINCT p.provider FROM projects p JOIN machines m ON m.machine_id=p.machine_id
+         WHERE ${where.join(" AND ")} ORDER BY p.provider`, ...params,
+      ).map(row => row.provider).filter(provider => provider !== "cursor");
+    }
     if (options.provider) { where.push("p.provider=?"); params.push(options.provider); }
     if (options.machineId) { where.push("p.machine_id=?"); params.push(options.machineId); }
     if (options.q) { where.push("(instr(lower(p.alias),lower(?))>0 OR instr(lower(p.canonical_root),lower(?))>0 OR instr(lower(m.name),lower(?))>0 OR instr(lower(coalesce(m.display_alias,'')),lower(?))>0)"); params.push(options.q, options.q, options.q, options.q); }
@@ -2703,7 +2848,7 @@ export class RegistryService {
     const visible = rows.slice(0,limit);
     const last = visible.at(-1);
     return { items: visible.map((row) => ({ projectId: row.project_id,provider: row.provider,machineId: row.machine_id,alias: row.alias,canonicalRoot: row.canonical_root,identityHash: row.identity_hash,repoRoot: row.repo_root,worktreeBase: row.worktree_base,branch: row.branch,dirty: row.dirty===null?null:row.dirty===1,leaseVersion: row.lease_version,lastReportedAt: row.last_reported_at,syncContent: row.sync_content===1,retentionDays: row.retention_days })),
-      nextCursor: rows.length>limit && last ? pageCursor(scope,[last.alias,last.project_id]) : null,total };
+      nextCursor: rows.length>limit && last ? pageCursor(scope,[last.alias,last.project_id]) : null,total, ...(providers ? { providers } : {}) };
   }
 
   updateProjectContentPolicy(
@@ -2745,6 +2890,7 @@ export class RegistryService {
           return this.getSession(principal,previous.logical_session_id);
         }
       }
+      assertPanelAccess(this.db, principal, "project", projectId);
       const target = this.db.get<{
         machine_id: string;
         project_id: string;
@@ -2763,11 +2909,7 @@ export class RegistryService {
         principal.workspaceId,
       );
       invariant(target, 404, "TARGET_NOT_FOUND", "Machine or Project was not found");
-      invariant(target.provider !== "claude" || (target.discovery_json && JSON.parse(target.discovery_json)?.agentRuntimes?.claude?.installed),409,"CLAUDE_NOT_INSTALLED","Host has not reported Claude Code installed");
-      if (isAcpProvider(target.provider)) {
-        const status = parseProviderAvailability(JSON.parse(target.discovery_json ?? '{}')?.agentRuntimes?.[target.provider]);
-        invariant(status?.state === 'ready' && status.capabilities.create,409,'AGENT_CAPABILITY_UNAVAILABLE','Official CLI has not reported session creation support');
-      }
+      assertProviderCanCreateSession(target.provider, target.discovery_json);
       invariant(target.identity_state === "active", 409, "MACHINE_REVOKED", "Machine is revoked");
       invariant(isAcpProvider(target.provider) || target.compatibility === "compatible", 409, "MACHINE_INCOMPATIBLE", "Machine is not P0a-compatible");
       invariant(target.security_state === "normal", 409, "MACHINE_READ_ONLY", "Machine is in degraded read-only mode");
@@ -2819,7 +2961,7 @@ export class RegistryService {
     const rows = this.db
       .all<{ logical_session_id: string; project_id: string }>(
         `SELECT s.logical_session_id,s.project_id FROM logical_sessions s JOIN machines m ON m.machine_id=s.machine_id
-         WHERE s.workspace_id=? AND m.identity_state='active' AND s.deleted_at IS NULL ORDER BY s.updated_at DESC`,
+         WHERE s.workspace_id=? AND m.identity_state='active' AND s.deleted_at IS NULL AND ${visibleSession()} ORDER BY s.updated_at DESC`,
         principal.workspaceId,
       );
     return this.summarizeSessions(principal, rows);
@@ -2836,15 +2978,39 @@ export class RegistryService {
     let directorySnapshot: DirectoryConflictReader | undefined;
     const directoryReader: DirectoryConflictReader = (projectId, sessionId) =>
       (directorySnapshot ??= prefetchDirectoryTurnConflicts(this.db, principal.workspaceId, [...groups.keys()]))(projectId, sessionId);
-    return this.db.withReadBatch(rows.map(row => row.logical_session_id), () =>
-      rows.map(row => this.getSession(principal, row.logical_session_id, timestamp, directoryReader)), [...groups.values()]);
+    const ids = [...new Set(rows.map(row => row.logical_session_id))];
+    if (!ids.length) return [];
+    // Lease expiration writes invalidate prefetched reads. Settle only the
+    // selected scope first, bounding bind parameters on legacy unpaged lists.
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      const chunk = ids.slice(offset, offset + 500);
+      const expired = this.db.all<{logical_session_id:string}>(`SELECT logical_session_id FROM control_leases
+        WHERE state='active' AND expires_at<=? AND logical_session_id IN (${chunk.map(() => "?").join(",")})`, timestamp,...chunk);
+      for (const row of expired) this.currentLease(principal,row.logical_session_id,timestamp);
+    }
+    const hosts = new Map<string,ReturnType<typeof loadSummaryHost>>();
+    const summaryHost = (id: string) => {
+      let host = hosts.get(id);
+      if (!host) { host = loadSummaryHost(this.db,id); hosts.set(id,host); }
+      return host;
+    };
+    const context: SummaryReadContext = {
+      host:summaryHost,
+      accounts:usageAccountReader(this.db,principal.workspaceId,id => summaryHost(id).discovery),
+    };
+    return this.db.withReadBatch(ids, () =>
+      rows.map(row => this.getSession(principal, row.logical_session_id, timestamp, directoryReader, context)), [...groups.values()]);
   }
 
   listSessionsPage(principal: Principal, options: ListOptions): { items: LogicalSessionSummary[]; nextCursor: string | null; total: number } {
     const limit = pageLimit(options.limit);
-    const scope = JSON.stringify(["sessions",principal.workspaceId,options.machineId??null,options.projectId??null,options.q??null,options.executionState??null,options.managed??null,options.provider??null]);
+    const scope = JSON.stringify([
+      "sessions",principal.workspaceId,options.machineId??null,options.projectId??null,
+      options.q??null,options.executionState??null,options.managed??null,options.provider??null,
+      ...(options.favorite!==undefined?[options.favorite]:[]),
+    ]);
     const cursor = parsePageCursor(options.cursor,scope);
-    const where = ["s.workspace_id=?", "m.identity_state='active'", "s.deleted_at IS NULL"];
+    const where = ["s.workspace_id=?", "m.identity_state='active'", "s.deleted_at IS NULL", visibleSession()];
     const params: Array<string | number> = [principal.workspaceId];
     if (options.provider) { where.push("p.provider=?"); params.push(options.provider); }
     if(options.machineId) { where.push("s.machine_id=?"); params.push(options.machineId); }
@@ -2852,6 +3018,7 @@ export class RegistryService {
     if(options.q) { where.push("(instr(lower(s.title),lower(?))>0 OR instr(lower(p.alias),lower(?))>0 OR instr(lower(p.canonical_root),lower(?))>0 OR instr(lower(m.name),lower(?))>0 OR instr(lower(coalesce(m.display_alias,'')),lower(?))>0 OR instr(lower(coalesce(s.session_cwd,'')),lower(?))>0)"); params.push(options.q,options.q,options.q,options.q,options.q,options.q); }
     if(options.executionState) { where.push("s.execution_state=?"); params.push(options.executionState); }
     if(options.managed!==undefined) { where.push("s.managed=?"); params.push(options.managed?1:0); }
+    if(options.favorite!==undefined) { where.push(options.favorite ? "s.favorite_kind IS NOT NULL" : "s.favorite_kind IS NULL"); }
     const total = this.db.get<{ count:number }>(`SELECT count(*) AS count FROM logical_sessions s JOIN machines m ON m.machine_id=s.machine_id JOIN projects p ON p.project_id=s.project_id WHERE ${where.join(" AND ")}`, ...params)!.count;
     if(cursor) { where.push("(s.updated_at<? OR (s.updated_at=? AND s.logical_session_id<?))"); params.push(cursor[0]!,cursor[0]!,cursor[1]!); }
     const rows = this.db.all<{ logical_session_id:string;updated_at:string;project_id:string }>(`SELECT s.logical_session_id,s.updated_at,s.project_id FROM logical_sessions s JOIN machines m ON m.machine_id=s.machine_id JOIN projects p ON p.project_id=s.project_id WHERE ${where.join(" AND ")} ORDER BY s.updated_at DESC,s.logical_session_id DESC LIMIT ?`,...params,limit+1);
@@ -2860,7 +3027,7 @@ export class RegistryService {
     return { items,nextCursor:rows.length>limit&&last?pageCursor(scope,[last.updated_at,last.logical_session_id]):null,total };
   }
 
-  getSession(principal: Principal, logicalSessionId: string, timestamp = nowIso(), directoryReader?: DirectoryConflictReader): LogicalSessionSummary {
+  getSession(principal: Principal, logicalSessionId: string, timestamp = nowIso(), directoryReader?: DirectoryConflictReader, context?: SummaryReadContext): LogicalSessionSummary {
     invariant(!this.db.get("SELECT 1 FROM logical_sessions WHERE logical_session_id=? AND workspace_id=? AND deleted_at IS NOT NULL",logicalSessionId,principal.workspaceId),410,"SESSION_DELETED","主机已确认永久删除此会话");
     const lease = this.currentLease(principal, logicalSessionId, timestamp);
     const row = this.db.get<{
@@ -2870,6 +3037,7 @@ export class RegistryService {
       provider: ProviderId;
       title: string;
       managed: number;
+      favorite_kind: "main" | "worktree" | null;
       execution_state: LogicalSessionSummary["executionState"];
       reachability: LogicalSessionSummary["reachability"];
       thread_control_version: number;
@@ -2883,6 +3051,8 @@ export class RegistryService {
       queue_version: number;
       updated_at: string;
       last_turn_ended_at: string | null;
+      last_message_at: string | null;
+      created_at: string;
       execution_segment_id: string;
       native_thread_id: string | null;
       history_completeness: "complete" | "partial" | "unknown";
@@ -2901,6 +3071,8 @@ export class RegistryService {
       `SELECT s.*,p.provider,e.execution_segment_id,e.native_thread_id,e.history_completeness,e.history_mode,
         (SELECT de.occurred_at FROM durable_events de WHERE de.logical_session_id=s.logical_session_id
           AND de.type IN ('turn.completed','turn.failed','turn.interrupted') ORDER BY de.occurred_at DESC LIMIT 1) AS last_turn_ended_at,
+        (SELECT de.occurred_at FROM durable_events de WHERE de.logical_session_id=s.logical_session_id
+          AND de.type IN ('item.started','item.completed') ORDER BY de.occurred_at DESC LIMIT 1) AS last_message_at,
         p.lease_version AS project_lease_version,p.alias AS project_alias,p.canonical_root,p.repo_root,p.branch AS project_branch,
         (SELECT root.alias FROM projects root WHERE root.workspace_id=p.workspace_id AND root.machine_id=p.machine_id AND root.provider=p.provider AND root.canonical_root=p.repo_root AND root.worktree_removed=0 AND (root.repo_root IS NULL OR root.repo_root=root.canonical_root) ORDER BY root.project_id LIMIT 1) AS project_root_alias,json_extract(u.recorded_json,'$.totalTokens') AS recorded_tokens FROM logical_sessions s
        JOIN execution_segments e ON e.logical_session_id=s.logical_session_id AND e.ended_at IS NULL
@@ -2911,24 +3083,29 @@ export class RegistryService {
       principal.workspaceId,
     );
     invariant(row, 404, "SESSION_NOT_FOUND", "Logical Session was not found");
-    const usageCycle = new UsageService(this.db).read(principal.workspaceId,"session",logicalSessionId).quotaCycle;
-    const host=this.db.get<{codex_catalog_json:string|null;agent_version:string;discovery_json:string|null}>("SELECT codex_catalog_json,agent_version,discovery_json FROM machines WHERE machine_id=?",row.machine_id);
-    const machineCatalog=parseCodexCatalog(JSON.parse(host?.codex_catalog_json ?? "null"));
+    assertPanelAccess(this.db, principal, "session", logicalSessionId, true);
+    const usage = new UsageService(this.db);
+    const usageCycle = context
+      ? usage.visibleSessionCycle(logicalSessionId, row.machine_id, row.provider, row.recorded_tokens !== null, context.accounts)
+      : usage.read(principal.workspaceId,"session",logicalSessionId,row.provider,false,true).quotaCycle;
+    const host = context?.host(row.machine_id) ?? loadSummaryHost(this.db,row.machine_id);
+    const machineCatalog = host.catalog;
     return {
       ...this.heartbeatPresentation(row.machine_id, Date.parse(timestamp)),
+      favoriteKind: row.favorite_kind,
       weeklyTokens: usageCycle?.recordedTokens ?? null,
       weeklyBoundaryIncomplete: usageCycle?.boundaryIncomplete ?? false,
       logicalSessionId: row.logical_session_id,
       recordedTokens: row.recorded_tokens,
       machineId: row.machine_id,
-      imageInputSupported: supportsImageInput(row.provider, machineCatalog?.imageInput === true, JSON.parse(host?.discovery_json ?? "{}").agentRuntimes?.[row.provider]),
-      fileInputSupported: row.provider === "claude" || row.provider === "codex" && machineCatalog?.fileInput === true,
+      imageInputSupported: supportsImageInput(row.provider, machineCatalog?.imageInput === true, host.runtimes?.[row.provider]),
+      fileInputSupported: supportsFileInput(row.provider, machineCatalog?.fileInput === true, host.runtimes?.[row.provider]),
       plugins: row.provider !== "codex" ? [] : machineCatalog?.plugins ?? [],
       pluginSkills: row.provider !== "codex" ? [] : machineCatalog?.pluginSkills ?? [],
-      claudePermissionModes: row.provider === "claude" && supportsClaudeControls(host?.agent_version,59) ? parseClaudeMetadata(JSON.parse(host?.discovery_json ?? "{}").agentRuntimes?.claude).permissionModes : [],
-      claudeModels: row.provider === "claude" ? parseClaudeMetadata(JSON.parse(host?.discovery_json ?? "{}").agentRuntimes?.claude).models : [],
-      collaborationModes: row.provider === "claude" ? (supportsClaudeControls(host?.agent_version) ? ["default","plan"] : []) : row.provider === "codex" ? machineCatalog?.modes ?? [] : [],
-      cloudImageRevision: this.db.get<{ cloud_image_revision: number }>("SELECT cloud_image_revision FROM machines WHERE machine_id=?", row.machine_id)?.cloud_image_revision ?? 0,
+      claudePermissionModes: row.provider === "claude" && supportsClaudeControls(host.version,59) ? host.claude.permissionModes : [],
+      claudeModels: row.provider === "claude" ? host.claude.models : [],
+      collaborationModes: row.provider === "claude" ? (supportsClaudeControls(host.version) ? ["default","plan"] : []) : row.provider === "codex" ? machineCatalog?.modes ?? [] : [],
+      cloudImageRevision: host.revision,
       projectId: row.project_id,
       executionSegmentId: row.execution_segment_id,
       title: row.title,
@@ -2951,6 +3128,8 @@ export class RegistryService {
       controlLease: lease,
       updatedAt: row.updated_at,
       lastTurnEndedAt: row.last_turn_ended_at,
+      lastMessageAt: row.last_message_at,
+      createdAt: row.created_at,
       managementRevision: row.management_revision,
       codexProfileId: row.codex_profile_id,
       sessionCwd: row.session_cwd,
@@ -2960,7 +3139,7 @@ export class RegistryService {
       projectBranch: row.project_branch,
       projectRootAlias: row.project_root_alias,
       canonicalRoot: row.canonical_root,
-      actions: sessionActions(this.db, logicalSessionId, principal.clientSessionId, directoryReader),
+      actions: sessionActions(this.db, logicalSessionId, principal.clientSessionId, directoryReader, host.discovery),
     };
   }
 
@@ -3020,22 +3199,22 @@ export class RegistryService {
       : null;
   }
 
-  dashboard(principal: Principal): Record<string, unknown> {
+  dashboard(principal: Principal) {
     const uncommitted = pendingCommits(this.db, principal);
     const machines = this.listMachines(principal);
     // Count the catalog using inexpensive metadata, then hydrate only rows the
     // dashboard returns. Full histories otherwise cause thousands of synchronous
     // PostgreSQL round trips and block unrelated list/detail requests as well.
     const rows = this.db.all<{
-      logical_session_id: string; project_id: string; managed: number; execution_state: string;
+      logical_session_id: string; project_id: string; managed: number; execution_state: string; favorite_kind: string | null;
     }>(
-      `SELECT s.logical_session_id,s.project_id,s.managed,s.execution_state
+      `SELECT s.logical_session_id,s.project_id,s.managed,s.execution_state,s.favorite_kind
        FROM logical_sessions s JOIN machines m ON m.machine_id=s.machine_id
-       WHERE s.workspace_id=? AND m.identity_state='active' AND s.deleted_at IS NULL ORDER BY s.updated_at DESC`,
+       WHERE s.workspace_id=? AND m.identity_state='active' AND s.deleted_at IS NULL AND ${visibleSession()} ORDER BY s.updated_at DESC`,
       principal.workspaceId,
     );
     const active = (row: typeof rows[number]) => ["running", "awaiting_approval"].includes(row.execution_state);
-    const sessions = this.summarizeSessions(principal, rows.filter((row, index) => index < 20 || row.managed === 1 || active(row)));
+    const sessions = this.summarizeSessions(principal, rows.filter((row, index) => index < 20 || row.favorite_kind || row.managed === 1 || active(row)));
     const pendingApprovals = this.db.get<{ count: number }>(
       `SELECT COUNT(*) AS count FROM approvals a JOIN logical_sessions s ON s.logical_session_id=a.logical_session_id
        JOIN machines m ON m.machine_id=s.machine_id
@@ -3059,7 +3238,7 @@ export class RegistryService {
       machines,
       pendingCommits: uncommitted,
       recentSessions: sessions.slice(0, 20),
-      activitySessions: sessions.filter(session => session.managed || ["running", "awaiting_approval"].includes(session.executionState)),
+      activitySessions: sessions.filter(session => session.favoriteKind || session.managed || ["running", "awaiting_approval"].includes(session.executionState)),
       compatibilityProfile: CODEX_COMPATIBILITY_PROFILE,
     };
   }

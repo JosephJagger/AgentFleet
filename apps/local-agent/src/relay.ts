@@ -27,8 +27,15 @@ function closeRelaySocket(socket: WebSocket, code: number, reason: string): void
 
 function openSocket(url: string, signal: AbortSignal): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     const socket = new WebSocket(url);
+    const deadline = setTimeout(() => {
+      cleanup();
+      closeRelaySocket(socket, 4011, "relay handshake timed out");
+      reject(new AgentError("WEBSOCKET_TIMEOUT", "relay handshake timed out"));
+    }, 20_000);
     const abort = () => {
+      cleanup();
       closeRelaySocket(socket, 1000, "agent stopping");
       reject(signal.reason);
     };
@@ -41,11 +48,14 @@ function openSocket(url: string, signal: AbortSignal): Promise<WebSocket> {
       reject(new AgentError("WEBSOCKET_FAILED", "failed to establish outbound relay connection"));
     };
     const cleanup = () => {
+      clearTimeout(deadline);
+      socket.removeEventListener("close", onError);
       signal.removeEventListener("abort", abort);
       socket.removeEventListener("open", onOpen);
       socket.removeEventListener("error", onError);
     };
     signal.addEventListener("abort", abort, { once: true });
+    socket.addEventListener("close", onError, { once: true });
     socket.addEventListener("open", onOpen, { once: true });
     socket.addEventListener("error", onError, { once: true });
   });
@@ -58,7 +68,11 @@ function waitForClose(socket: WebSocket, signal: AbortSignal): Promise<void> {
       resolve();
     };
     const abort = () => {
-      closeRelaySocket(socket, 1000, "agent stopping");
+      if (signal.reason instanceof AgentError && signal.reason.code === "RELAY_STALLED") {
+        closeRelaySocket(socket, 4011, "relay synchronization stalled");
+      } else {
+        closeRelaySocket(socket, 1000, "agent stopping");
+      }
       finish();
     };
     if (socket.readyState === WebSocket.CLOSED) {
@@ -93,7 +107,11 @@ export function captureReconciliationStreams(store: StateStore): ReconciliationS
 
 export class RelayConnection {
   isReady(): boolean { return this.socket?.readyState === WebSocket.OPEN && this.reconciliationReady; }
-  private readonly runtime: AgentRuntime;
+  private attachedRuntime?: AgentRuntime;
+  private get runtime(): AgentRuntime {
+    if (!this.attachedRuntime) throw new AgentError("RUNTIME_INITIALIZING", "runtime is still initializing");
+    return this.attachedRuntime;
+  }
   private readonly store: StateStore;
   private readonly identity: MachineIdentity;
   private readonly pairing: PairingCredential;
@@ -105,12 +123,14 @@ export class RelayConnection {
   private flushAgain = false;
   private helloAcknowledged = false;
   private reconciliationReady = false;
+  private initialSyncComplete = false;
   private helloCycleActive = false;
   private helloAgain = false;
   private helloFollowupTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingReconciliation: PendingReconciliation | undefined;
   private inboundTail: Promise<void> = Promise.resolve();
-  private commandTail: Promise<void> = Promise.resolve();
+  private readonly pendingCommands: Array<{ directory: string | undefined; run: () => Promise<void> }> = [];
+  private readonly runningDirectories = new Set<string | undefined>();
   private pendingEventAcks = new Set<string>();
   private acknowledgementTask: Promise<void> | undefined;
   private sentEvents = new Set<string>();
@@ -123,7 +143,7 @@ export class RelayConnection {
   private readonly fileChunkAcks = new Map<string, {sequence:number; resolve:()=>void}>();
 
   constructor(options: {
-    runtime: AgentRuntime;
+    runtime?: AgentRuntime;
     store: StateStore;
     identity: MachineIdentity;
     pairing: PairingCredential;
@@ -133,7 +153,6 @@ export class RelayConnection {
     onReady?: () => void;
     onUpdateHint?: (revision: string) => void;
   }) {
-    this.runtime = options.runtime;
     this.store = options.store;
     this.identity = options.identity;
     this.pairing = options.pairing;
@@ -142,12 +161,27 @@ export class RelayConnection {
     this.onMaintenance = options.onMaintenance;
     this.onReady = options.onReady;
     this.onUpdateHint = options.onUpdateHint;
-    this.runtime.setCallbacks({
+    if (options.runtime) this.attachRuntime(options.runtime);
+  }
+
+  // Authentication can run during environment checks. Only the initialized
+  // runtime may publish a catalog and participate in command reconciliation.
+  attachRuntime(runtime: AgentRuntime): void {
+    if (this.attachedRuntime) throw new Error("runtime already attached");
+    this.attachedRuntime = runtime;
+    runtime.setCallbacks({
       onOutboxChanged: () => void this.flushOutbox(),
       onVolatile: (event) => this.sendVolatile(event),
       onCommandAck: (ack) => this.send(ack),
       onRegistryChanged: () => this.requestRegistryHello(),
     });
+    if (this.socket?.readyState === WebSocket.OPEN) this.startReconciliation();
+  }
+
+  private startReconciliation(): void {
+    this.runtime.setTransportGeneration(this.generation);
+    sshAccess.relay.attach(frame => this.send(frame));
+    this.beginHelloCycle();
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -172,8 +206,9 @@ export class RelayConnection {
         this.helloCycleActive = false;
         this.helloAgain = false;
         this.pendingReconciliation = undefined;
+        this.pendingCommands.length = 0;
         this.projectMappings.clear();
-        this.runtime.setTransportGeneration(undefined);
+        this.attachedRuntime?.setTransportGeneration(undefined);
       }
       if (!signal.aborted) {
         const ceiling = Math.min(30_000, 500 * 2 ** Math.min(attempt, 6));
@@ -187,39 +222,73 @@ export class RelayConnection {
     await this.refreshCredential(signal);
     const transportGeneration = await this.store.reserveTransportGeneration();
     const ticket = await obtainConnectionTicket({
-      pairing: this.store.snapshot().pairing ?? this.pairing,
+      pairing: this.store.pairingCredential() ?? this.pairing,
       identity: this.identity,
-      producerEpoch: this.runtime.producerEpoch,
       requestedUrl: this.requestedUrl,
       transportGeneration,
       signal,
     });
     const socket = await openSocket(ticket.wsUrl, signal);
     this.socket = socket;
+    this.initialSyncComplete = false;
     this.sentEvents.clear();
     this.generation = ticket.transportGeneration;
     this.inboundTail = Promise.resolve();
-    this.runtime.setTransportGeneration(ticket.transportGeneration);
-    socket.addEventListener("message", (event) => this.enqueueInbound(event, socket));
+    if (signal.aborted) { closeRelaySocket(socket, 1000, "agent stopping"); return; }
+    let lastResponse = performance.now();
+    socket.addEventListener("message", (event) => {
+      lastResponse = performance.now();
+      this.enqueueInbound(event, socket);
+    });
     socket.addEventListener("error", () => closeRelaySocket(socket, 4011, "relay transport error"));
-    sshAccess.relay.attach(frame => this.send(frame));
     socket.addEventListener("close", event => {
-      if(this.socket===socket){this.runtime.setTransportGeneration(undefined);sshAccess.relay.transportLost();}
+      if(this.socket===socket){this.attachedRuntime?.setTransportGeneration(undefined);sshAccess.relay.transportLost();}
       this.logger.info(`relay closed (generation ${ticket.transportGeneration}, code ${event.code}, clean ${event.wasClean})`);
     });
-    this.beginHelloCycle();
+    if (this.attachedRuntime) this.startReconciliation();
+    const stalled = new AbortController();
     const heartbeat = setInterval(() => {
-      if (socket.readyState !== WebSocket.OPEN || !this.reconciliationReady) return;
+      if (socket.readyState !== WebSocket.OPEN) return;
+      // During cold start there are no normal heartbeats yet. A lost TCP
+      // path must not leave us waiting indefinitely for the first hello ack.
+      if (!this.reconciliationReady) {
+        if (this.initialSyncComplete) return;
+        if (performance.now() - lastResponse >= 3 * HEARTBEAT_INTERVAL_MS) {
+          this.logger.warn("relay synchronization stalled, reconnecting");
+          stalled.abort(new AgentError("RELAY_STALLED", "relay synchronization stalled"));
+        } else {
+          this.send({ type: "ping" });
+        }
+        return;
+      }
       this.send(this.runtime.heartbeatPayload());
       void this.refreshCredential(signal);
     }, HEARTBEAT_INTERVAL_MS);
     heartbeat.unref();
     this.logger.info(`machine ${this.pairing.machineId} connected (generation ${ticket.transportGeneration})`);
     try {
-      await waitForClose(socket, signal);
+      await waitForClose(socket, AbortSignal.any([signal, stalled.signal]));
     } finally {
       clearInterval(heartbeat);
-      await this.runtime.closeAllVoice();
+      await this.attachedRuntime?.closeAllVoice();
+    }
+  }
+
+  // Share a lane across providers for the same physical directory. Unknown
+  // targets and host-wide operations are barriers in both directions.
+  private drainCommands(): void {
+    while (this.runningDirectories.size < 2 && !this.runningDirectories.has(undefined)) {
+      const index = this.pendingCommands.findIndex(entry =>
+        entry.directory === undefined || !this.runningDirectories.has(entry.directory));
+      if (index < 0) return;
+      const entry = this.pendingCommands[index]!;
+      if (entry.directory === undefined && (index !== 0 || this.runningDirectories.size)) return;
+      this.pendingCommands.splice(index, 1);
+      this.runningDirectories.add(entry.directory);
+      void entry.run().finally(() => {
+        this.runningDirectories.delete(entry.directory);
+        this.drainCommands();
+      });
     }
   }
 
@@ -282,11 +351,7 @@ export class RelayConnection {
   private async maybeCompleteReconciliation(): Promise<void> {
     const pending = this.pendingReconciliation;
     if (!this.helloAcknowledged || !pending?.reconciliationId || pending.completeSent) return;
-    const streams = this.store.snapshot().producerStreams;
-    if (!pending.reconciliationStreams.every((watermark) => {
-      const stream = streams[watermark.producerEpoch];
-      return stream !== undefined && stream.lastAckedSeq >= watermark.throughHostSeq;
-    })) return;
+    if (!this.store.streamsAcknowledged(pending.reconciliationStreams)) return;
     if (this.send({
       type: "reconciliation.complete",
       reconciliationId: pending.reconciliationId,
@@ -316,6 +381,7 @@ export class RelayConnection {
       this.protocolError("frame must have a type");
       return;
     }
+    if (!this.attachedRuntime && !["welcome", "ping", "pong", "error"].includes(value.type)) return;
     switch (value.type) {
       case "subagents.read": {
         const source = this.socket;
@@ -327,6 +393,21 @@ export class RelayConnection {
           if (this.socket === source) this.send({ type: "subagents.result", requestId: value.requestId, result });
         }).catch(error => {
           if (this.socket === source) this.send({ type: "subagents.result", requestId: value.requestId, error: { code: error instanceof AgentError ? error.code : "SUBAGENTS_READ_FAILED", message: "Native subagent read failed" } });
+        });
+        return;
+      }
+      case "voice.account.read": {
+        const source = this.socket;
+        if (typeof value.requestId !== "string" || value.requestId.length > 256) return;
+        const reply = (body: Record<string, unknown>) => {
+          if (this.socket === source) this.send({ type: "voice.account.result", requestId: value.requestId, ...body });
+        };
+        if (!this.reconciliationReady) {
+          reply({ error: { code: "VOICE_ACCOUNT_HOST_OFFLINE", message: "主机离线或正在同步" } });
+          return;
+        }
+        void this.runtime.readAccountVoice().then(result => reply({ result })).catch(() => {
+          reply({ error: { code: "VOICE_ACCOUNT_UNAVAILABLE", message: "无法读取账号音色，请检查宿主机的 ChatGPT 登录状态后重试" } });
         });
         return;
       }
@@ -393,27 +474,32 @@ export class RelayConnection {
           this.protocolError("hello acknowledgement changed reconciliationId");
           return;
         }
-        this.pendingReconciliation.reconciliationId = value.reconciliationId;
-        this.helloAcknowledged = true;
+        const pending = this.pendingReconciliation;
+        pending.reconciliationId = value.reconciliationId;
         this.projectMappings.clear();
         if (isRecord(value.projects)) {
           for (const [externalId, serverId] of Object.entries(value.projects)) {
             if (typeof serverId === "string") this.projectMappings.set(externalId, serverId);
           }
         }
+        const policies = new Map<string, { syncContent: boolean; retentionDays: number }>();
+        const epochs = new Map<string, number>();
         if (isRecord(value.projectContentPolicies)) {
           for (const [externalId, policyValue] of Object.entries(value.projectContentPolicies)) {
             if (!isRecord(policyValue) || typeof policyValue.syncContent !== "boolean" || !Number.isSafeInteger(policyValue.retentionDays)) continue;
-            await this.runtime.setProjectContentPolicy(externalId, policyValue.syncContent, Number(policyValue.retentionDays));
+            policies.set(externalId, { syncContent: policyValue.syncContent, retentionDays: Number(policyValue.retentionDays) });
           }
         }
         if (isRecord(value.sessionContentEpochs)) {
           for (const [logicalSessionId, contentEpoch] of Object.entries(value.sessionContentEpochs)) {
             if (Number.isSafeInteger(contentEpoch) && Number(contentEpoch) >= 1) {
-              await this.runtime.advanceContentEpoch(logicalSessionId, Number(contentEpoch));
+              epochs.set(logicalSessionId, Number(contentEpoch));
             }
           }
         }
+        if (policies.size || epochs.size) await this.runtime.applyContentBindings(policies, epochs);
+        if (this.pendingReconciliation !== pending) return;
+        this.helloAcknowledged = true;
         await this.flushOutbox();
         await this.maybeCompleteReconciliation();
         return;
@@ -458,6 +544,7 @@ export class RelayConnection {
           this.scheduleFollowupHello();
         } else {
           this.reconciliationReady = true;
+          this.initialSyncComplete = true;
           sshAccess.relay.transportReady();
           for(const event of this.pendingVoiceEvents.values()) if(event.producerEpoch===this.runtime.producerEpoch && event.appServerEpoch===this.runtime.getAppServerEpoch()) this.send(event);
           this.pendingVoiceEvents.clear();
@@ -524,17 +611,21 @@ export class RelayConnection {
           });
           return;
         }
-        // Preserve command order without blocking event acknowledgements or
-        // reconciliation behind a long-running history import.
         const sourceSocket = this.socket;
-        this.commandTail = this.commandTail.catch(() => undefined).then(async () => {
-          if (this.socket !== sourceSocket || this.generation !== generation) return;
-          await this.runtime.handleCommand(command, generation);
-          await this.flushOutbox();
-        }).catch(error => {
-          this.logger.warn(`relay command handling failed: ${errorMessage(error)}`);
-          if (sourceSocket && this.socket === sourceSocket) closeRelaySocket(sourceSocket, 4011, "relay command handling failed");
-        });
+        const directory = typeof command.projectId === "string" && typeof command.type === "string" &&
+          ["turn.start", "turn.queue", "turn.cancel", "turn.steer", "approval.decide_once", "input.respond", "thread.claim", "thread.release"].includes(command.type)
+          ? this.store.projectDirectoryKey(command.projectId) : undefined;
+        this.pendingCommands.push({ directory, run: async () => {
+          if (this.socket !== sourceSocket || this.generation !== generation || sourceSocket?.readyState !== WebSocket.OPEN) return;
+          try {
+            await this.runtime.handleCommand(command, generation);
+            await this.flushOutbox();
+          } catch (error) {
+            this.logger.warn(`relay command handling failed: ${errorMessage(error)}`);
+            if (this.socket === sourceSocket) closeRelaySocket(sourceSocket, 4011, "relay command handling failed");
+          }
+        } });
+        this.drainCommands();
         return;
       }
       case "quota.refresh": {
@@ -655,7 +746,7 @@ export class RelayConnection {
   }
 
   private async refreshCredential(signal: AbortSignal): Promise<void> {
-    const pairing = this.store.snapshot().pairing;
+    const pairing = this.store.pairingCredential();
     if (!pairing || !shouldRenewCredential(pairing) || this.renewing) return;
     this.renewing = true;
     try { await renewCredential(this.store, this.identity, signal); }
@@ -679,7 +770,7 @@ export class RelayConnection {
       for (const event of events) {
         if (socket.readyState !== WebSocket.OPEN) break;
         if (this.socket !== socket || this.generation !== generation) break;
-        if (this.sentEvents.has(event.eventId) || !this.store.outboxHas(event.eventId)) continue;
+        if (this.sentEvents.has(event.eventId)) continue;
         while (socket.bufferedAmount > MAX_WS_FRAME_BYTES && socket.readyState === WebSocket.OPEN) {
           await delay(10);
         }
@@ -724,7 +815,7 @@ export class RelayConnection {
       || typeof event.appServerEpoch !== "string"
       || !isRecord(event.payload)
     ) return;
-    if (this.store.snapshot().projectContentPolicies[event.projectId]?.syncContent === false) return;
+    if (!this.store.syncsProjectContent(event.projectId)) return;
     const projectId = this.projectMappings.get(event.projectId);
     if (!projectId) return;
     this.send({
@@ -765,7 +856,7 @@ export class RelayConnection {
     if (typeof command.projectExternalId === "string") {
       externalProjectId = command.projectExternalId;
     } else if (typeof command.projectId === "string") {
-      if (this.store.snapshot().projects.some((project) => project.id === command.projectId)) {
+      if (this.store.projectDirectoryKey(command.projectId) !== undefined) {
         externalProjectId = command.projectId;
       } else {
         externalProjectId = [...this.projectMappings.entries()].find(([, serverId]) => serverId === command.projectId)?.[0];

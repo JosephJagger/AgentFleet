@@ -23,16 +23,23 @@
  :root .inspector .inspector-head--compact { gap:6px; padding:6px 10px; }
  :root .inspector-head--compact .session-facts { display:none; }
  :root .inspector-head--compact .session-heading { min-width:60px; }
- :root .inspector-head--compact .inspector-head__actions { flex:0 1 auto; flex-wrap:wrap; justify-content:flex-end; max-width:65%; }
  :root .inspector-head--compact .inspector-back { position:static; flex:none; }
-}
-@container host-editor (max-width:760px) {
- :root .inspector-head--compact .inspector-head__actions { max-width:none; flex:0 0 auto; flex-wrap:nowrap; gap:2px; }
+ :root .inspector-head--compact .inspector-head__actions { flex:0 1 auto; flex-wrap:wrap; justify-content:flex-end; min-width:0; gap:2px; }
  :root .inspector-head--compact .inspector-context { display:none; }
  :root .inspector-head--compact .inspector-head__actions .buzhou-focus-label,
  :root .inspector-head--compact .inspector-head__actions .buzhou-full-label { display:none; }
  :root .inspector-head--compact .session-config-trigger { width:30px; padding:4px; }
  :root .inspector-head--compact .native-voice__trigger { width:32px; height:32px; min-height:32px; }
+}
+
+/* A shared session needs room for the localized claim action as well as More. */
+@container host-editor (max-width:520px) {
+ :root .inspector .inspector-head--compact:has(.share-strip) { flex-wrap:wrap; }
+ :root .inspector-head--compact .inspector-head__actions:has(.share-strip) { flex:1 0 100%; }
+ :root .inspector-head--compact .share-strip { margin-right:auto; max-width:100%; }
+}
+@media (max-width:900px) {
+ :root .inspector-head--compact .share-strip button { min-height:44px; white-space:normal; }
 }
 
 /* Infrequent controls live inside More, without unmounting live voice. */

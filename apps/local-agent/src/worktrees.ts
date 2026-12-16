@@ -57,14 +57,14 @@ export class Worktrees {
   }
 
   /** The main worktree of a registered project, with its shared git directory. */
-  async repository(root: string) {
+  async repository(root: string, { allowLinked = false } = {}) {
     const result = await this.run(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--abbrev-ref", "HEAD"], root);
     if (result.code !== 0) throw new AgentError("WORKTREE_NOT_GIT", "项目不是 Git 仓库");
     const [top, commonDir, current] = lines(result.stdout);
     if (!top || !commonDir) throw new AgentError("WORKTREE_NOT_GIT", "项目不是 Git 仓库");
     const [canonicalTop, canonicalCommon] = await Promise.all([realpath(top), realpath(commonDir)]);
     if (canonicalTop !== root) throw new AgentError("WORKTREE_SOURCE_INVALID", "请从仓库根目录的项目创建工作树");
-    if (dirname(canonicalCommon) !== canonicalTop) throw new AgentError("WORKTREE_SOURCE_INVALID", "该项目本身是工作树，请从主仓库创建");
+    if (!allowLinked && dirname(canonicalCommon) !== canonicalTop) throw new AgentError("WORKTREE_SOURCE_INVALID", "该项目本身是工作树，请从主仓库创建");
     return { root: canonicalTop, gitCommonDir: canonicalCommon, current: current === "HEAD" ? null : current ?? null };
   }
 
@@ -86,6 +86,16 @@ export class Worktrees {
       result.push({ path: await realpath(path).catch(() => path), branch });
     }
     return result;
+  }
+
+  async isTrackedFile(root: string, path: string): Promise<boolean> {
+    const result = await this.run(['--literal-pathspecs', 'ls-files', '--full-name', '-z', '--', path], root, { timeoutMs: 3000 });
+    return result.code === 0 && result.stdout.split('\0').includes(path);
+  }
+
+  async canCreateFile(root: string, path: string): Promise<boolean> {
+    const result = await this.run(['check-ignore', '-q', '--', './' + path], root, { timeoutMs: 3000 });
+    return result.code === 1;
   }
 
   async status(path: string, branch: string, base: string): Promise<Omit<LaneStatus, "providers">> {

@@ -33,3 +33,9 @@ test('first managed admission rejects missing, stale or failed proof on both rou
  assert.doesNotThrow(()=>requireFirstManagedAdmission({managedGrokVersion:'1.0.70'},requests[2]!));
  assert.doesNotThrow(()=>requireFirstManagedAdmission({providerRuntimePolicy:{revision:1,mode:'pinned',current:{version:'2.1.308',sha256:'a'.repeat(64),size:10,platform:'linux-x64',checkedAt,sdkVersion:'0.3.285'}}},requests[1]!));
 });
+
+test('native Antigravity upgrades never accept arbitrary providers, executables or commands',()=>{
+ const request={action:'update-native',provider:'antigravity',expectedVersion:'1.5.9'};
+ assert.deepEqual(parseProviderRuntimeRequest(request),request);
+ for(const bad of [{...request,provider:'codex'},{...request,expectedVersion:'latest'},{...request,expectedVersion:'1.5.9; id'},{...request,executable:'/tmp/agy'},{...request,command:'sh'},{...request,url:'https://evil'}])assert.throws(()=>parseProviderRuntimeRequest(bad));
+});

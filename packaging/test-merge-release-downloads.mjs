@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mergeDownloads } from './merge-release-downloads.mjs';
@@ -15,12 +15,14 @@ test('preserves old downloads, accepts identical artifacts and updates manifests
   const {old, incoming} = await fixture(t);
   await writeFile(join(old, 'agent-146.tar.gz'), 'old bytes');
   await writeFile(join(old, 'codex-154.tar.gz'), 'same bytes');
+  await utimes(join(old, 'codex-154.tar.gz'), 1000, 1000);
   await writeFile(join(old, 'manifest.json'), 'old manifest');
   await writeFile(join(incoming, 'manifest.json'), 'new manifest');
   await writeFile(join(incoming, 'agent-147.tar.gz'), 'new bytes');
   await writeFile(join(incoming, 'codex-154.tar.gz'), 'same bytes');
   await mergeDownloads(old, incoming);
   assert.equal(await readFile(join(old, 'agent-146.tar.gz'), 'utf8'), 'old bytes');
+  assert.equal((await stat(join(old, 'codex-154.tar.gz'))).mtimeMs, 1000000);
   assert.equal(await readFile(join(old, 'agent-147.tar.gz'), 'utf8'), 'new bytes');
   assert.equal(await readFile(join(old, 'manifest.json'), 'utf8'), 'new manifest');
 });

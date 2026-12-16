@@ -27,3 +27,25 @@ it("does not present old upgrade success or duplicate versions as this check's u
  expect(screen.getByText("检查完成，更新源未提供更高版本")).toBeTruthy();
  expect(screen.getByText("上次升级记录")).toBeTruthy();
 });
+
+
+it("shows actual runtime download progress in host details",()=>{
+ render(<HostUpdateStatus machine={{agentVersion:"0.30.175",reachability:"live",codexProfile:{runtimeUpdateTarget:"0.167.2",runtimeUpdateState:"downloading_runtime:42"}}}/>);
+ expect(screen.getByRole("progressbar",{name:"Codex 0.167.2"}).getAttribute("value")).toBe("42");
+});
+it("preparation has an indeterminate bar and offline status never animates old progress",()=>{
+ const machine={agentVersion:"0.30.175",reachability:"live" as const,codexProfile:{runtimeUpdateTarget:"0.167.2",runtimeUpdateState:"preparing"}};
+ const view=render(<HostUpdateStatus machine={machine}/>);
+ expect(screen.getByRole("progressbar").hasAttribute("value")).toBe(false);
+ expect(screen.getByText("后台准备新运行时，可继续工作")).toBeTruthy();
+ view.rerender(<HostUpdateStatus machine={{...machine,reachability:"unreachable"}}/>);
+ expect(screen.queryByRole("progressbar")).toBeNull();
+ expect(screen.getByText("离线，显示最后上报状态")).toBeTruthy();
+});
+
+
+it("labels the Code Mode transfer separately from the Codex binary",()=>{
+ render(<HostUpdateStatus machine={{agentVersion:"0.30.176",reachability:"live",codexProfile:{runtimeUpdateTarget:"0.167.2",runtimeUpdateState:"downloading_tools:17"}}}/>);
+ expect(screen.getByRole("progressbar",{name:"Code Mode 0.167.2"}).getAttribute("value")).toBe("17");
+ expect(screen.getByText(/Code Mode · 17%/)).toBeTruthy();
+});

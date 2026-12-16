@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { ControlPlaneDatabase } from "./database-fixture.js";
+import { AccountDeletions } from "../src/account-deletions.js";
+import { AuthService } from "../src/auth.js";
+import { IdentityService } from "../src/identity.js";
+import { FileTransfers } from "../src/file-transfers.js";
+import { loadConfig } from "../src/config.js";
+import { purgeConfirmedWorkspace } from "../src/workspace-purge.js";
+
+test("a confirmed PostgreSQL purge removes only the owner's records and staged bytes; identity failures resume", {skip: !process.env.AGENTFLEET_TEST_PG_CONFIG}, async t => {
+  const db = new ControlPlaneDatabase(":memory:");
+  t.after(() => db.close());
+  const config = loadConfig({ADMIN_EMAIL:"owner@example.test", AUTH_MODE:"password", ADMIN_PASSWORD:randomUUID()});
+  db.bootstrap(config);
+  const auth = new AuthService(db, config);
+  const identity = new IdentityService(config);
+  const files = new FileTransfers(db, ":memory:");
+  t.after(() => files.close());
+  const requests = new AccountDeletions(db, auth, identity);
+  const target = {id:randomUUID(), email:"remove@example.test"};
+  const user = auth.loginVerifiedIdentity(target,"local","test").principal;
+  const keep = auth.loginVerifiedIdentity({id:randomUUID(),email:"keep@example.test"},"local","test");
+  const ws = user.workspaceId, at = new Date().toISOString();
+  db.run("INSERT INTO machines(machine_id,workspace_id,public_key_spki,public_key_fingerprint,name,platform,platform_release,architecture,created_at,updated_at) VALUES('m',?,'key','fingerprint','host','linux','24','x64',?,?)",ws,at,at);
+  db.run("INSERT INTO projects(project_id,workspace_id,machine_id,external_id,alias,canonical_root,identity_hash,created_at,last_reported_at) VALUES('p',?,'m','p','project','/sample','hash',?,?)",ws,at,at);
+  db.run("INSERT INTO logical_sessions(logical_session_id,workspace_id,machine_id,project_id,title,managed,execution_state,reachability,created_at,updated_at) VALUES('s',?,'m','p','sample',1,'idle','live',?,?)",ws,at,at);
+  db.run("INSERT INTO execution_segments(execution_segment_id,logical_session_id,machine_id,project_id,created_at) VALUES('seg','s','m','p',?)",at);
+  db.run("INSERT INTO commands(command_id,client_mutation_id,payload_hash,workspace_id,actor_user_id,actor_client_session_id,logical_session_id,execution_segment_id,type,precondition_json,payload_json,created_at,expires_at) VALUES('c','mutation','hash',?,?,?,'s','seg','turn.start','{}','{}',?,?)",ws,user.userId,user.clientSessionId,at,at);
+  db.run("INSERT INTO dispatch_attempts(dispatch_attempt_id,command_id,attempt_no,machine_id,transport_generation,producer_epoch,app_server_epoch,created_at) VALUES('a','c',1,'m',1,'p','a',?)",at);
+  const upload = 'upl_' + randomUUID().replaceAll('-','');
+  db.run("INSERT INTO file_transfers(upload_id,workspace_id,user_id,logical_session_id,machine_id,name,relative_path,mime_type,size_bytes,content_hash,expires_at) VALUES(?,?,?,'s','m','a','a','text/plain',1,'hash',?)",upload,ws,user.userId,at);
+  await mkdir(join(files.root,upload), {recursive:true});
+  await writeFile(join(files.root,upload,"0"), "x");
+  const receipt = requests.request(user,true);
+  assert.throws(() => db.run("DELETE FROM commands WHERE command_id='c'"), /immutable/);
+  assert.throws(() => purgeConfirmedWorkspace(db,receipt.requestId,target.email), /ownership/);
+  // Unknown additions must leave the entire workspace intact.
+  db.sqlite.exec("CREATE TABLE future_data(workspace_id text)");
+  assert.throws(() => purgeConfirmedWorkspace(db,receipt.requestId,config.adminEmail),/inventory/);
+  assert.ok(db.get("SELECT 1 FROM dispatch_attempts WHERE dispatch_attempt_id='a'"));
+  db.sqlite.exec("DROP TABLE future_data");
+  const revoke = t.mock.method(identity, "deleteAccount", async (id:string) => { assert.equal(id,target.id); throw new Error("retry identity"); });
+  await assert.rejects(requests.fulfillNext(config.adminEmail,files, sockets => {
+    assert.deepEqual(sockets.machines,["m"]); assert.deepEqual(sockets.sessions,[user.clientSessionId]);
+  }),/retry identity/);
+  for (const table of ["commands","dispatch_attempts","file_transfers","account_deletion_files"])
+    assert.equal(db.get(`SELECT 1 FROM ${table}`),undefined);
+  await assert.rejects(access(join(files.root,upload,"0")), {code:"ENOENT"});
+  assert.ok(db.get("SELECT 1 FROM account_deletion_requests WHERE request_id=?",receipt.requestId));
+  assert.throws(() => auth.loginVerifiedIdentity(target,"local","test"),/pending deletion/);
+  revoke.mock.restore();
+  t.mock.method(identity,"deleteAccount",async (id:string) => { assert.equal(id,target.id); return {deleted:true}; });
+  await new AccountDeletions(db,auth,identity).fulfillNext(config.adminEmail,files,()=>{});
+  assert.equal(requests.pending().length,0);
+  assert.equal(auth.authenticateToken(keep.sessionToken).workspaceId,keep.principal.workspaceId);
+});

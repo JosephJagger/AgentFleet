@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
-import { commandMutationId, mergeCommandReceipts, rememberCommandReceipt } from "./lib/command-mutation";
+import { commandMutationId, mergeCommandReceipts, mergePolledReceipts, rememberCommandReceipt } from "./lib/command-mutation";
 import { mapCommandReceipt } from "./lib/api";
 import type { CommandReceipt } from "./lib/types";
 
@@ -25,6 +25,25 @@ describe("explicit command retries", () => {
     expect(mergeCommandReceipts([accepted], [unknown])).toEqual([unknown]);
     const reconciled = { ...applied, updatedAt: "2026-09-07T11:53:40Z" };
     expect(mergeCommandReceipts([unknown], [reconciled])).toEqual([reconciled]);
+  });
+  it("applies partial polls without dropping unrelated receipts or clearing commands missing from a response", () => {
+    const pending = receipt("accepted", "pending");
+    const done = {...pending, id:"done", state:"applied"};
+    const unknown = {...pending, id:"unknown", state:"unknown"};
+    const current = [pending, done, unknown];
+    expect(mergePolledReceipts(current, [])).toBe(current);
+    expect(mergePolledReceipts(current, [{...pending}, {...unknown}])).toBe(current);
+    const confirmed = {...pending, state:"applied", outcome:"succeeded", updatedAt:"2026-09-07T11:53:40Z"};
+    const next = mergePolledReceipts(current, [confirmed]);
+    expect(next).toEqual([confirmed, done, unknown]);
+    expect(mergePolledReceipts(next, [pending])).toBe(next);
+  });
+  it("reflects retention edits with the same receipt state and timestamp", () => {
+    const pending = {...receipt("unknown", "unknown"), prompt:"original text", codexResult:{operation:"query", status:"unknown", rows:[]}};
+    const current = [pending];
+    expect(mergePolledReceipts(current, [structuredClone(pending)])).toBe(current);
+    const removed = {...pending, prompt:null, codexResult:undefined};
+    expect(mergePolledReceipts(current, [removed])).toEqual([removed]);
   });
   it.each(["applied", "rejected", "failed", "invalidated", "expired"])("rotates a legacy cached key after a confirmed %s receipt", (state) => {
     expect(commandMutationId(sessionStorage, key, signature, "mutation-new", [receipt(state, "failed")])).toBe("mutation-new");

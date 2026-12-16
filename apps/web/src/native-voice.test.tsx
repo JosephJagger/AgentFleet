@@ -5,6 +5,7 @@ import { SessionActions } from "./components/SessionActions";
 import { NativeVoicePanel } from "./components/NativeVoicePanel";
 import { api } from "./lib/api";
 import { voiceStatus } from "./lib/voice-status";
+import type { Machine } from "./lib/types";
 vi.mock("./lib/api", () => ({ api: { voiceTranscriptSettings:()=>Promise.resolve({enabled:false,revision:0,retentionDays:30}), acquireLease: vi.fn(), renewLease: vi.fn() } }));
 
 class Peer {
@@ -663,4 +664,75 @@ it("never re-dials a call that did not connect, a refused microphone, or a sessi
   await waitFor(()=>expect(voiceStatus.get().phase).toBe('connected'));
   vi.useFakeTimers();act(()=>{Socket.all[0]!.receive({type:'closed'});});
   expect(voiceStatus.get().redial).toBe(0);await settle(20_000);expect(Socket.all).toHaveLength(1);vi.useRealTimers();
+});
+
+const swiftVoiceSelector = ".panel-voice-control > button, .panel-voice-control__floating";
+const voiceHost = { id: "host-ios", name: "Host", agentVersion: "0.30.236", reachability: "live" } as Machine;
+const hostedUA = "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 AgentFleets-iOS";
+
+it("keeps both iOS headset triggers in the panel, with a separate native fallback that owns an active Swift call", async () => {
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue(hostedUA);
+  const { PanelVoiceLauncher } = await import("./components/PanelVoiceLauncher");
+  render(<PanelVoiceLauncher machines={[voiceHost]} onOpenSession={vi.fn()} />);
+  const headset = () => screen.getByRole("button", { name: "面板语音总控" });
+  expect(headset().closest(swiftVoiceSelector)).toBeNull();
+  fireEvent.click(headset());
+  const alternate = await screen.findByRole("button", { name: "打开 iOS 原生通话" });
+  expect(headset().closest(swiftVoiceSelector)).toBeNull();
+  expect(alternate.matches(swiftVoiceSelector)).toBe(true);
+  expect(screen.getByRole("button", { name: "开始总控通话" }).closest(swiftVoiceSelector)).toBeNull();
+  expect(getUserMedia).not.toHaveBeenCalled();
+  try {
+    document.documentElement.setAttribute("data-agentfleets-ios-calling", "");
+    expect((await screen.findByRole("button", { name: "总控通话控制" })).matches(swiftVoiceSelector)).toBe(true);
+    expect(screen.queryByRole("button", { name: "开始总控通话" })).toBeNull();
+  } finally {
+    document.documentElement.removeAttribute("data-agentfleets-ios-calling");
+  }
+  await waitFor(() => expect(headset().closest(swiftVoiceSelector)).toBeNull());
+  expect(getUserMedia).not.toHaveBeenCalled();
+});
+
+it("keeps the iOS web call controllable if autoplay is blocked, and handles WebKit ending capture without redial", async () => {
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue(hostedUA);
+  const microphone = Object.assign(new EventTarget(), { stop: vi.fn(), enabled: true });
+  getUserMedia.mockResolvedValueOnce({ getTracks: () => [microphone], getAudioTracks: () => [microphone] });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockRejectedValueOnce(new DOMException("blocked", "NotAllowedError")).mockResolvedValue(undefined);
+  const { PanelVoiceLauncher } = await import("./components/PanelVoiceLauncher");
+  render(<>
+    <PanelVoiceLauncher machines={[voiceHost]} onOpenSession={vi.fn()} />
+    <NativeVoicePanel sessionId="s" canStart menuEntry onActiveChange={vi.fn()} />
+  </>);
+  fireEvent.click(screen.getByRole("button", { name: "面板语音总控" }));
+  fireEvent.click(await screen.findByRole("button", { name: "开始总控通话" }));
+  await waitFor(() => expect(Socket.all).toHaveLength(1));
+  expect(document.querySelector(swiftVoiceSelector)).toBeNull();
+  expect(document.querySelector(".native-voice__trigger--menu")).toBeNull();
+  const socket = Socket.all[0]!;
+  act(() => socket.receive({ type: "ready" }));
+  await waitFor(() => expect(socket.sent[0]).toMatchObject({ type: "panel.start", machineId: voiceHost.id }));
+  await act(async () => {
+    (Peer.all[0]!.ontrack as (event: { streams: MediaStream[] }) => void)({ streams: [stream] });
+    socket.receive({ type: "answer", sdp: "v=0\r\n" });
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "播放 Codex 语音" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "播放 Codex 语音" })).toBeNull());
+  expect(play).toHaveBeenCalledTimes(2);
+  act(() => { microphone.dispatchEvent(new Event("ended")); });
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "语音音频连接中断，麦克风已关闭，请重新开始");
+  expect(socket.sent.at(-1)).toMatchObject({ type: "stop", reason: "MIC_ENDED" });
+  expect(voiceStatus.get()).toMatchObject({ phase: "error", redial: 0 });
+  expect(getUserMedia).toHaveBeenCalledTimes(1);
+  expect(document.querySelector(".native-voice__trigger--menu")).toBeTruthy();
+});
+
+it("keeps the native App option out of iPhone Safari and follows the panel language", async () => {
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1");
+  const { setLocale } = await import("./i18n");
+  const { PanelVoiceLauncher } = await import("./components/PanelVoiceLauncher");
+  await setLocale("en");
+  render(<PanelVoiceLauncher machines={[voiceHost]} onOpenSession={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Panel voice control" }));
+  await screen.findByText("Voice host");
+  expect(document.querySelector(swiftVoiceSelector)).toBeNull();
 });

@@ -1,6 +1,9 @@
+import { invariant } from "./errors.js";
+import { visibleSession } from "./panel-visibility.js";
 import type { ControlPlaneDatabase } from "./db.js";
 import type { RegistryService } from "./registry.js";
 import type { Principal } from "./auth.js";
+import type { LogicalSessionSummary } from "./api-schema.js";
 
 export interface ProgressItem {
   source?:string; limited?:boolean; supported?:boolean;
@@ -37,21 +40,38 @@ export class SessionProgressService {
     for (const [key, stream] of this.streams) if (this.now() - stream.at > 120_000) this.streams.delete(key);
     while (this.streams.size > 256) this.streams.delete(this.streams.keys().next().value!);
   }
-  /** Called only after transport, epoch and thread binding validation. */
-  record(sessionId: string, segmentId: string, turnId: string, itemId: string | undefined, type: string, content: string, truncated: boolean, replace = false) {
+  /** After transport/epoch checks, validate each frame once for both progress
+   * and synchronous delivery. As in assertPanelAccess(readOnly), archived
+   * sessions remain readable, but deleted sessions and projects never do. */
+  record(binding: {
+    workspaceId: string; machineId: string; projectId: string; sessionId: string;
+    segmentId: string; nativeThreadId: string;
+  }, turnId: string, itemId: string | undefined, type: string, content: string, truncated: boolean, replace = false): boolean {
+    const { sessionId, segmentId } = binding;
+    const row = this.db.get<{ content_epoch: number; sync_content: number; native_thread_id: string | null; readable: number }>(
+      `SELECT s.content_epoch,p.sync_content,e.native_thread_id,
+              CASE WHEN ${visibleSession("s", true)} THEN 1 ELSE 0 END AS readable
+       FROM logical_sessions s JOIN projects p ON p.project_id=s.project_id
+       JOIN execution_segments e ON e.logical_session_id=s.logical_session_id AND e.execution_segment_id=? AND e.ended_at IS NULL
+       WHERE s.logical_session_id=? AND s.workspace_id=? AND s.machine_id=? AND s.project_id=? AND s.deleted_at IS NULL`,
+      segmentId, sessionId, binding.workspaceId, binding.machineId, binding.projectId);
+    invariant(row, 403, "VOLATILE_BINDING_INVALID", "Volatile frame does not belong to this Session and Project");
+    invariant(row.native_thread_id === null || row.native_thread_id === binding.nativeThreadId,
+      409, "VOLATILE_THREAD_FENCED", "Volatile frame targets a different Native Thread");
+    if (!row.sync_content || !row.readable) return false;
     this.prune();
-    const row = this.db.get<{content_epoch:number;sync_content:number}>(`SELECT s.content_epoch,p.sync_content FROM logical_sessions s JOIN projects p ON p.project_id=s.project_id
-      JOIN execution_segments e ON e.logical_session_id=s.logical_session_id AND e.execution_segment_id=? AND e.ended_at IS NULL
-      WHERE s.logical_session_id=? AND s.deleted_at IS NULL`,segmentId,sessionId);
-    if (!row?.sync_content) return;
     const key=JSON.stringify([sessionId,segmentId,row.content_epoch,turnId,itemId??"diff",type]);
     const previous=this.streams.get(key);
     const combined=type==='turn_diff.delta'||replace?content:(previous?.text??'')+content;
     this.streams.delete(key);
     this.streams.set(key,{sessionId,segmentId,contentEpoch:row.content_epoch,turnId,itemId:itemId??'diff',type,text:combined.slice(-4000),at:this.now(),truncated:truncated||combined.length>4000||Boolean(previous?.truncated)});
     this.prune();
+    return true;
   }
   read(principal: Principal, sessionId: string, requestedTurn?: string | null, activity = false): SessionProgress {
+    return this.readWithSession(principal, sessionId, requestedTurn, activity).progress;
+  }
+  readWithSession(principal: Principal, sessionId: string, requestedTurn?: string | null, activity = false): { session: LogicalSessionSummary; progress: SessionProgress } {
     const session=this.registry.getSession(principal,sessionId); // enforce workspace access before any content reads
     const machine=this.registry.getMachine(principal,session.machineId);
     const policy=this.db.get<{sync_content:number}>("SELECT sync_content FROM projects WHERE project_id=?",session.projectId);
@@ -78,7 +98,8 @@ export class SessionProgressService {
       if(!item||!['item.started','item.completed'].includes(row.type))continue;
       const id=row.native_item_id??text(item.id);if(!id||hidden.has(id))continue;
       if(completed.has(id)&&row.type==='item.started')continue;
-      const status=row.type==='item.completed'?(item.status==='failed'||item.status==='declined'?item.status:'completed'):'running';
+      const pendingBg=row.type==='item.completed'&&(payload.backgroundResultPending===true||item.status==='inProgress');
+      const status=row.type==='item.completed'&&!pendingBg?(item.status==='failed'||item.status==='declined'?item.status:'completed'):'running';
       let title='',output='',kind=String(item.type??'');
       if(item.type==='commandExecution'){title=text(item.command);output=text(item.aggregatedOutput,4000);}
       else if(item.type==='fileChange'){
@@ -98,7 +119,7 @@ export class SessionProgressService {
         const full=(item.changes??[]).map((change:{diff?:unknown})=>text(change.diff,16000)).join('\n');output=full.slice(0,16000);
         limited ||= Boolean(item.limited)||full.length>16000;
       }
-      if(row.type==='item.completed')completed.add(id);
+      if(row.type==='item.completed'&&!pendingBg)completed.add(id);
       items.delete(id);items.set(id,{id,kind,status,title,...(snapshot?{source:"workspace_snapshot",limited:Boolean(item.limited)||(item.changes??[]).map((x:{diff?:string})=>x.diff??"").join("\n").length>16000,supported:item.supported===true}:{}), ...(output?{output}:{}),updatedAt:row.received_at});
     }
     if(policy?.sync_content && !end && turnId===session.activeTurnId) for(const stream of this.streams.values()) {
@@ -113,6 +134,13 @@ export class SessionProgressService {
     const waitingForApproval=Boolean(turnId && turnId===session.activeTurnId && this.db.get("SELECT 1 FROM approvals WHERE logical_session_id=? AND state='pending' LIMIT 1",sessionId));
     const all=[...items.values()].filter(item=>!activity || item.kind==='commandExecution' || item.kind==='fileChange');
     const limit=activity?60:8;
-    return {sessionId,nativeTurnId:turnId,state,source:session.provider==='claude'?'claude_events':session.provider==='codex'?'codex_app_server_events':'native_acp_events',freshness:!turnId?'unavailable':online&&!end&&turnId===session.activeTurnId?'live':'stale',updatedAt,contentAvailable:Boolean(policy?.sync_content),waitingForApproval,items:all.slice(-limit),limited:limited||all.length>limit};
+    const progress: SessionProgress = {
+      sessionId, nativeTurnId: turnId, state,
+      source: session.provider === 'claude' ? 'claude_events' : session.provider === 'codex' ? 'codex_app_server_events' : 'native_acp_events',
+      freshness: !turnId ? 'unavailable' : online && !end && turnId === session.activeTurnId ? 'live' : 'stale',
+      updatedAt, contentAvailable: Boolean(policy?.sync_content), waitingForApproval,
+      items: all.slice(-limit), limited: limited || all.length > limit,
+    };
+    return { session, progress };
   }
 }

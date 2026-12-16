@@ -9,11 +9,12 @@ import { draftKey } from "./lib/session-workspace";
 import { setTheme } from "./lib/theme";
 import { setLocale } from "./i18n";
 import { ApiError } from "./lib/types";
-import type { Approval, Dashboard, FleetSession, SessionDetail } from "./lib/types";
+import type { Approval, CommandReceipt, Dashboard, FleetSession, SessionDetail } from "./lib/types";
 
-vi.mock("./lib/api", () => ({
-  api: { managedReleases:vi.fn(), dismissPendingCommit:vi.fn(), decideApproval:vi.fn(), createSession:vi.fn(),saveClaudePreferences:vi.fn(),saveGrokPreferences:vi.fn(),saveRuntimePreferences:vi.fn(), claudePreferences:vi.fn().mockResolvedValue({settings:null,revision:0}), grokPreferences:vi.fn(),cursorPreferences:vi.fn(),saveCursorPreferences:vi.fn(), sessionProgress:vi.fn().mockResolvedValue(undefined), writingPreferences:vi.fn(),saveWritingPreferences:vi.fn(),writingNLP: vi.fn(), command: vi.fn(), commandReceipts: vi.fn(), permissions: vi.fn(), dashboard: vi.fn(), requestLoginCode: vi.fn(), verifyLoginCode: vi.fn(), clientSessions: vi.fn(), session: vi.fn(), projects: vi.fn(), sessions: vi.fn(), release: vi.fn(), hostOperations: vi.fn(), codexPreferences: vi.fn(), machineCodexPreferences: vi.fn(), usage:vi.fn(), refreshQuota:vi.fn(), createSessionReference:vi.fn(), sessionReferenceIdentity:vi.fn(), sessionReference:vi.fn(), cancelSessionReference:vi.fn() },
-  subscribeToFleet: vi.fn(() => () => undefined),
+vi.mock("./lib/api", async importOriginal => ({
+  versionAtLeast: (await importOriginal<typeof import("./lib/api")>()).versionAtLeast,
+  api: { swarmBoard:vi.fn(), conclusions:vi.fn(), antigravityPreferences:vi.fn(),devinPreferences:vi.fn(),saveAntigravityPreferences:vi.fn(),directoryReminderSettings:vi.fn(), managedReleases:vi.fn(), dismissPendingCommit:vi.fn(), decideApproval:vi.fn(), createSession:vi.fn(),saveClaudePreferences:vi.fn(),saveGrokPreferences:vi.fn(),saveRuntimePreferences:vi.fn(), claudePreferences:vi.fn().mockResolvedValue({settings:null,revision:0}), grokPreferences:vi.fn(), sessionProgress:vi.fn().mockResolvedValue(undefined), writingPreferences:vi.fn(),saveWritingPreferences:vi.fn(),writingNLP: vi.fn(), command: vi.fn(), commandReceipts: vi.fn(), permissions: vi.fn(), dashboard: vi.fn(), requestLoginCode: vi.fn(), verifyLoginCode: vi.fn(), clientSessions: vi.fn(), session: vi.fn(), projects: vi.fn(), sessions: vi.fn(), release: vi.fn(), hostOperations: vi.fn(), codexPreferences: vi.fn(), machineCodexPreferences: vi.fn(), usage:vi.fn(), refreshQuota:vi.fn(), createSessionReference:vi.fn(), sessionReferenceIdentity:vi.fn(), sessionReference:vi.fn(), cancelSessionReference:vi.fn() },
+  subscribeToFleet: vi.fn(() => Object.assign(() => undefined, {syncSubscriptions: vi.fn()})),
 }));
 
 function session(id: string, machineId: string): FleetSession {
@@ -39,18 +40,63 @@ it("同一条图文消息的 started/completed 合并为一个气泡，真实重
   const completed = { ...start, id: "completed", type: "item.completed", sessionSeq: 2 };
   view.rerender(<SessionInspector {...props} detail={{ ...props.detail, events: [start, completed] }} />);
   expect(screen.getAllByText("这是什么图片")).toHaveLength(1);
-  expect(screen.getAllByRole("img", { name: "图片 1" })).toHaveLength(1);
+  expect(screen.getAllByRole("button", { name: "查看图片 1" })).toHaveLength(1);
+  expect(screen.queryByRole("img", { name: "图片 1" })).toBeNull();
   expect(screen.getByText("这是什么图片").closest("article")).toBe(bubble);
   view.rerender(<SessionInspector {...props} detail={{ ...props.detail, events: [start, completed, { ...completed, id: "next", nativeTurnId: "second-turn", sessionSeq: 3 }] }} />);
   expect(screen.getAllByText("这是什么图片")).toHaveLength(2);
 });
-it("图片消息可单独发送，失败保留图片，成功后清空；历史可显示缩略图", async () => {
+it("Antigravity sends with the saved model after the user resolves an unsaved model change",async()=>{
+ const props=inspectorProps("A");
+ const model='gemini-pro-orchestrator-neon';
+ const options=[{id:'model',name:'Model',current:'carbon',values:[{value:'carbon',name:'Carbon'},{value:model,name:'Orchestrator (Neon)'}]}];
+ const data={settings:{options:{model:'carbon',mode:'auto'}},revision:1,options,models:[],supported:true,observedAt:null};
+ vi.mocked(api.antigravityPreferences).mockResolvedValue(data);
+ vi.mocked(api.saveAntigravityPreferences).mockResolvedValue({...data,revision:2,settings:{options:{model,mode:'auto'}}});
+ const onSend=vi.fn(noop);
+ const view=render(<SessionInspector {...props} detail={{...props.detail,session:{...props.detail.session,provider:'antigravity'}}} onSend={onSend}/>);
+ // Settings stay mounted when the sheet closes. A draft there must protect every submit path.
+ const picker=await waitFor(()=>{const el=view.container.querySelector<HTMLSelectElement>('select[aria-label="模型"]');expect(el).toBeTruthy();return el!;});
+ fireEvent.change(picker,{target:{value:model}});
+ const prompt=view.container.querySelector<HTMLTextAreaElement>('textarea.composer-input')??screen.getByRole('textbox',{name:/Antigravity/}) as HTMLTextAreaElement;
+ fireEvent.change(prompt,{target:{value:'review'}});
+ const send=screen.getByRole('button',{name:'发送'}) as HTMLButtonElement;
+ expect(send.disabled).toBe(true);fireEvent.submit(send.form!);expect(onSend).not.toHaveBeenCalled();
+ const save=view.container.querySelector<HTMLButtonElement>('.codex-settings-panel .claude-settings-footer button.button--primary')!;
+ fireEvent.click(save);
+ await waitFor(()=>expect(send.disabled).toBe(false));
+ expect(api.saveAntigravityPreferences).toHaveBeenCalledWith('A',{settings:{options:{model,mode:'auto'}},revision:1});
+ fireEvent.click(send);await waitFor(()=>expect(onSend).toHaveBeenCalledTimes(1));
+});
+
+it("Antigravity appends a screenshot on an updated connector and explains the old connector limit",async()=>{
+ const props=inspectorProps("A");
+ const png="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
+ localStorage.setItem("agentfleet.images:user-1:A",JSON.stringify([png]));
+ vi.mocked(api.antigravityPreferences).mockResolvedValue({settings:null,revision:0,options:[],models:[],supported:true,observedAt:null});
+ const running:SessionDetail={...props.detail,session:{...props.detail.session,provider:"antigravity",imageInputSupported:true,
+   activeTurnId:"turn-1",actions:{steer:{allowed:true,reasonCode:null,message:null}},state:{...props.detail.session.state,currentTurn:"in_progress",threadRuntime:"active"}}};
+ const steer=vi.fn(noop);
+ const renderHost=(agentVersion:string)=><SessionInspector {...props} detail={running} onSteer={steer} machine={{...dashboard().machines[0]!,agentVersion}}/>;
+ const view=render(renderHost("0.30.194"));
+ const append=screen.getByRole("button",{name:"追加本轮"}) as HTMLButtonElement;
+ expect(append.disabled).toBe(true);
+ expect(screen.getAllByText(/带图追加需要更新主机连接服务/).length).toBeGreaterThan(0);
+ view.rerender(renderHost("0.30.195"));
+ const input=screen.getByRole("textbox",{name:/Antigravity/});
+ fireEvent.change(input,{target:{value:"商品页也出现LCP问题"}});
+ expect(append.disabled).toBe(false);
+ fireEvent.click(append);
+ await waitFor(()=>expect(steer).toHaveBeenCalledWith("商品页也出现LCP问题",[png]));
+});
+
+it("图片消息可单独发送，失败保留图片，成功后清空；历史图片按需加载", async () => {
   const png="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
   localStorage.setItem("agentfleet.images:user-1:A",JSON.stringify([png]));
   const props=inspectorProps("A");props.detail={...props.detail,session:{...props.detail.session,imageInputSupported:true},events:[{id:"image",type:"message",occurredAt:"2026-09-07T00:00:00Z",sessionSeq:1,images:[png]}]};
   const onSend=vi.fn().mockRejectedValueOnce(new Error("发送失败，请重试")).mockResolvedValueOnce(undefined);
   render(<SessionInspector {...props} onSend={onSend}/>);
-  expect(screen.getAllByRole("img",{name:"图片 1"})).toHaveLength(2);
+  expect(screen.getAllByRole("img",{name:"图片 1"})).toHaveLength(1);
   fireEvent.click(screen.getByRole("button",{name:"发送"}));await waitFor(()=>expect(screen.getByText("发送失败，请重试")).toBeTruthy());
   expect(localStorage.getItem("agentfleet.images:user-1:A")).toContain(png);
   fireEvent.click(screen.getByRole("button",{name:"发送"}));await waitFor(()=>expect(localStorage.getItem("agentfleet.images:user-1:A")).toBeNull());
@@ -104,7 +150,7 @@ it("输入 @ 可按插件名部分匹配并将整个插件加入本次发送", a
   render(<SessionInspector {...props} onSend={send} />);
   const prompt = screen.getByRole("textbox", { name: "发送给 Codex 的消息" });
   fireEvent.change(prompt, { target: { value: "@shop" } });
-  const choices = screen.getByRole("listbox", { name: "插件" });
+  const choices = await screen.findByRole("listbox", { name: "插件" });
   expect(within(choices).getByRole("option", { name: /Shopify/ })).toBeTruthy();
   expect(within(choices).queryByText(/GitHub/)).toBeNull();
   fireEvent.keyDown(prompt, { key: "Enter" });
@@ -140,10 +186,10 @@ it("移动端选择插件或计划模式后立即收起添加菜单", () => {
 function inspectorProps(id: string) { return { detail: detail(id), loading: false, draftOwner: "user-1", onRefresh: noop, onClaim: noop, onContinueManaged: noop, onReleaseManagement: noop, onSend: noop, onQueue: noop, onSteer: noop, onCancelQueued: noop, onCancel: noop, onApproval: noop }; }
 
 beforeEach(() => {
+  vi.mocked(api.directoryReminderSettings).mockResolvedValue({disabled:[]});
   // jsdom lacks dialog methods; every case must work without an earlier test.
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
-  vi.mocked(api.cursorPreferences).mockResolvedValue({settings:null,revision:0,options:[],models:[],observedAt:null,supported:true});
   vi.mocked(api.claudePreferences).mockResolvedValue({settings:null,revision:0});
   vi.mocked(api.saveClaudePreferences).mockImplementation(async(_id,body)=>({settings:body.settings,revision:body.revision+1}));
   vi.mocked(api.grokPreferences).mockResolvedValue({settings:null,revision:0,options:[]});
@@ -173,23 +219,43 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.clearAllMocks(); vi.restoreAllMocks(); });
 
 describe("会话工作区", () => {
-  it("发送回执已确认接收时立即清空草稿，不等历史和概览刷新", async () => {
+  it("发送时立即显示正文，控制面接单后清空草稿，原生消息同步后只显示一次", async () => {
     history.replaceState(null, "", "/sessions/A");
     render(<App />);
     const prompt = await screen.findByRole("textbox", { name: "发送给 Codex 的消息" }) as HTMLTextAreaElement;
-    vi.mocked(api.session).mockImplementation(() => new Promise(() => {}));
-    vi.mocked(api.dashboard).mockImplementation(() => new Promise(() => {}));
-    vi.mocked(api.command).mockResolvedValue({ command: { id: "accepted-send", type: "turn.start", state: "accepted", outcome: "pending", createdAt: "2026-09-05T00:00:00Z" } });
+    const stream = screen.getByRole("region", { name: "会话记录" });
+    let receiveHistory!: (snapshot: SessionDetail) => void;
+    let acceptSend!: () => void;
+    let accepted!: CommandReceipt;
+    const startedAt = "2026-09-05T00:00:00Z";
+    vi.mocked(api.session).mockImplementation(() => new Promise(resolve => { receiveHistory = resolve; }));
+    vi.mocked(api.command).mockImplementation((_id, input) => new Promise(resolve => {
+      accepted = { id: "accepted-send", type: "turn.start", state: "accepted", outcome: "pending", clientMutationId: input.clientMutationId, createdAt: startedAt };
+      acceptSend = () => resolve({ command: accepted });
+    }));
     fireEvent.change(prompt, { target: { value: "开始任务" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() => expect(prompt.value).toBe(""));
-    expect(screen.getByText("等待主机")).toBeTruthy();
+    expect(within(stream).getByText("开始任务")).toBeTruthy();
+    expect(within(stream).getByRole("status").textContent).toBe("正在发送");
+    expect(prompt.value).toBe("开始任务");
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    expect(api.command).toHaveBeenCalledTimes(1);
+
+    await act(async () => { acceptSend(); });
+    expect(prompt.value).toBe("");
+    expect(within(stream).getByRole("status").textContent).toBe("等待主机");
     expect(api.session).toHaveBeenCalledTimes(2);
-    expect(api.dashboard).toHaveBeenCalledTimes(2);
-    // The accepted receipt continues to prevent another start while the turn state is stale.
+    expect(api.dashboard).toHaveBeenCalledTimes(1);
     fireEvent.change(prompt, { target: { value: "下一条草稿" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(api.command).toHaveBeenCalledTimes(1);
+
+    const userMessage = { id: "message-id", type: "item.started", itemType: "userMessage", actor: "user", body: "开始任务", nativeThreadId: "thread", nativeTurnId: "turn", nativeItemId: "item", sessionSeq: 2, occurredAt: startedAt } as const;
+    await act(async () => {
+      receiveHistory({ ...detail("A"), events: [userMessage], commands: [{ ...accepted, state: "applied", outcome: "succeeded", nativeTurnId: "turn" }] });
+    });
+    expect(within(stream).getAllByText("开始任务")).toHaveLength(1);
+    expect(within(stream).queryByRole("status")).toBeNull();
     expect(prompt.value).toBe("下一条草稿");
   });
 
@@ -239,10 +305,35 @@ describe("会话工作区", () => {
     expect(location.pathname).toBe("/sessions/A");
     expect(within(picker).getByRole("heading", {name: "Codex"})).toBeTruthy();
     expect((input as HTMLTextAreaElement).value).toBe("不要丢失的草稿");
-    fireEvent.click(within(picker).getByRole("button", {name: /会话C/}));
+    fireEvent.click(within(picker).getByRole("button", {name: /^会话C/}));
     await waitFor(() => expect(location.pathname).toBe("/sessions/C"));
   });
 
+  it.each([["accepted", "pending"], ["unknown", "unknown"]])("连续相同的未决回执 %s 只查对应命令，状态变化后同步会话一次", async (state, outcome) => {
+    vi.useFakeTimers();
+    try {
+      history.replaceState(null, "", "/sessions/A");
+      const pending = {id:"turn-1", type:"turn.start", state, outcome, createdAt:"2026-09-07T17:48:44Z"};
+      const past = {...pending, id:"old", state:"applied", outcome:"succeeded"};
+      const completed = {...past, id:pending.id, updatedAt:"2026-09-07T17:48:45Z"};
+      let snapshot = {...detail("A"), commands:[pending, past]};
+      vi.mocked(api.session).mockImplementation(async () => snapshot);
+      vi.mocked(api.commandReceipts).mockResolvedValue([{...pending}]);
+      await act(async () => {render(<App />);});
+      await act(async () => {await vi.advanceTimersByTimeAsync(9_000);});
+      expect(api.commandReceipts).toHaveBeenCalledTimes(4);
+      expect(vi.mocked(api.commandReceipts).mock.calls.every(([id, ids]) => id === "A" && ids.length === 1 && ids[0] === pending.id)).toBe(true);
+      expect(api.session).toHaveBeenCalledTimes(1);
+      snapshot = {...snapshot, commands:[completed, past]};
+      vi.mocked(api.commandReceipts).mockResolvedValue([completed]);
+      await act(async () => {await vi.advanceTimersByTimeAsync(3_000);});
+      await act(async () => {await vi.advanceTimersByTimeAsync(6_000);});
+      expect(api.commandReceipts).toHaveBeenCalledTimes(5);
+      expect(api.session).toHaveBeenCalledTimes(2);
+      expect(screen.queryByText("等待主机")).toBeNull();
+      expect(api.command).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
   it("历史请求未完成时回执仍可结束等待，晚到的旧详情不会恢复转圈", async () => {
     history.replaceState(null, "", "/sessions/A");
     const pending = { id: "send-1", type: "turn.start", state: "accepted", outcome: "pending", createdAt: "2026-09-07T17:48:44Z", updatedAt: "2026-09-07T17:48:44Z" };
@@ -308,27 +399,43 @@ describe("会话工作区", () => {
     expect(screen.getByRole("button", { name: "发送" }).closest(".composer-input")).toBe(prompt.parentElement);
     expect(screen.getByText("Tab 补全 · Enter 发送 · Ctrl / ⌘ + Enter 换行").closest(".composer-input")).toBe(prompt.parentElement);
   });
-  it("按上下文补全开发提示语，Tab 接受且不会直接发送", () => {
+  it("按上下文补全开发提示语，Tab 接受且不会直接发送", async () => {
     const send = vi.fn(noop);
     render(<SessionInspector {...inspectorProps("A")} onSend={send} />);
     const prompt = screen.getByLabelText("发送给 Codex 的消息") as HTMLTextAreaElement;
     fireEvent.change(prompt, { target: { value: "请为这个接口补充" } });
-    expect(screen.getByRole("listbox", { name: "编程提示语补全" })).toBeTruthy();
-    expect(screen.getByRole("option", { name: /单元测试，并覆盖正常、边界和异常分支/ })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "编程提示语补全" })).toBeTruthy();
+    expect(await screen.findByRole("option", { name: /单元测试，并覆盖正常、边界和异常分支/ })).toBeTruthy();
     fireEvent.keyDown(prompt, { key: "Tab" });
     expect(prompt.value).toBe("请为这个接口补充单元测试，并覆盖正常、边界和异常分支");
     expect(screen.queryByRole("listbox", { name: "编程提示语补全" })).toBeNull();
     expect(send).not.toHaveBeenCalled();
   });
-  it("补全开发术语，并可用 Esc 关闭当前候选", () => {
+  it("补全开发术语，并可用 Esc 关闭当前候选", async () => {
     render(<SessionInspector {...inspectorProps("A")} />);
     const prompt = screen.getByLabelText("发送给 Codex 的消息") as HTMLTextAreaElement;
     fireEvent.change(prompt, { target: { value: "请用 type" } });
-    expect(screen.getByRole("option", { name: /TypeScript 类型安全/ })).toBeTruthy();
+    expect(await screen.findByRole("option", { name: /TypeScript 类型安全/ })).toBeTruthy();
     fireEvent.keyDown(prompt, { key: "Escape" });
     expect(screen.queryByRole("listbox", { name: "编程提示语补全" })).toBeNull();
     fireEvent.change(prompt, { target: { value: "请用 types" } });
-    expect(screen.getByRole("option", { name: /TypeScript 类型安全/ })).toBeTruthy();
+    expect(await screen.findByRole("option", { name: /TypeScript 类型安全/ })).toBeTruthy();
+  });
+  it("仅打开配置时读取执行权限，短时间切回会话复用输入偏好", async () => {
+    const view = render(<SessionInspector {...inspectorProps("A")} />);
+    await waitFor(() => expect(api.writingPreferences).toHaveBeenCalledTimes(1));
+    expect(api.permissions).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name: "会话配置"}));
+    await waitFor(() => expect(api.permissions).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", {name: "关闭会话配置"}));
+    view.rerender(<SessionInspector {...inspectorProps("B")} />);
+    await waitFor(() => expect(api.writingPreferences).toHaveBeenCalledTimes(2));
+    view.rerender(<SessionInspector {...inspectorProps("A")} />);
+    await act(async () => {});
+    expect(api.writingPreferences).toHaveBeenCalledTimes(2);
+    expect(api.permissions).toHaveBeenCalledTimes(1);
+    await act(async () => { window.dispatchEvent(new Event("writing-preferences-changed")); });
+    expect(api.writingPreferences).toHaveBeenCalledTimes(3);
   });
   it("输入辅助开关分别生效，按会话保存并跨刷新保留", async () => {
     const view = render(<SessionInspector {...inspectorProps("A")} />);
@@ -344,7 +451,7 @@ describe("会话工作区", () => {
     fireEvent.change(input, { target: { value: "use types" } });
     expect(screen.queryByRole("listbox")).toBeNull();
     fireEvent.change(input, { target: { value: "页面很卡" } });
-    expect(screen.getByRole("option", { name: /表达优化/ })).toBeTruthy();
+    expect(await screen.findByRole("option", { name: /表达优化/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "会话配置" }));
     fireEvent.click(screen.getByRole("checkbox", { name: /提示语与表达建议/ }));
     await waitFor(()=>expect((screen.getByRole("checkbox",{name:/提示语与表达建议/}) as HTMLInputElement).checked).toBe(false));
@@ -355,7 +462,7 @@ describe("会话工作区", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
     view.rerender(<SessionInspector {...inspectorProps("B")} />);
     fireEvent.change(input, { target: { value: "use types" } });
-    expect(screen.getByRole("listbox")).toBeTruthy();
+    expect(await screen.findByRole("listbox")).toBeTruthy();
     view.unmount();
     render(<SessionInspector {...inspectorProps("A")} />);
     fireEvent.click(screen.getByRole("button", { name: "会话配置" }));
@@ -363,20 +470,20 @@ describe("会话工作区", () => {
     await waitFor(()=>expect((screen.getByRole("checkbox", { name: /术语补全/ }) as HTMLInputElement).checked).toBe(false));
     expect((screen.getByRole("checkbox", { name: /提示语与表达建议/ }) as HTMLInputElement).checked).toBe(false);
   });
-  it("英文界面支持英文口语改写，点击只更新草稿", () => {
-    setLocale("en");
+  it("英文界面支持英文口语改写，点击只更新草稿", async () => {
+    await setLocale("en");
     try {
       const send = vi.fn(noop);
       render(<SessionInspector {...inspectorProps("A")} onSend={send} />);
       const input = screen.getByLabelText("Message to Codex") as HTMLTextAreaElement;
       fireEvent.change(input, { target: { value: "the button doesn't work" } });
-      expect(screen.getByRole("listbox", { name: "Programming prompt completions" })).toBeTruthy();
-      fireEvent.click(screen.getByRole("option", { name: /Rewrite.*investigate/ }));
+      expect(await screen.findByRole("listbox", { name: "Programming prompt completions" })).toBeTruthy();
+      fireEvent.click(await screen.findByRole("option", { name: /Rewrite.*investigate/ }));
       expect(input.value).toContain("event handling");
       expect(send).not.toHaveBeenCalled();
     } finally { setLocale("zh-CN"); }
   });
-  it("输入法合成、文本选区和失焦时隐藏建议，Shift Tab 不接受", () => {
+  it("输入法合成、文本选区和失焦时隐藏建议，Shift Tab 不接受", async () => {
     render(<SessionInspector {...inspectorProps("A")} />);
     const input = screen.getByLabelText("发送给 Codex 的消息") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "use types" } });
@@ -387,7 +494,7 @@ describe("会话工作区", () => {
     fireEvent.keyDown(input, { key: "Tab" });
     expect(input.value).toBe("use types");
     fireEvent.compositionEnd(input);
-    expect(screen.getByRole("listbox")).toBeTruthy();
+    expect(await screen.findByRole("listbox")).toBeTruthy();
     input.setSelectionRange(4, 9);
     fireEvent.select(input);
     expect(screen.queryByRole("listbox")).toBeNull();
@@ -396,7 +503,7 @@ describe("会话工作区", () => {
     fireEvent.blur(input);
     expect(screen.queryByRole("listbox")).toBeNull();
   });
-  it("中文输入法确认登陆口语后显示表达优化，点击只修改草稿", () => {
+  it("中文输入法确认登陆口语后显示表达优化，点击只修改草稿", async () => {
     const send = vi.fn(noop);
     render(<SessionInspector {...inspectorProps("A")} onSend={send} />);
     const input = screen.getByLabelText("发送给 Codex 的消息") as HTMLTextAreaElement;
@@ -404,11 +511,11 @@ describe("会话工作区", () => {
     fireEvent.change(input, { target: { value: "登陆老掉。" } });
     expect(screen.queryByRole("listbox")).toBeNull();
     fireEvent.compositionEnd(input);
-    fireEvent.click(screen.getByRole("option", { name: /表达优化.*排查登录会话/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /表达优化.*排查登录会话/ }));
     expect(input.value).toContain("检查令牌过期");
     expect(send).not.toHaveBeenCalled();
   });
-  it("移动端收起键盘后保留表达优化，可以关闭或采用", () => {
+  it("移动端收起键盘后保留表达优化，可以关闭或采用", async () => {
     const original = window.matchMedia;
     window.matchMedia = vi.fn().mockReturnValue({ matches: true });
     try {
@@ -417,12 +524,12 @@ describe("会话工作区", () => {
       const input = screen.getByLabelText("发送给 Codex 的消息") as HTMLTextAreaElement;
       fireEvent.change(input, { target: { value: "登陆老掉" } });
       fireEvent.blur(input);
-      expect(screen.getByRole("option", { name: /表达优化.*排查登录会话/ })).toBeTruthy();
+      expect(await screen.findByRole("option", { name: /表达优化.*排查登录会话/ })).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "收起补全建议" }));
       expect(screen.queryByRole("listbox")).toBeNull();
       fireEvent.change(input, { target: { value: "登陆老掉。" } });
       fireEvent.blur(input);
-      fireEvent.click(screen.getByRole("option", { name: /表达优化.*排查登录会话/ }));
+      fireEvent.click(await screen.findByRole("option", { name: /表达优化.*排查登录会话/ }));
       expect(input.value).toContain("检查令牌过期");
       expect(send).not.toHaveBeenCalled();
     } finally { window.matchMedia = original; }
@@ -521,6 +628,55 @@ describe("会话工作区", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(document.querySelector(".fleet-layout--catalog-collapsed")).toBeNull();
   });
+  it("手机忽略桌面收起偏好并正常加载项目，桌面偏好仍保留", async () => {
+    const original = window.matchMedia;
+    const key = "agentfleet:workbench:catalog-collapsed";
+    localStorage.setItem(key, "true");
+    window.matchMedia = vi.fn((query: string) => ({ matches: query === "(max-width: 900px)" })) as unknown as typeof window.matchMedia;
+    try {
+      history.replaceState(null, "", "/workbench/1");
+      render(<App />);
+      const catalog = within(await screen.findByRole("region", {name: "项目与会话列表"}));
+      await catalog.findByRole("button", { name: /项目1.*\/srv/ });
+      expect(document.querySelector(".fleet-layout--catalog-collapsed")).toBeNull();
+      expect(localStorage.getItem(key)).toBe("true");
+    } finally { window.matchMedia = original; localStorage.removeItem(key); }
+  });
+  it("手机直接打开会话链接时无需先读取被遮住的目录", async () => {
+    const original = window.matchMedia;
+    window.matchMedia = vi.fn((query: string) => ({ matches: query === "(max-width: 900px)" })) as unknown as typeof window.matchMedia;
+    try {
+      history.replaceState(null, "", "/sessions/A");
+      render(<App />);
+      await screen.findByRole("heading", {name: "会话A"});
+      expect(api.projects).not.toHaveBeenCalled();
+      expect(api.sessions).not.toHaveBeenCalled();
+      expect(vi.mocked(api.usage).mock.calls.some(([scope]) => scope === "machine" || scope === "project")).toBe(false);
+    } finally { window.matchMedia = original; }
+  });
+  it("手机打开会话时，背后的项目列表与卡片停止查询，返回后可继续浏览", async () => {
+    const original = window.matchMedia;
+    window.matchMedia = vi.fn((query: string) => ({ matches: query === "(max-width: 900px)" })) as unknown as typeof window.matchMedia;
+    try {
+      history.replaceState(null, "", "/workbench/1");
+      render(<App />);
+      const catalog = within(await screen.findByRole("region", {name: "项目与会话列表"}));
+      fireEvent.click(await catalog.findByRole("button", { name: /项目1.*\/srv/ }));
+      fireEvent.click(await catalog.findByText("会话A"));
+      await screen.findByRole("heading", {name: "会话A"});
+      vi.mocked(api.projects).mockClear();
+      vi.mocked(api.sessions).mockClear();
+      vi.mocked(api.usage).mockClear();
+      vi.mocked(api.dashboard).mockResolvedValue({ ...dashboard(), serverTime: "2026-09-05T00:05:01Z" });
+      await act(async () => { fireEvent.focus(window); fireEvent(document, new Event("visibilitychange")); });
+      expect(api.projects).not.toHaveBeenCalled();
+      expect(api.sessions).not.toHaveBeenCalled();
+      expect(vi.mocked(api.usage).mock.calls.some(([scope]) => scope === "project" || scope === "machine")).toBe(false);
+      fireEvent.click(screen.getByRole("button", {name: "关闭会话详情"}));
+      expect(await catalog.findByText("会话A")).toBeTruthy();
+      await waitFor(() => expect(vi.mocked(api.sessions).mock.calls.map(([params]) => params.projectId)).toContain("project-1"));
+    } finally { window.matchMedia = original; }
+  });
   it("刷新保留第二栏收起偏好，不影响主机与设置路由", async () => {
     const first = render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "收起项目与会话" }));
@@ -561,7 +717,7 @@ describe("会话工作区", () => {
     expect(location.pathname).toBe("/workbench/2");
     fireEvent.click(within(nav).getByRole("button", { name: "主机" }));
     expect(location.pathname).toBe("/hosts/2");
-    fireEvent.click(screen.getByRole("button", { name: /^主机1，/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^主机1，/ }));
     expect(location.pathname).toBe("/hosts/1");
     fireEvent.click(within(nav).getByRole("button", { name: "消耗" }));
     expect(location.pathname).toBe("/usage/1");
@@ -569,6 +725,31 @@ describe("会话工作区", () => {
     fireEvent.click(within(nav).getByRole("button", { name: "设置" }));
     expect(location.pathname).toBe("/settings");
     expect(await screen.findByRole("heading", { name: "设置" })).toBeTruthy();
+  });
+  it("主机重连时保留当前会话，即使返回其他会话详情或同机有另一轮在运行", async () => {
+    history.replaceState(null, "", "/sessions/A");
+    render(<App />);
+    await screen.findByRole("heading", {name:"会话A"});
+    const data=dashboard();
+    const other={...detail("B").session,machineId:detail("A").session.machineId,activeTurnId:"other-turn",state:{...detail("B").session.state,currentTurn:"in_progress" as const}};
+    vi.mocked(api.dashboard).mockResolvedValue({...data,sessions:[other],activitySessions:[other]});
+    vi.mocked(api.session).mockResolvedValue(detail("B"));
+    await act(async()=>{fireEvent.focus(window);});
+    const active=document.querySelector<HTMLButtonElement>(".machine-link--active")!;
+    fireEvent.click(active);
+    expect(location.pathname).toBe("/sessions/A");
+    expect(screen.getByRole("heading",{name:"会话A"})).toBeTruthy();
+  });
+  it("从更新设置返回工作台时恢复之前的会话",async()=>{
+    history.replaceState(null,"","/sessions/A");
+    render(<App/>);
+    await screen.findByRole("heading",{name:"会话A"});
+    const nav=screen.getByRole("navigation",{name:"主导航"});
+    fireEvent.click(within(nav).getByRole("button",{name:"设置"}));
+    await screen.findByRole("heading",{name:"设置"});
+    fireEvent.click(within(nav).getByRole("button",{name:"工作台"}));
+    expect(location.pathname).toBe("/sessions/A");
+    await screen.findByRole("heading",{name:"会话A"});
   });
   it("设置深链及跨页面 history 恢复不会重写目标地址", async () => {
     history.replaceState(null, "", "/settings");
@@ -606,6 +787,46 @@ describe("会话工作区", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭会话详情" }));
     expect(location.pathname).toBe("/workbench/2");
     expect(screen.getByText("选择一个会话")).toBeTruthy();
+  });
+  it.each(["SESSION_DELETED", "PANEL_RESOURCE_DELETED"])("切回会话先展示缓存，确认删除后清除缓存 (%s)", async code => {
+    history.replaceState(null, "", "/sessions/A");
+    const original = detail("A");
+    vi.mocked(api.session).mockImplementation(async id => id === "A" ? original : detail(id));
+    render(<App />);
+    await screen.findByRole("heading", { name: "会话A" });
+    act(() => { history.replaceState(null, "", "/sessions/B"); fireEvent.popState(window); });
+    await screen.findByRole("heading", { name: "会话B" });
+
+    let rejectRefresh!: (error: ApiError) => void;
+    vi.mocked(api.session).mockReturnValueOnce(new Promise((_, reject) => { rejectRefresh = reject; }));
+    act(() => { history.replaceState(null, "", "/sessions/A"); fireEvent.popState(window); });
+    expect(screen.getByRole("heading", { name: "会话A" })).toBeTruthy();
+    expect(vi.mocked(api.session).mock.lastCall?.[2]).toBe(original);
+
+    await act(async () => rejectRefresh(new ApiError("Deleted", 410, code)));
+    expect(screen.queryByRole("heading", { name: "会话A" })).toBeNull();
+    vi.mocked(api.session).mockReturnValueOnce(new Promise(() => {}));
+    act(() => { history.replaceState(null, "", "/sessions/A"); fireEvent.popState(window); });
+    expect(screen.queryByRole("heading", { name: "会话A" })).toBeNull();
+    expect(vi.mocked(api.session).mock.lastCall?.[2]).toBeUndefined();
+  });
+  it("浏览器登录会话变更时清除当前会话和最近打开缓存", async () => {
+    history.replaceState(null, "", "/sessions/A");
+    render(<App />);
+    await screen.findByRole("heading", { name: "会话A" });
+    act(() => { history.replaceState(null, "", "/sessions/B"); fireEvent.popState(window); });
+    await screen.findByRole("heading", { name: "会话B" });
+
+    const next = dashboard();
+    next.user = { ...next.user, clientSessionId: "new-browser-session" };
+    vi.mocked(api.dashboard).mockResolvedValue(next);
+    vi.mocked(api.session).mockImplementation(() => new Promise(() => {}));
+    fireEvent.focus(window);
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "会话B" })).toBeNull());
+
+    act(() => { history.replaceState(null, "", "/sessions/A"); fireEvent.popState(window); });
+    expect(screen.queryByRole("heading", { name: "会话A" })).toBeNull();
+    expect(vi.mocked(api.session).mock.lastCall?.[2]).toBeUndefined();
   });
   it.each([new TypeError("Failed to fetch"), new ApiError("Gateway unavailable", 502, "INVALID_RESPONSE")])("启动断网不会误显示登录页，网络恢复后保留会话深链 (%s)", async (error) => {
     history.replaceState(null, "", "/sessions/B");
@@ -667,8 +888,8 @@ describe("会话工作区", () => {
     expect(screen.queryByText("remote-restricted-v1")).toBeNull();
     expect(screen.queryByText("项目内写入 · 网络关闭")).toBeNull();
     const rows = Array.from(status.children);
-    expect(rows.slice(0, 3).map(row => row.textContent)).toEqual(["2在线主机", "0运行中", "2已接管"]);
-    const themePicker = within(rows[3] as HTMLElement).getByRole("combobox", { name: "界面主题" });
+    expect(within(status).getAllByRole("button").filter(button => button.hasAttribute("aria-haspopup")).map(button => button.getAttribute("aria-label"))).toEqual(["查看在线主机（2）", "查看运行中的会话（0）", "查看已接管的会话（2）", "查看已收藏的会话（0）"]);
+    const themePicker = within(status).getByRole("combobox", { name: "界面主题" });
     expect(within(themePicker).getByRole("option", { name: "澄蓝" })).toBeTruthy();
     expect(within(themePicker).getByRole("option", { name: "赛博朋克" })).toBeTruthy();
     expect(rows.at(-1)?.textContent).toBe("正在重新连接");
@@ -683,8 +904,8 @@ describe("会话工作区", () => {
     expect(within(nav).queryByRole("button", { name: "待处理" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "查看已接管的会话（2）" }));
     const list = screen.getByRole("dialog", { name: /已接管的会话\s*2/ });
-    expect(within(list).getByRole("button", { name: /会话A/ })).toBeTruthy();
-    fireEvent.click(within(list).getByRole("button", { name: /会话B/ }));
+    expect(within(list).getByRole("button", { name: /^会话A/ })).toBeTruthy();
+    fireEvent.click(within(list).getByRole("button", { name: /^会话B/ }));
     await waitFor(() => expect(location.pathname).toBe("/sessions/B"));
     expect(await screen.findByRole("textbox", { name: "发送给 Codex 的消息" })).toBeTruthy();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -695,7 +916,7 @@ describe("会话工作区", () => {
     vi.mocked(api.session).mockImplementation(async id => id === old.id ? {...detail("B"),session:old} : detail(id));
     render(<App />);
     fireEvent.click(await screen.findByRole("button", {name:"查看运行中的会话（1）"}));
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button",{name:/会话outside-page/}));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button",{name:/^会话outside-page/}));
     await waitFor(()=>expect(location.pathname).toBe("/sessions/outside-page"));
     await screen.findByRole("textbox",{name:"发送给 Codex 的消息"});
     fireEvent.click(screen.getByRole("button",{name:"查看在线主机（2）"}));
@@ -768,6 +989,94 @@ describe("会话工作区", () => {
     expect(screen.getByText(/不是退出面板账号.*未向宿主机发送/)).toBeTruthy();
     expect(send).not.toHaveBeenCalled();
   });
+  it("后台深链不会补拉会话和历史，恢复前台仅打开一次", async () => {
+    history.replaceState(null, "", "/sessions/A");
+    const visibility = vi.spyOn(document,"visibilityState","get").mockReturnValue("hidden");
+    vi.useFakeTimers();
+    try {
+      render(<App initialDashboard={dashboard()} />);
+      await act(async()=>vi.advanceTimersByTimeAsync(30_100));
+      expect(api.session).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      fireEvent(document, new Event("visibilitychange"));
+      fireEvent.focus(window);
+      await act(async()=>vi.advanceTimersByTimeAsync(200));
+      expect(api.session).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("heading", {name:"会话A"})).toBeTruthy();
+    } finally { vi.useRealTimers(); visibility.mockRestore(); }
+  });
+  it("一次前台恢复只校准一次，之后到达的审批仍立即刷新会话", async () => {
+    history.replaceState(null, "", "/sessions/A");
+    render(<App />);
+    await screen.findByRole("heading", {name:"会话A"});
+    const onUpdate=vi.mocked(subscribeToFleet).mock.calls[0][1];
+    const visibility=vi.spyOn(document,"visibilityState","get").mockReturnValue("hidden");
+    vi.mocked(api.dashboard).mockClear();
+    vi.mocked(api.session).mockClear();
+    vi.useFakeTimers();
+    try {
+      fireEvent.focus(window);
+      await act(async()=>vi.advanceTimersByTimeAsync(200));
+      expect(api.dashboard).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      fireEvent(document,new Event("visibilitychange"));
+      fireEvent.focus(window);
+      await act(async()=>vi.advanceTimersByTimeAsync(150));
+      act(()=>onUpdate());
+      await act(async()=>vi.advanceTimersByTimeAsync(150));
+      expect(api.dashboard).toHaveBeenCalledTimes(1);
+      expect(api.session).toHaveBeenCalledTimes(1);
+      act(()=>onUpdate({type:"approval.changed",logicalSessionId:"A"}));
+      await act(async()=>vi.advanceTimersByTimeAsync(760));
+      expect(api.dashboard).toHaveBeenCalledTimes(1);
+      expect(api.session).toHaveBeenCalledTimes(2);
+    } finally {vi.useRealTimers();visibility.mockRestore();}
+  });
+  it("刚加载总览时首次连接复用读取，重新连接仍校准总览和当前会话", async () => {
+    history.replaceState(null, "", "/sessions/A");
+    render(<App />);
+    await screen.findByRole("heading", {name:"会话A"});
+    const onUpdate = vi.mocked(subscribeToFleet).mock.calls[0][1];
+    vi.mocked(api.dashboard).mockClear();
+    vi.mocked(api.session).mockClear();
+    vi.useFakeTimers();
+    try {
+      act(() => onUpdate());
+      await act(async () => vi.advanceTimersByTimeAsync(150));
+      expect(api.dashboard).not.toHaveBeenCalled();
+      expect(api.session).not.toHaveBeenCalled();
+      act(() => onUpdate({type:"snapshot", logicalSessionId:"A"}));
+      await act(async () => vi.advanceTimersByTimeAsync(750));
+      expect(api.session).toHaveBeenCalledTimes(1);
+      act(() => onUpdate());
+      await act(async () => vi.advanceTimersByTimeAsync(150));
+      expect(api.dashboard).toHaveBeenCalledTimes(1);
+      expect(api.session).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+  it("切换会话后旧会话的延迟通知不会刷新新会话", async () => {
+    history.replaceState(null, "", "/sessions/A");
+    render(<App />);
+    await screen.findByRole("heading", {name:"会话A"});
+    const onUpdate = vi.mocked(subscribeToFleet).mock.calls[0][1];
+    const sync = vi.mocked(vi.mocked(subscribeToFleet).mock.results[0].value.syncSubscriptions);
+    sync.mockClear();
+    vi.useFakeTimers();
+    try {
+      act(() => onUpdate({type:"session.changed", logicalSessionId:"A"}));
+      history.pushState(null, "", "/sessions/B");
+      await act(async () => fireEvent.popState(window));
+      expect(sync).toHaveBeenCalled();
+      expect(screen.getByRole("heading", {name:"会话B"})).toBeTruthy();
+      vi.mocked(api.session).mockClear();
+      act(() => onUpdate({type:"snapshot", logicalSessionId:"A"}));
+      await act(async () => vi.advanceTimersByTimeAsync(800));
+      expect(api.session).not.toHaveBeenCalled();
+      act(() => onUpdate({type:"approval.changed", logicalSessionId:"B"}));
+      await act(async () => vi.advanceTimersByTimeAsync(750));
+      expect(api.session).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
   it("所有智能体的主机心跳不再触发总览和历史重读", async () => {
     history.replaceState(null, "", "/sessions/A");
     render(<App />); await screen.findByRole("heading", { name: "会话A" });
@@ -791,6 +1100,21 @@ describe("会话工作区", () => {
     await waitFor(() => expect(api.session).toHaveBeenCalledWith("B", expect.any(AbortSignal)));
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("主机2");
     expect(screen.getByRole("heading", { name: "会话B" })).toBeTruthy();
+    expect(api.projects).toHaveBeenCalledTimes(1);
+    expect(api.projects).toHaveBeenCalledWith(expect.objectContaining({machineId:"2", includeProjectId:"project-2"}), expect.any(AbortSignal));
+  });
+  it.each([true,false])("深链只取目标主机和智能体的目录，概览含目标会话为 %s", async known => {
+    history.replaceState(null, "", "/sessions/B");
+    const target = {...detail("B").session, provider:"claude" as const};
+    let finish!: (value:SessionDetail)=>void;
+    vi.mocked(api.session).mockImplementationOnce(()=>new Promise(resolve=>{ finish = resolve; }));
+    render(<App initialDashboard={{...dashboard(), sessions:known ? [target] : [], activitySessions:[]}} />);
+    await act(async()=>{ await new Promise(resolve=>window.setTimeout(resolve,0)); });
+    expect(api.projects).toHaveBeenCalledTimes(known ? 1 : 0);
+    await act(async()=>finish({...detail("B"), session:target}));
+    await act(async()=>{ await new Promise(resolve=>window.setTimeout(resolve,0)); });
+    expect(api.projects).toHaveBeenCalledTimes(1);
+    expect(api.projects).toHaveBeenCalledWith(expect.objectContaining({machineId:"2", provider:"claude", includeProjectId:"project-2"}), expect.any(AbortSignal));
   });
   it("主机页切换后，实时更新、窗口聚焦和列表重排不会被旧会话拉回", async () => {
     history.replaceState(null, "", "/sessions/A");
@@ -799,22 +1123,26 @@ describe("会话工作区", () => {
     fireEvent.change(screen.getByLabelText("发送给 Codex 的消息"), { target: { value: "保留 A 的草稿" } });
     const nav = screen.getByRole("navigation", { name: "主导航" });
     fireEvent.click(within(nav).getByRole("button", { name: "主机" }));
-    fireEvent.click(screen.getByRole("button", { name: "主机2，已连接，当前空闲" }));
+    fireEvent.click(await screen.findByRole("button", { name: "主机2，已连接，当前空闲" }));
     expect(location.pathname).toBe("/hosts/2");
     expect(screen.getByRole("button", { name: /^主机2，/ }).getAttribute("aria-pressed")).toBe("true");
     const [focusedSessions, onUpdate] = vi.mocked(subscribeToFleet).mock.calls[0];
     expect(typeof focusedSessions === "function" ? focusedSessions() : focusedSessions).toEqual([]);
     vi.mocked(api.session).mockClear();
+    const clock = vi.spyOn(Date, "now");
+    let now = Date.now();
     for (const machines of [dashboard().machines, [...dashboard().machines].reverse()]) {
+      clock.mockReturnValue(now += 2_000);
       const next = { ...dashboard(), machines, serverTime: new Date().toISOString() };
       vi.mocked(api.dashboard).mockResolvedValue(next);
       const previousCalls = vi.mocked(api.dashboard).mock.calls.length;
       await act(async () => { fireEvent.focus(window); });
       act(() => onUpdate());
-      await waitFor(() => expect(api.dashboard).toHaveBeenCalledTimes(previousCalls + 2));
+      await waitFor(() => expect(api.dashboard).toHaveBeenCalledTimes(previousCalls + 1));
       expect(screen.getByRole("button", { name: /^主机2，/ }).getAttribute("aria-pressed")).toBe("true");
       expect((screen.getByLabelText("显示名称") as HTMLInputElement).value).toBe("主机2");
     }
+    clock.mockRestore();
     expect(api.session).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "前往配置" })).toBeTruthy();
     fireEvent.click(within(nav).getByRole("button", { name: "工作台" }));
@@ -831,10 +1159,11 @@ describe("会话工作区", () => {
     await waitFor(() => expect(api.session).toHaveBeenCalledWith("A", expect.any(AbortSignal)));
     vi.mocked(api.dashboard).mockImplementationOnce(() => new Promise((resolve) => { finishDashboard = resolve; }));
     fireEvent.focus(window);
+    await waitFor(() => expect(finishDashboard).toBeTypeOf("function"));
     const oldSignal = vi.mocked(api.session).mock.calls.at(-1)![1]!;
     if (target === "hosts") {
       fireEvent.click(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("button", { name: "主机" }));
-      fireEvent.click(screen.getByRole("button", { name: /^主机2，/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /^主机2，/ }));
     } else {
       fireEvent.click(screen.getByRole("button", { name: "主机2 在线可用" }));
     }
@@ -1093,7 +1422,7 @@ it("voice composer sends while idle and keeps running work steerable",async()=>{
  const view=render(<SessionInspector {...props} onQueue={queue} onSteer={steer} onSend={send}/>);
  try {
   fireEvent.click(screen.getByLabelText("更多会话操作"));
-  fireEvent.click(screen.getByRole("button",{name:"开始语音"}));
+  fireEvent.click(await screen.findByRole("button",{name:"开始语音"}, {timeout: 5000}));
   fireEvent.change(screen.getByRole("textbox",{name:"发送给 Codex 的消息"}),{target:{value:"独立任务"}});
   expect(screen.getByRole("button",{name:"发送"})).toBeTruthy();
   expect(screen.queryByRole("button",{name:"追加本轮"})).toBeNull();
@@ -1186,7 +1515,7 @@ it.each([['buzhoushan', true], ['daylight', true], ['buzhoushan', false]] as con
  } finally {cleanup(); window.matchMedia = original; act(() => setTheme('daylight'));}
 });
 
-it('Buzhoushan shows running conversation normally while retaining both activity tabs',()=>{
+it('Buzhoushan shows running conversation normally while retaining both activity tabs',async ()=>{
  const original=window.matchMedia;
  window.matchMedia=(()=>({matches:true,addEventListener:()=>{},removeEventListener:()=>{}})) as unknown as typeof window.matchMedia;
  try {
@@ -1197,7 +1526,7 @@ it('Buzhoushan shows running conversation normally while retaining both activity
   const main=view.container.querySelector('.conversation-viewport')!;
   expect(within(main as HTMLElement).getByText('正在检查布局')).toBeTruthy();
   expect(view.container.querySelector('.buzhou-heartbeat')).toBeNull();
-  expect(screen.getByRole('button',{name:'执行过程'})).toBeTruthy();
+  expect(await screen.findByRole('button',{name:'执行过程'})).toBeTruthy();
   fireEvent.click(screen.getByRole('button',{name:'人机对话'}));
   expect(within(view.container.querySelector('.buzhou-dock__chat') as HTMLElement).getByText('正在检查布局')).toBeTruthy();
   view.rerender(<SessionInspector {...props} detail={{...running,session:{...running.session,activeTurnId:undefined,state:{...running.session.state,currentTurn:'none',threadRuntime:'idle'}}}}/>);
@@ -1250,7 +1579,7 @@ it("Claude 部分输入可点击选模型，与发送使用同步，不弹配置
   render(<SessionInspector {...props} onSend={send}/>);
   const input=screen.getByRole("textbox",{name:"发送给 Claude Code 的消息"}) as HTMLTextAreaElement;
   fireEvent.change(input,{target:{value:"/mo"}});
-  fireEvent.click(screen.getByRole("option",{name:/^\/model/}));
+  fireEvent.click(await screen.findByRole("option",{name:/^\/model/}));
   expect(input.value).toBe("/model ");
   await waitFor(()=>expect((screen.getByRole("option",{name:"Sonnet test"}) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole("option",{name:"Sonnet test"}));
@@ -1262,6 +1591,57 @@ it("Claude 部分输入可点击选模型，与发送使用同步，不弹配置
   fireEvent.change(input,{target:{value:"/logout"}});fireEvent.submit(input.form!);
   expect(screen.getByText(/此 Claude Code 终端命令尚未接入面板/)).toBeTruthy();expect(send).not.toHaveBeenCalled();
 });
+it("会话搜索命令从菜单直接打开，也能接受关键词", () => {
+  const search = vi.fn(), send = vi.fn(noop);
+  render(<SessionInspector {...inspectorProps("A")} onSearchSessions={search} onSend={send} />);
+  const input = screen.getByRole("textbox", { name: "发送给 Codex 的消息" }) as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "/r" } });
+  fireEvent.click(screen.getByRole("option", { name: /^\/resume/ }));
+  expect(search).toHaveBeenLastCalledWith("");
+  expect(input.value).toBe("");
+  fireEvent.change(input, { target: { value: "/search Shopify 文案" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(search).toHaveBeenLastCalledWith("Shopify 文案");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("目标命令填入目标草稿，发送明确任务时才提交目标", async () => {
+  const send = vi.fn(noop);
+  render(<SessionInspector {...inspectorProps("A")} onSend={send} />);
+  const input = screen.getByRole("textbox", { name: "发送给 Codex 的消息" }) as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "/goal 完成移动端验证" } });
+  fireEvent.submit(input.form!);
+  expect((screen.getByPlaceholderText("输入目标…") as HTMLInputElement).value).toBe("完成移动端验证");
+  expect(input.value).toBe("");
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: "开始验证" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(send).toHaveBeenCalledWith("开始验证", undefined, undefined, { goal: "完成移动端验证" }));
+});
+
+it.each(["grok", "antigravity"] as const)("%s 会话只发送主机公布的命令，并走实际 turn.start 路径", async provider => {
+  const nativeSession = { ...sessions[0]!, provider };
+  const preferences = { revision: 0, settings: null, options: [], commands: [{ name: "workflow", description: "Workflow" }] };
+  vi.mocked(api.dashboard).mockResolvedValue({ ...dashboard(), sessions: [nativeSession] });
+  vi.mocked(api.session).mockResolvedValue({ ...detail("A"), session: nativeSession });
+  if (provider === "grok") vi.mocked(api.grokPreferences).mockResolvedValue(preferences);
+  else vi.mocked(api.antigravityPreferences).mockResolvedValue({ ...preferences, models: [], supported: true, observedAt: null });
+  vi.mocked(api.command).mockResolvedValue({ command: { id: "native-command", type: "turn.start", state: "accepted", outcome: "pending", createdAt: nativeSession.lastActivityAt } });
+  history.replaceState(null, "", "/sessions/A");
+  render(<App />);
+  const input = await screen.findByRole("textbox", { name: provider === "grok" ? "发送给 Grok Build 的消息" : "发送给 Antigravity 的消息" }) as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "/unknown sample" } });
+  fireEvent.submit(input.form!);
+  expect(screen.getByText(/未识别，未向宿主机发送/)).toBeTruthy();
+  expect(api.command).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: "/work" } });
+  fireEvent.click(await screen.findByRole("option", { name: /^\/workflow/ }));
+  expect(api.command).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: "/workflow runs" } });
+  fireEvent.submit(input.form!);
+  await waitFor(() => expect(api.command).toHaveBeenCalledWith("A", expect.objectContaining({ type: "turn.start", payload: expect.objectContaining({ prompt: "/workflow runs" }) })));
+});
+
 it("旧主机 Claude 快捷命令不能绕过能力校验",async()=>{
   const props=inspectorProps("A"),send=vi.fn(noop);
   props.detail={...props.detail,session:{...props.detail.session,provider:"claude",collaborationModes:[]}};
@@ -1286,32 +1666,32 @@ it("运行中修改 Claude 强度只保存下次配置，不进入追加或排�
  expect(send).not.toHaveBeenCalled();expect(queue).not.toHaveBeenCalled();expect(steer).not.toHaveBeenCalled();
 });
 
-it("待处理合并未提交提醒计数，并可打开不在首页列表中的会话", async () => {
-  const item = { id: "m:/repo", logicalSessionId: "B", title: "修复分页", machineId: "m", machineName: "主机2", projectAlias: "项目2", path: "/repo/worktree", provider: "claude" as const, checkedAt: new Date().toISOString() };
+it("目录提醒独立于确认数量，且不会把目录绑定到旧会话", async () => {
+  const item = { id: "m:/repo", projectId: "p", projects: [{id:"p",alias:"项目2",provider:"claude" as const,cwd:"/repo",worktree:true}], previewSupported:false, machineId: "m", machineName: "主机2", projectAlias: "项目2", path: "/repo/worktree", provider: "claude" as const, checkedAt: new Date().toISOString() };
   vi.mocked(api.dashboard).mockResolvedValue({ ...dashboard(), sessions: [sessions[0]!], pendingCommits: [item],
     stats: { ...dashboard().stats, approvals: 1 }, pendingApprovals: [{ id: "confirm", logicalSessionId: "A", type: "command", summary: "运行检查", machineName: "主机1", projectAlias: "项目1", risk: "medium" } as Approval] });
   render(<App />);
   const nav = await screen.findByRole("navigation", { name: "主导航" });
-  fireEvent.click(within(nav).getByRole("button", { name: /待处理.*2/ }));
+  fireEvent.click(within(nav).getByRole("button", { name: /待处理.*1/ }));
   expect(screen.getByText("需要确认")).toBeTruthy();
-  expect(screen.getByText("未提交改动")).toBeTruthy();
-  expect(screen.getByText("会话已结束，所在目录仍有未提交改动。")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: /修复分页/ }));
-  await waitFor(() => expect(api.session).toHaveBeenCalledWith("B", expect.any(AbortSignal)));
+  expect(screen.getByRole("heading",{name:"改动提醒"})).toBeTruthy();
+  expect(screen.getByText("此目录有未提交改动。")).toBeTruthy();
+  expect(screen.queryByText("修复分页")).toBeNull();
+  expect(api.session).not.toHaveBeenCalledWith("B", expect.any(AbortSignal));
   expect(api.decideApproval).not.toHaveBeenCalled();
 });
 
 
-it("忽略本次只移除当前提醒和计数，刷新保持生效，新改动重新显示", async () => {
-  const item = { id: "m:/repo", logicalSessionId: "B", title: "本地缓存", machineId: "m", machineName: "主机2", projectAlias: "项目2", path: "/repo", provider: "claude" as const, checkedAt: new Date().toISOString(), dismissalToken: "a".repeat(64) };
+it("忽略当前改动只移除当前提醒和计数，刷新保持生效，新改动重新显示", async () => {
+  const item = { id: "m:/repo", projectId: "p", projects: [], previewSupported:false, machineId: "m", machineName: "主机2", projectAlias: "项目2", path: "/repo", provider: "claude" as const, checkedAt: new Date().toISOString(), dismissalToken: "a".repeat(64) };
   const data = { ...dashboard(), pendingCommits: [item], stats: { ...dashboard().stats, approvals: 0 }, pendingApprovals: [] };
   vi.mocked(api.dashboard).mockResolvedValue(data);
   vi.mocked(api.dismissPendingCommit).mockImplementation(async () => { vi.mocked(api.dashboard).mockResolvedValue({ ...data, pendingCommits: [] }); return {ok: true}; });
   const page = render(<App />);
   const nav = await screen.findByRole("navigation", { name: "主导航" });
-  fireEvent.click(within(nav).getByRole("button", { name: /待处理.*1/ }));
+  fireEvent.click(within(nav).getByRole("button", { name: "待处理" }));
   const before = vi.mocked(api.session).mock.calls.length;
-  fireEvent.click(screen.getByRole("button", { name: "忽略本次" }));
+  fireEvent.click(screen.getByRole("button", { name: "忽略当前改动" }));
   await screen.findByText("暂无待处理事项");
   expect(api.dismissPendingCommit).toHaveBeenCalledWith(item.id, item.dismissalToken);
   expect(api.decideApproval).not.toHaveBeenCalled();
@@ -1322,19 +1702,101 @@ it("忽略本次只移除当前提醒和计数，刷新保持生效，新改动�
   cleanup();
   vi.mocked(api.dashboard).mockResolvedValue({ ...data, pendingCommits: [{ ...item, dismissalToken: "b".repeat(64) }] });
   render(<App />);
-  await screen.findByRole("button", { name: "忽略本次" });
-  expect(screen.getByText("本地缓存")).toBeTruthy();
+  await screen.findByRole("button", { name: "忽略当前改动" });
+  expect(screen.getByRole("heading",{name:"项目2"})).toBeTruthy();
 });
 
 it("忽略失败保留卡片并显示错误，旧版 Agent 不允许永久忽略", async () => {
-  const item = { id: "m:/repo", logicalSessionId: "B", title: "缓存", machineId: "m", machineName: "主机", projectAlias: "项目", path: "/repo", provider: "codex" as const, checkedAt: new Date().toISOString(), dismissalToken: "a".repeat(64) };
+  const item = { id: "m:/repo", projectId: "p", projects: [], previewSupported:false, machineId: "m", machineName: "主机", projectAlias: "项目", path: "/repo", provider: "codex" as const, checkedAt: new Date().toISOString(), dismissalToken: "a".repeat(64) };
   const onDismiss = vi.fn().mockRejectedValue(new Error("提醒已变化，请刷新后重试"));
   const onOpen = vi.fn();
   const props = { approvals: [], pendingCommits: [item], onOpen, onBack: vi.fn(), onDismiss };
   const view = render(<ApprovalsView {...props} />);
-  fireEvent.click(screen.getByRole("button", {name: "忽略本次"}));
+  fireEvent.click(screen.getByRole("button", {name: "忽略当前改动"}));
   await screen.findByRole("alert");
-  expect(screen.getByText("缓存")).toBeTruthy(); expect(onOpen).not.toHaveBeenCalled();
+  expect(screen.getByRole("heading",{name:"项目"})).toBeTruthy(); expect(onOpen).not.toHaveBeenCalled();
   view.rerender(<ApprovalsView {...props} pendingCommits={[{...item, dismissalToken: undefined}]} />);
-  expect((screen.getByRole("button", {name: "忽略本次"}) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", {name: "忽略当前改动"}) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('未接管且仅运行状态未知的会话不显示任务失败横幅或无效恢复入口',()=>{
+ const props=inspectorProps('A');
+ props.detail={...props.detail,writable:false,hostOnline:true,writeBlockedReason:'先接管并同步这个宿主机会话',session:{...props.detail.session,provider:'antigravity',state:{...props.detail.session.state,ownership:'claimable',threadRuntime:'unknown',currentTurn:'unknown',unknownFreeze:false}}};
+ render(<SessionInspector {...props}/>);
+ expect(screen.queryByText('上一次任务的结果尚未确认')).toBeNull();
+ expect(screen.queryByRole('button',{name:'重试恢复'})).toBeNull();
+ expect(screen.getAllByText('先接管并同步这个宿主机会话').length).toBeGreaterThan(0);
+});
+
+it("opens the conclusion timeline from the active session menu and returns to the same conversation", async () => {
+  history.replaceState(null, "", "/sessions/A");
+  vi.mocked(api.conclusions).mockResolvedValue({title:"会话A",provider:"codex",items:[],next:null,backfilling:false});
+  render(<App />);
+  fireEvent.click(await screen.findByLabelText("更多会话操作"));
+  expect(screen.queryByRole("link", {name:"Swarm 看板"})).toBeNull();
+  const link = screen.getByRole("link", {name:"结论时间轴"});
+  expect(link.getAttribute("href")).toBe("/sessions/A/conclusions");
+  fireEvent.click(link);
+  await screen.findByText("还没有已同步的结论", {}, {timeout: 4000});
+  expect(location.pathname).toBe("/sessions/A/conclusions");
+  fireEvent.click(screen.getByRole("button", {name:"返回会话"}));
+  await screen.findByLabelText("更多会话操作");
+  expect(location.pathname).toBe("/sessions/A");
+});
+
+it("opens the Swarm board from an Antigravity session and returns to it", async () => {
+  history.replaceState(null, "", "/sessions/A");
+  const active = detail("A");
+  vi.mocked(api.session).mockResolvedValue({...active, session:{...active.session,provider:"antigravity"}});
+  vi.mocked(api.antigravityPreferences).mockResolvedValue({settings:null,revision:0,options:[],models:[],supported:true,observedAt:null});
+  vi.mocked(api.swarmBoard).mockResolvedValue({provider:"antigravity",board:null});
+  render(<App/>);
+  fireEvent.click(await screen.findByLabelText("更多会话操作"));
+  const link = screen.getByRole("link", { name: "Swarm 看板" });
+  expect(link.getAttribute("href")).toBe("/sessions/A/swarm");
+  fireEvent.click(link);
+  await screen.findByText(/尚无 Swarm/, {}, {timeout: 4000});
+  expect(location.pathname).toBe("/sessions/A/swarm");
+  fireEvent.click(screen.getByRole("button", {name:"返回会话"}));
+  await screen.findByLabelText("更多会话操作");
+  expect(location.pathname).toBe("/sessions/A");
+});
+
+it.each(["codex", "claude", "qwen", "kimi", "codebuddy", "grok", "antigravity", "devin"] as const)("%s keeps supported actions available during a verified routine sync", async provider => {
+  const props = inspectorProps("A");
+  const blocked = {allowed:false, reasonCode:"MACHINE_OFFLINE", message:"等待主机重新连接"};
+  props.detail = {...props.detail, writable:false, runtimeSyncUntil:Date.now()+15000,
+    writeBlockedReason:"等待主机恢复在线并完成对账", session:{...props.detail.session, provider,
+      actions:{steer:blocked,queue:blocked}, activeTurnId:"current", state:{...props.detail.session.state,
+        currentTurn:"in_progress",threadRuntime:"active",reachability:"reconciling"}}};
+  vi.mocked(api.antigravityPreferences).mockResolvedValue({settings:null,revision:0,options:[],models:[],supported:true,observedAt:null});
+  vi.mocked(api.devinPreferences).mockResolvedValue({settings:null,revision:0,options:[],models:[],supported:true,observedAt:null});
+  const steer = vi.fn().mockRejectedValue(new Error("Turn changed"));
+  const view = render(<SessionInspector {...props} onSteer={steer}/>);
+  const input = await screen.findByRole("textbox", {name:/发送给 .* 的消息/});
+  fireEvent.change(input,{target:{value:"Check results"}});
+  const button = screen.getByRole("button",{name:"追加本轮"}) as HTMLButtonElement;
+  expect(button.disabled).toBe(false);
+  expect((screen.getByRole("button",{name:"加入队列"}) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(button);
+  await waitFor(()=>expect(steer).toHaveBeenCalledOnce());
+  expect((input as HTMLTextAreaElement).value).toBe("Check results");
+  view.rerender(<SessionInspector {...props} detail={{...props.detail, runtimeSyncUntil:null}} onSteer={steer}/>);
+  const offline = screen.queryByRole("button",{name:"追加本轮"}) as HTMLButtonElement | null;
+  expect(offline === null || offline.disabled).toBe(true);
+  expect((screen.getByRole("button",{name:"加入队列"}) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("keeps only queue available for an agent without native steering during routine sync", async () => {
+  const props = inspectorProps("A");
+  props.detail = {...props.detail, writable:false, runtimeSyncUntil:Date.now()+15000,
+    writeBlockedReason:"等待主机恢复在线并完成对账", session:{...props.detail.session, provider:"claude",
+      actions:{steer:{allowed:false,reasonCode:"AGENT_CAPABILITY_UNAVAILABLE",message:null},queue:{allowed:false,reasonCode:"SESSION_RECONCILING",message:null}},
+      activeTurnId:"current", state:{...props.detail.session.state,currentTurn:"in_progress",threadRuntime:"active",reachability:"reconciling"}}};
+  const queue = vi.fn().mockResolvedValue(undefined);
+  render(<SessionInspector {...props} onQueue={queue}/>);
+  fireEvent.change(await screen.findByRole("textbox",{name:/发送给 .* 的消息/}), {target:{value:"Follow up"}});
+  expect(screen.queryByRole("button",{name:"追加本轮"})).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"加入队列"}));
+  await waitFor(()=>expect(queue).toHaveBeenCalledOnce());
 });

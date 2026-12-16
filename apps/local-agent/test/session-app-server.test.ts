@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionAppServer } from "../src/session-app-server.js";
-import type { AppServerCallbacks, AppServerClient } from "../src/app-server.js";
+import { EventEmitter } from "node:events";
+import { CodexAppServer, type AppServerCallbacks, type AppServerClient } from "../src/app-server.js";
 import type { ApprovalRecord, ManagedThread, ProjectRecord } from "../src/types.js";
 import { AgentError } from "../src/errors.js";
 
@@ -60,6 +61,59 @@ test("failed release retains writer and does not report handoff success; retry s
   await f.server.resumeThread("a", project); assert.equal(f.clients.length, 2);
   a.failRelease = false; await f.server.unsubscribeThread("a"); await f.server.unsubscribeThread("a");
   assert.equal(a.released, 1); await f.server.stop();
+});
+
+for (const exitDuringResume of [false, true]) test(`private writer exits after handoff timeout, during next resume: ${exitDuringResume}`, async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const child = Object.assign(new EventEmitter(), {
+    exitCode: null as number | null, signalCode: null,
+    stdin: { writableEnded: false, end() { this.writableEnded = true; } },
+  });
+  const id = "slow-writer";
+  const thread = {nativeThreadId:id, projectId:"project"} as ManagedThread;
+  let clients = 0, sends = 0;
+  const callbacks = {findManagedThread: () => thread, onThreadExit: () => assert.fail("expected release reported as crash")} as unknown as AppServerCallbacks;
+  const server = new SessionAppServer(callbacks, (cb, epoch) => {
+    clients++;
+    if (clients === 2) {
+      const first = new CodexAppServer(cb, epoch);
+      const internal = first as unknown as {initialized:boolean; child:typeof child; handleExit(detail:string):void};
+      first.start = async () => {
+        internal.initialized = true;
+        internal.child = child;
+        child.once("exit", () => internal.handleExit("fixture exit"));
+      };
+      Object.assign(first, {request:async (method:string) => {
+        assert.equal(method, "thread/loaded/list");
+        return {data:[]};
+      }, resumeThread:async () => ({nativeThreadId:id, policyVerified:true}),
+      startTurn:async () => assert.fail("prompt sent to closing writer")});
+      return first;
+    }
+    return {appServerEpoch:epoch, start:async () => {}, stop:async () => {},
+      resumeThread:async (requested:string) => { assert.equal(requested,id); return {nativeThreadId:id,policyVerified:true}; },
+      startTurn:async () => { sends++; return {nativeTurnId:"next",status:"inProgress"}; },
+    } as unknown as AppServerClient;
+  });
+  await server.resumeThread(id, project);
+  const timeout = assert.rejects(server.unsubscribeThread(id), {code:"THREAD_RELEASE_PENDING"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(child.stdin.writableEnded, true);
+  t.mock.timers.tick(10_001);
+  await timeout;
+  assert.equal(server.needsThreadResume(id), true);
+  const closingResume = exitDuringResume ? server.resumeThread(id, project) : undefined;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(clients, 2, "catalog and old writer only until exit");
+  child.exitCode = 0;
+  child.emit("exit", 0, null);
+  assert.equal(server.needsThreadResume(id), true);
+  await (closingResume ?? server.resumeThread(id, project));
+  assert.equal(clients, 3);
+  assert.equal(server.needsThreadResume(id), false);
+  await server.startTurn(thread, project, "next message");
+  assert.equal(sends, 1);
+  await server.stop();
 });
 
 test("concurrent resume for one session is serialized and uses one writer", async () => {

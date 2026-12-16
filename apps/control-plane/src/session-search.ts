@@ -1,3 +1,4 @@
+import { visibleSession } from "./panel-visibility.js";
 import pg from 'pg';
 import type { SQLInputValue } from 'node:sqlite';
 import type { ControlPlaneDatabase } from './db.js';
@@ -9,7 +10,7 @@ type Row = { id:string; title:string; machineId:string; machineName:string; host
 type Hit = { id:string; eventId:string; text:string; role:string; quotedText?:string };
 type Reader = <T extends object>(sql:string, values:SQLInputValue[])=>Promise<T[]>;
 const FROM = `FROM logical_sessions s JOIN machines m ON m.machine_id=s.machine_id JOIN projects p ON p.project_id=s.project_id`;
-const SCOPE = `s.workspace_id=? AND m.workspace_id=s.workspace_id AND p.workspace_id=s.workspace_id AND m.identity_state='active' AND s.deleted_at IS NULL`;
+const SCOPE = `s.workspace_id=? AND m.workspace_id=s.workspace_id AND p.workspace_id=s.workspace_id AND m.identity_state='active' AND s.deleted_at IS NULL AND ${visibleSession()}`;
 const BASE_CONTENT = `e.workspace_id=s.workspace_id AND b.workspace_id=s.workspace_id AND e.content_epoch=s.content_epoch AND e.type='item.completed' AND e.payload_state='present' AND b.deleted_at IS NULL AND b.expires_at>? AND p.sync_content=1
   AND NOT EXISTS(SELECT 1 FROM content_tombstones t WHERE t.event_id=e.event_id)
 `;

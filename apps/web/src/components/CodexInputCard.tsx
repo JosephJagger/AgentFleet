@@ -1,4 +1,4 @@
-import {MarkdownMessage} from "./MarkdownMessage";
+import {MarkdownMessage} from "./LazyMessage";
 import { t, systemText } from "../i18n";
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";

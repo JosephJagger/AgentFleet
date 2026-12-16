@@ -1,20 +1,35 @@
 import { api } from "./api";
-import { t } from "../i18n";
+import { systemText, t } from "../i18n";
 import type { HostOperation } from "./types";
 import type { ProviderId } from "./provider-catalog";
 
 const sleep = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms));
 
+/** The panel can receive completion through the pending HTTP read. Preserve the
+ * existing poll interval when the server is older or too busy to wait. */
+export function operationReader(initial: HostOperation, deadline: number) {
+  let lastRead = -Infinity;
+  return async (interval: number) => {
+    if (Date.now() >= deadline) return;
+    const delay = initial.waitMs ? lastRead + interval - Date.now() : interval;
+    if (delay > 0) await sleep(Math.min(delay, deadline - Date.now()));
+    lastRead = Date.now();
+    if (lastRead >= deadline) return;
+    return initial.waitMs
+      ? api.readHostOperation(initial.id, undefined, Math.min(initial.waitMs, deadline - lastRead))
+      : api.readHostOperation(initial.id);
+  };
+}
+
 /** Wait for a host operation; worktree setup scripts may install dependencies, so allow them time. */
 export async function waitForOperation(operation: HostOperation, timeoutMs = 20 * 60_000): Promise<HostOperation> {
   const deadline = Date.now() + timeoutMs;
+  const read = operationReader(operation, deadline);
   let delay = 150;
   while (operation.state === "accepted" || operation.state === "running") {
-    if (Date.now() >= deadline) throw new Error(t("主机仍在处理，请稍后刷新"));
-    // Observe fast local operations promptly, then retain the steady polling rate for setup scripts.
-    await sleep(Math.min(delay, deadline - Date.now()));
-    if (Date.now() >= deadline) throw new Error(t("主机仍在处理，请稍后刷新"));
-    operation = await api.readHostOperation(operation.id);
+    const next = await read(delay);
+    if (!next) throw new Error(t("主机仍在处理，请稍后刷新"));
+    operation = next;
     delay = Math.min(delay * 2, 800);
   }
   if (operation.state !== "succeeded") throw new Error(operation.error?.message ?? t("主机操作未完成，请重试"));
@@ -70,6 +85,9 @@ export async function startLaneSession(projectId: string, machineId: string, inp
     const session = await claimedForkSession(machineId, laneId, forked);
     return { sessionId: session.id, laneProjectId: laneId, branch, setup, forked: true, claimed: session.claimed };
   }
-  const created = await api.createSession(machineId, laneId, title);
+  const created = await api.createSession(machineId, laneId, title).catch((error: Error) => {
+    const recovery = t("工作树 {0} 已就绪，但会话创建请求未完成。请到该工作树的会话列表查看，必要时在原工作树中新建会话。", branch || root);
+    throw new Error(`${recovery}\n${systemText(error.message)}`, { cause: error });
+  });
   return { sessionId: created.session.id, laneProjectId: laneId, branch, setup, forked: false, claimed: true };
 }

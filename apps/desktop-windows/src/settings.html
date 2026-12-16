@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentFleets</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --page: #f8fafc; --ink: #111e35; --muted: #53667c;
+      --field: #fff; --line: #a3b2c2; --accent: #11588a; --button-ink: #fff; --error: #ac252f;
+      font: 15px/1.5 Inter, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      color: var(--ink); background: var(--page);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #101928; --ink: #eef5fb; --muted: #a7b8cd;
+        --field: #172438; --line: #5e718a; --accent: #83d8ed; --button-ink: #101928; --error: #ffa6a6;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { margin: 0 auto; max-width: 42rem; padding: clamp(1.1rem, 5vw, 2.4rem); }
+    header { display: flex; align-items: center; gap: .6rem; font-weight: 650; letter-spacing: -.025em; }
+    header svg { display: block; width: 1.85rem; height: 1.85rem; }
+    h1 { font-size: 1.6rem; font-weight: 600; line-height: 1.2; letter-spacing: -.025em; margin: 1.3rem 0 1.4rem; }
+    label { display: block; font-weight: 600; }
+    input, button { font: inherit; }
+    input {
+      background: var(--field); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+      display: block; margin-top: .4rem; padding: .55rem .75rem; width: 100%;
+    }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    p { margin: .45rem 0; }
+    #hint { font-size: .87rem; color: var(--muted); }
+    #error { color: var(--error); overflow-wrap: anywhere; }
+    #error:empty { display: none; }
+    button { cursor: pointer; border-radius: 6px; padding: .45rem .95rem; }
+    #restore { background: transparent; border: 0; color: var(--accent); font-size: .88rem; padding: .2rem 0; }
+    #restore:hover { text-decoration: underline; }
+    footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; }
+    #cancel { background: var(--field); color: var(--ink); border: 1px solid var(--line); }
+    button[type=submit] { color: var(--button-ink); background: var(--accent); border: 1px solid transparent; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <main>
+    <header aria-hidden="true">{{BRAND_MARK}} AgentFleets</header>
+    <h1 data-zh="面板连接">Panel connection</h1>
+    <form>
+      <label for="panel" data-zh="面板地址">Panel address</label>
+      <input id="panel" name="panel" type="url" value="{{PANEL_URL}}" required autofocus spellcheck="false"
+             autocomplete="off" aria-describedby="hint error">
+      <p id="hint" data-zh="自托管面板请填写 HTTPS 地址，本机面板也可使用 HTTP。">Use HTTPS for a self-hosted panel. Localhost also supports HTTP.</p>
+      <p id="error" role="alert"></p>
+      <button type="button" id="restore" data-zh="填入官方面板地址">Use hosted panel address</button>
+      <footer>
+        <button type="button" id="cancel" data-zh="取消">Cancel</button>
+        <button type="submit" data-zh="保存并连接">Save and connect</button>
+      </footer>
+    </form>
+  </main>
+  <script>
+    if (navigator.language.toLowerCase().startsWith('zh')) {
+      document.documentElement.lang = 'zh-CN';
+      document.querySelectorAll('[data-zh]').forEach(element => element.textContent = element.dataset.zh);
+    }
+
+    const panel = document.querySelector('#panel');
+    const error = document.querySelector('#error');
+    panel.addEventListener('input', () => error.textContent = '');
+    document.querySelector('#restore').addEventListener('click', () => {
+      panel.value = '{{HOSTED_PANEL}}';
+      error.textContent = '';
+      panel.focus();
+    });
+    document.querySelector('form').addEventListener('submit', event => {
+      event.preventDefault();
+      window.ipc.postMessage(panel.value);
+    });
+    document.querySelector('#cancel').addEventListener('click', () => window.ipc.postMessage('cancel'));
+  </script>
+</body>
+</html>

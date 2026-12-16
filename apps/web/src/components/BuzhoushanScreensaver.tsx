@@ -9,23 +9,25 @@ import { createDemoVoice, voiceSignal } from "../lib/voice-signal";
 import { SCREENSAVER_ORDER, useIdle, useScreensaverPrefs, useScreensaverRequests } from "../lib/buzhoushan-idle";
 import { MAX_AUTO_REDIALS, useVoiceStatus } from "../lib/voice-status";
 import { useSessionProgress } from "./RuntimeProgress";
-import { workbenchItems } from "./BuzhoushanActivity";
+import { useActivityProjection, workbenchItems } from "./BuzhoushanActivity";
 import { t } from "../i18n";
 
-function taskStatus(detail?: SessionDetail, projected = false) {
+type ActivityProjection = ReturnType<typeof useActivityProjection>;
+
+function taskStatus(detail: SessionDetail | undefined, project: ActivityProjection, projected = false) {
   if (!detail || !isBuzhoushanTurnActive(projected ? { ...detail, events: [] } : detail)) return undefined;
   const { session } = detail;
   const live = !session.state.unknownFreeze && session.state.reachability !== "unreachable" && detail.hostOnline !== false;
   const label = !live ? t("运行状态待确认") : session.state.waitReason === "approval" ? t("等待确认") : session.state.waitReason === "user_input" ? t("等待回答") : t("任务执行中");
-  const steps = workbenchItems(detail, detail.progress);
+  const steps = workbenchItems(detail, detail.progress, project);
   // Only counts are shown: command text may hold secrets and this layer is broadcast.
   return { label, live, done: steps.filter(step => step.status === "completed").length, total: steps.length };
 }
 
 /** Use the existing global dashboard subscription, not only the selected conversation. */
-function projectStatus(detail: SessionDetail | undefined, sessions: FleetSession[] | undefined, connected: boolean) {
+function projectStatus(detail: SessionDetail | undefined, sessions: FleetSession[] | undefined, connected: boolean, project: ActivityProjection) {
   if (!connected) return { label: t("运行状态待确认"), live: false, done: 0, total: 0 };
-  if (!sessions) return taskStatus(detail);
+  if (!sessions) return taskStatus(detail, project);
   // Dashboard summaries and selected-detail reads complete independently. Use the
   // newest projection, never let an older list hide a just-started selected task.
   const merged = new Map(sessions.map(session => [session.id, session]));
@@ -48,7 +50,7 @@ function projectStatus(detail: SessionDetail | undefined, sessions: FleetSession
   if (live.length === 1) {
     const session = live[0];
     if (detail?.session.id === session.id && detail.session.activeTurnId === session.activeTurnId) {
-      const status = taskStatus({ ...detail, session }, true);
+      const status = taskStatus({ ...detail, session }, project, true);
       if (status?.live) return status;
     }
     return { label: t(session.state.waitReason === "approval" ? "等待确认" : session.state.waitReason === "user_input" ? "等待回答" : "任务执行中"), live: true, done: 0, total: 0 };
@@ -117,9 +119,11 @@ export function BuzhoushanScreensaver({ detail, sessions, connected = true, onRe
   const on = source !== undefined;
   // Restore the existing activity projection after reload; the paginated timeline
   // alone may contain no command items. Scope strictly to the selected turn.
-  const {progress} = useSessionProgress(detail?.session.id ?? "", on && Boolean(detail) && isBuzhoushanTurnActive(detail!), undefined, on && Boolean(detail));
+  const live = on && !!detail && isBuzhoushanTurnActive(detail);
+  const {progress} = useSessionProgress(detail?.session.id ?? "", live, undefined, live);
   const progressDetail = detail ? { ...detail, progress: detail.progress?.contentAvailable === false ? detail.progress : progress ?? detail.progress } : undefined;
-  const status = projectStatus(progressDetail, sessions, connected);
+  const project = useActivityProjection(detail?.session.id);
+  const status = projectStatus(progressDetail, sessions, connected, project);
   const bounds = useWorkspaceBounds(on);
   // Session event subscriptions cover the selected conversation only. Refresh
   // global metadata on entry and while visible; never fetch all session bodies.

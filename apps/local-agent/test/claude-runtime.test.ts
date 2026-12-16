@@ -516,3 +516,31 @@ test("Claude image-only history remains a user message with the same native iden
  const page=await runtime.readHistoryPage("claude_original",null);
  assert.deepEqual(page.items[0]?.item,{id:"image-user:text",type:"userMessage",content:[{type:"image",url:"data:image/png;base64,aGVsbG8="}]});
 });
+
+test("native rename checks Claude titles in other worktrees and survives rediscovery", async () => {
+  const mine = "claude_12345678-1234-1234-1234-123456789012";
+  const thread = { nativeThreadId: mine, sessionCwd: project.root, origin: "host_claimed" } as ManagedThread;
+  let nativeTitle = "旧标题";
+  let writes = 0;
+  const runtime = new ClaudeRuntime({findManagedThread: id => id === mine ? thread : undefined} as AppServerCallbacks, "epoch", {
+    detectClaude: async () => ({installed:true, version:"2.1.285", path:"/bin/claude"}),
+    nativeClaudeRunning: async () => false,
+    inspectClaudeMetadata: async () => ({models:[], quota:{available:false,observedAt:new Date().toISOString(),subscriptionType:null,windows:[]}}),
+    listSessions: async () => [
+      {sessionId:mine.slice(7), cwd:project.root, summary:"preview", customTitle:nativeTitle, lastModified:0},
+      {sessionId:"other", cwd:"/other-worktree", summary:"", customTitle:"My branch", lastModified:0},
+    ],
+    renameSession: async (id, title, options) => {
+      assert.equal(id, mine.slice(7));
+      assert.equal(options?.dir, project.root);
+      writes++;
+      nativeTitle = title;
+    },
+  });
+  await assert.rejects(runtime.threadAction(thread, project, "rename", "ＭＹ BRANCH", "旧标题"), {code:"THREAD_NAME_DUPLICATE"});
+  await assert.rejects(runtime.threadAction(thread, project, "rename", "新标题", "过期标题"), {code:"THREAD_NAME_CONFLICT"});
+  await runtime.threadAction(thread, project, "rename", "新标题", "旧标题");
+  assert.equal(writes, 1);
+  assert.equal((await runtime.listThreads())[0]?.title, "新标题");
+  await runtime.stop();
+});

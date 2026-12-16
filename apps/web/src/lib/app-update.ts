@@ -13,7 +13,7 @@ export function runningEntry(doc: Document = document): string | undefined {
 export async function newBuildAvailable(fetcher: typeof fetch = fetch, running = runningEntry()): Promise<boolean> {
   if (!running) return false;
   try {
-    const response = await fetcher("/", { cache: "no-store", headers: { accept: "text/html" }, credentials: "same-origin" });
+    const response = await fetcher("/", { cache: "no-cache", headers: { accept: "text/html" }, credentials: "same-origin" });
     if (!response.ok) return false;
     const latest = entryFromHtml(await response.text());
     return latest !== undefined && latest !== running;

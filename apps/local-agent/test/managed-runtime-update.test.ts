@@ -27,6 +27,16 @@ async function isolatedInstallation(t: TestContext): Promise<{dataDir:string;roo
   return {dataDir,root};
 }
 const target = () => ({ schemaVersion: 1, revision: randomUUID(), version: "0.153.4", schemaHash: REQUIRED_CODEX_SCHEMA_HASH, artifacts: { "linux-x64": { file: `codex-linux-x64-0.153.4-${"a".repeat(16)}`, sha256: "a".repeat(64), size: 100, format: "raw" } } });
+test("0.177.4 requires an exact reviewed version even when its schema matches 0.177.1", () => {
+  const next = { schemaVersion: 1, revision: randomUUID(), version: "0.177.4", artifacts: {},
+    schemaHash: "07815987d36dbce253fcbc4d09a1cc1e375c724be0ebd4a7eb42df714cd2d890" };
+  assert.equal(parseManagedRuntimeTarget(next)?.version, "0.177.4");
+  assert.equal(parseManagedRuntimeTarget({ ...next, version: "0.177.1", rollback: true })?.rollback, true);
+  assert.throws(() => parseManagedRuntimeTarget({ ...next, schemaHash: "0".repeat(64) }));
+  for (const version of ["0.177.3", "0.177.4-alpha.1", "0.177.5"]) {
+    assert.throws(() => parseManagedRuntimeTarget({ ...next, version }));
+  }
+});
 test("managed targets reject schema changes, path injection, invalid hashes and previews", () => {
   assert.equal(parseManagedRuntimeTarget(target())?.version, "0.153.4");
   assert.equal(parseManagedRuntimeTarget(null), null);

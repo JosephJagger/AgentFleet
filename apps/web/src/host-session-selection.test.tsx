@@ -9,7 +9,7 @@ import type {FleetSession,Machine} from './lib/types';
 vi.mock('./lib/api',()=>({api:{sessionProgress:vi.fn()}}));
 const machine={id:'host',reachability:'live'} as Machine;
 const session=(id:string,running=false):FleetSession=>({id,machineId:'host',title:id,projectAlias:'Project',nativeThreadId:id,lastActivityAt:'2026-01-01',activeTurnId:running?'turn-'+id:undefined,state:{ownership:'agentfleet_owned',currentTurn:running?'in_progress':'none',reachability:'live',unknownFreeze:false,waitReason:'none'}} as FleetSession);
-afterEach(()=>{cleanup();sessionStorage.clear();setTheme('daylight');vi.unstubAllGlobals();});
+afterEach(()=>{cleanup();sessionStorage.clear();setTheme('daylight');vi.unstubAllGlobals();vi.unstubAllEnvs();});
 it('selects one running session, remembers among several, never falls back to an idle or foreign session',()=>{
  const a=session('a',true),b=session('b',true),idle=session('idle');
  expect(preferredHostSession(hostSessionGroups([a,idle],machine),'idle')).toBe('a');
@@ -33,19 +33,20 @@ it('keeps per-host browser memory isolated by owner and rejects invalid storage'
 });
 it('renders two compact rows, masks names and moves completed sessions without navigating',()=>{
  setTheme('buzhoushan');vi.stubGlobal('ResizeObserver',class {observe(){} disconnect(){}});
- const onSelect=vi.fn(),a=session('a',true);a.title='CUPSHE work';a.projectAlias='gongqiankun';
+ vi.stubEnv('VITE_MASK_DISPLAY_TERMS','cloudexample,gardenmoon');
+ const onSelect=vi.fn(),a=session('a',true);a.title='CLOUDEXAMPLE work';a.projectAlias='gardenmoon';
  const props={machine,sessions:[a,session('idle')],onSelect,onBrowse:vi.fn(),onCreate:vi.fn(),children:<div>Selected conversation</div>};
  const view=render(<HostSessions {...props}/>);
  expect(within(within(screen.getByRole('region',{name:'Codex'})).getByRole('region',{name:'正在运行'})).getByText('c****e work',{exact:false})).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:/c\*\*\*\*e work/}));expect(onSelect).toHaveBeenCalledWith('a');onSelect.mockClear();
  view.rerender(<HostSessions {...props} sessions={[{...a,activeTurnId:undefined,state:{...a.state,currentTurn:'completed'}},session('idle')]}/>);
- expect(screen.getAllByText('暂无运行会话')[0]).toBeTruthy();expect(within(within(screen.getByRole('region',{name:'Codex'})).getByRole('region',{name:'已接管'})).getByText('c****e work')).toBeTruthy();expect(onSelect).not.toHaveBeenCalled();
- expect(screen.getByText('Selected conversation')).toBeTruthy();expect(screen.queryByText('gongqiankun')).toBeNull();
+ expect(screen.queryByRole('region',{name:'正在运行'})).toBeNull();expect(within(within(screen.getByRole('region',{name:'Codex'})).getByRole('region',{name:'已接管'})).getByText('c****e work')).toBeTruthy();expect(onSelect).not.toHaveBeenCalled();
+ expect(screen.getByText('Selected conversation')).toBeTruthy();expect(screen.queryByText('gardenmoon')).toBeNull();
 });
 it('shows explicit empty states and browse/create actions',()=>{
  vi.stubGlobal('ResizeObserver',class {observe(){} disconnect(){}});const browse=vi.fn(),create=vi.fn();
  const props={machine,sessions:[],onSelect:vi.fn(),onBrowse:browse,onCreate:create,children:<div>Conversation</div>};render(<HostSessions {...props}/>);
- expect(screen.getAllByText('暂无运行会话')[0]).toBeTruthy();expect(screen.getAllByText('暂无已接管会话')[0]).toBeTruthy();fireEvent.click(screen.getByRole('button',{name:'展开项目与会话'}));expect(browse).toHaveBeenCalledOnce();fireEvent.click(screen.getByRole('button',{name:'新会话'}));expect(create).toHaveBeenCalledOnce();
+ expect(screen.getByText('暂无运行会话')).toBeTruthy();expect(screen.getByText('暂无已接管会话')).toBeTruthy();fireEvent.click(screen.getByRole('button',{name:'展开项目与会话'}));expect(browse).toHaveBeenCalledOnce();fireEvent.click(screen.getByRole('button',{name:'新会话'}));expect(create).toHaveBeenCalledOnce();
 
 });
 
@@ -90,7 +91,16 @@ it('always separates Codex and Claude Code, including hosts with no Claude insta
  expect(codexGroup.getByText('codex-running')).toBeTruthy();expect(codexGroup.queryByText('claude-idle')).toBeNull();
  expect(claudeGroup.getByText('claude-idle')).toBeTruthy();expect(claudeGroup.queryByText('codex-running')).toBeNull();expect(claudeGroup.getByText('未安装')).toBeTruthy();
  view.rerender(<HostSessions {...props} sessions={[codex]}/>);
- expect(claudeGroup.getByText('暂无运行会话')).toBeTruthy();expect(claudeGroup.getByText('暂无已接管会话')).toBeTruthy();
+ expect(screen.queryByRole('region',{name:'Claude Code'})).toBeNull();
+ view.rerender(<HostSessions {...props} sessions={[codex]} provider="claude"/>);
+ expect(screen.getByText('未安装')).toBeTruthy();
+ expect(screen.getByText('暂无运行会话')).toBeTruthy();
+ expect(screen.getByText('暂无已接管会话')).toBeTruthy();
+ expect(screen.getByRole('button',{name:/正在运行 0 · 已接管 0/})).toBeTruthy();
+ view.rerender(<HostSessions {...props} provider="claude"/>);
+ expect(screen.getByText('claude-idle')).toBeTruthy();
+ expect(screen.queryByText('暂无已接管会话')).toBeNull();
+ expect(screen.getByRole('button',{name:/正在运行 0 · 已接管 1/})).toBeTruthy();
 });
 
 it('keeps the provider picker visible with a collapsed session list and filters the open list',()=>{
@@ -99,7 +109,8 @@ it('keeps the provider picker visible with a collapsed session list and filters 
  const view=render(<HostSessions {...props}/>);
  expect(screen.queryByLabelText('当前主机会话切换')).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'选择 Agent'}));
- expect(screen.getAllByRole('menuitemradio')).toHaveLength(8);
+ expect(screen.getAllByRole('menuitemradio')).toHaveLength(9);
+ expect(screen.queryByRole('menuitemradio',{name:/Cursor/})).toBeNull();
  fireEvent.click(screen.getByRole('menuitemradio',{name:/Claude Code/}));
  expect(onProviderChange).toHaveBeenCalledWith('claude');
  view.rerender(<HostSessions {...props} selectedId={undefined} provider="claude"/>);
@@ -127,7 +138,7 @@ it('puts owned native sessions first, including running ones, and retains displa
  const rows=[{...session('kimi-owned',true),provider:'kimi' as const},{...session('claude-owned'),provider:'claude' as const},{...session('foreign'),machineId:'other'},{...session('unmanaged',true),provider:'cursor' as const,state:{...session('unmanaged').state,ownership:'claimable' as const,currentTurn:'in_progress' as const}}];
  const view=render(<HostSessions {...props} sessions={rows}/>);
  const names=()=>[...view.container.querySelectorAll('.buzhou-session-provider h3')].map(el=>el.textContent);
- expect(names()).toEqual(['Claude Code','Kimi Code','Codex','Cursor','Qwen Code','CodeBuddy Code','Grok Build']);
+ expect(names()).toEqual(['Claude Code','Kimi Code','Cursor']);
  view.rerender(<HostSessions {...props} sessions={[]}/>);
- expect(names()).toEqual(['Codex','Claude Code','Cursor','Qwen Code','Kimi Code','CodeBuddy Code','Grok Build']);
+ expect(names()).toEqual([]);
 });

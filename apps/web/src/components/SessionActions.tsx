@@ -1,9 +1,13 @@
 import { Ellipsis } from "lucide-react";
-import { useEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../i18n";
+
+const Visited = createContext(false);
+export const useSessionActionsVisited = () => useContext(Visited);
 
 /** Disclosure keeps infrequent controls mounted, including their confirmation dialogs. */
 export function SessionActions({ children }: { children: ReactNode }) {
+  const [visited, setVisited] = useState(false);
   const ref = useRef<HTMLDetailsElement>(null);
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
@@ -21,8 +25,8 @@ export function SessionActions({ children }: { children: ReactNode }) {
     document.addEventListener("keydown", escape);
     return () => { document.removeEventListener("pointerdown", dismiss); document.removeEventListener("keydown", escape); };
   }, []);
-  return <details ref={ref} className="session-actions-menu">
-    <summary className="icon-button" aria-label={t("更多会话操作")} title={t("更多会话操作")}><Ellipsis size={20} /></summary>
-    <div className="session-actions-popover">{children}</div>
+  return <details onToggle={event => { if (event.currentTarget.open) setVisited(true); }} ref={ref} className="session-actions-menu">
+    <summary onClick={() => setVisited(true)} className="icon-button" aria-label={t("更多会话操作")} title={t("更多会话操作")}><Ellipsis size={20} /></summary>
+    <div className="session-actions-popover"><Visited.Provider value={visited}>{children}</Visited.Provider></div>
   </details>;
 }
